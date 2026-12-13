@@ -50,7 +50,7 @@ only defines a schema can depend on `cotter` without either half.
 ## One executable
 
 The server is not something a user starts. The first client invocation finds nothing listening,
-re-executes its own binary with [`DAEMON_FLAG`], detached from the terminal, and waits for it to
+re-executes its own binary with `DAEMON_FLAG`, detached from the terminal, and waits for it to
 answer; later invocations find that daemon and use it. The binary's `main` therefore has two
 short branches, and neither is a subcommand anyone types:
 
