@@ -9,6 +9,10 @@
 //! Only the session identifier exists so far. Protocol messages, session state, and error types
 //! belong here too; they are left until the shapes they must express are settled.
 
+mod daemon;
 mod session_id;
 
-pub use self::session_id::{ParseSessionIdError, SessionId};
+pub use self::{
+	daemon::{DAEMON_FLAG, daemon_requested},
+	session_id::{ParseSessionIdError, SessionId},
+};

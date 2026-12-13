@@ -74,10 +74,12 @@ version = "0.1.0-alpha.1"
 dependencies = [
  "capnp",
  "capnp-rpc",
+ "cotter-core",
  "cotter-proto",
  "cotter-transport",
  "cotter-transport-local",
  "futures-util",
+ "rustix",
  "thiserror",
  "tokio",
 ]
@@ -147,6 +149,7 @@ dependencies = [
 name = "cotter-transport-local"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "cotter-core",
  "cotter-transport",
  "cotter-transport-named-pipe",
  "cotter-transport-unix",

@@ -10,9 +10,14 @@ repository.workspace = true
 [dependencies]
 capnp.workspace = true
 capnp-rpc.workspace = true
+cotter-core.workspace = true
 cotter-proto.workspace = true
 cotter-transport.workspace = true
 cotter-transport-local.workspace = true
 futures-util.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "sync"] }
+
+# `setsid` when starting a daemon, so it outlives the terminal that started it.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }

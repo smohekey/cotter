@@ -14,6 +14,12 @@ use crate::{connection::Connection, notice::notify, registry::Registry, sessions
 const ACCEPT_RETRY_INITIAL: Duration = Duration::from_millis(10);
 const ACCEPT_RETRY_LIMIT: Duration = Duration::from_secs(1);
 
+/// How often an auto-started server checks whether it still has sessions, and how long it stays
+/// empty before stopping. The grace period is what keeps a daemon alive between a client starting
+/// it and that client creating its first session.
+const EMPTY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const EMPTY_GRACE: Duration = Duration::from_secs(1);
+
 /// A `cotter` server.
 ///
 /// The server owns the reactor, the session registry, and the accept loop. An application supplies
@@ -23,6 +29,7 @@ const ACCEPT_RETRY_LIMIT: Duration = Duration::from_secs(1);
 pub struct Server {
 	build_app: Box<dyn FnOnce(Sessions) -> capnp::capability::Client + Send>,
 	idle: Option<Duration>,
+	exit_when_empty: bool,
 }
 
 impl Server {
@@ -36,6 +43,7 @@ impl Server {
 		Self {
 			build_app: Box::new(build_app),
 			idle: None,
+			exit_when_empty: false,
 		}
 	}
 
@@ -45,6 +53,20 @@ impl Server {
 	/// cannot deliver a lifecycle notice either: a detached session has no sinks left to tell.
 	pub fn idle_timeout(mut self, idle: Duration) -> Self {
 		self.idle = Some(idle);
+		self
+	}
+
+	/// Stops the server once it has had no sessions for a second.
+	///
+	/// This is what an auto-started daemon wants: a client that starts it for one command does not
+	/// leave a process behind, and the grace period covers the moment between the daemon becoming
+	/// ready and its starter creating the first session. Off by default, because a server whose
+	/// sessions are the point should not disappear on its own.
+	///
+	/// Pair it with [`Server::idle_timeout`]: the server is empty when the registry is, and only a
+	/// sweep removes a session, so without one a detached session keeps the daemon alive forever.
+	pub fn exit_when_empty(mut self) -> Self {
+		self.exit_when_empty = true;
 		self
 	}
 
@@ -74,14 +96,18 @@ impl Server {
 		L: Listener + Send + 'static,
 	{
 		let (stop, stop_rx) = oneshot::channel();
+		// Tells a caller waiting on something else — the signal handler, typically — that the
+		// reactor finished, so a server that stops on its own does not leave that caller waiting.
+		let (done, done_rx) = oneshot::channel();
 		let (ready, ready_rx) = std::sync::mpsc::sync_channel::<std::io::Result<()>>(1);
 		let builder = std::thread::Builder::new().name("cotter-server".to_owned());
 
-		let thread = builder.spawn(move || self.run(listener, stop_rx, ready))?;
+		let thread = builder.spawn(move || self.run(listener, stop_rx, ready, done))?;
 
 		match ready_rx.recv() {
 			Ok(Ok(())) => Ok(RunningServer {
 				stop: Some(stop),
+				done: done_rx,
 				thread,
 			}),
 			Ok(Err(error)) => Err(error),
@@ -95,39 +121,48 @@ impl Server {
 	/// Accepts connections until the process is asked to terminate, then shuts down gracefully.
 	///
 	/// Installs `SIGTERM` and `Ctrl-C` handling, so an application that manages its own signals
-	/// should use [`Server::start`] instead.
+	/// should use [`Server::start`] instead. Returns when a signal arrives *or* when the server
+	/// stops for its own reason — [`Server::exit_when_empty`], for instance — so an auto-started
+	/// daemon does not wait for a signal it will never receive.
 	pub fn serve_with_signals<L>(self, listener: L) -> std::io::Result<()>
 	where
 		L: Listener + Send + 'static,
 	{
-		let running = self.start(listener)?;
+		let (stop, mut done, thread) = self.start(listener)?.into_parts();
 
-		let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-			Ok(runtime) => runtime,
-			Err(error) => {
-				let _ = running.shutdown();
-				return Err(error);
-			}
+		let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build();
+		let outcome = match runtime {
+			Ok(runtime) => runtime.block_on(async {
+				#[cfg(unix)]
+				{
+					let mut terminate =
+						tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+					tokio::select! {
+						result = tokio::signal::ctrl_c() => result?,
+						_ = terminate.recv() => {}
+						_ = &mut done => {}
+					}
+				}
+				#[cfg(not(unix))]
+				{
+					tokio::select! {
+						result = tokio::signal::ctrl_c() => result?,
+						_ = &mut done => {}
+					}
+				}
+				Ok::<(), std::io::Error>(())
+			}),
+			Err(error) => Err(error),
 		};
 
-		let outcome = runtime.block_on(async {
-			#[cfg(unix)]
-			{
-				let mut terminate =
-					tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-				tokio::select! {
-					result = tokio::signal::ctrl_c() => result?,
-					_ = terminate.recv() => {}
-				}
-			}
-			#[cfg(not(unix))]
-			{
-				tokio::signal::ctrl_c().await?;
-			}
-			Ok::<(), std::io::Error>(())
-		});
-
-		let stopped = running.shutdown();
+		// Sent even when building the runtime failed: the server must not be left running.
+		if let Some(stop) = stop {
+			let _ = stop.send(());
+		}
+		let stopped = match thread.join() {
+			Ok(result) => result,
+			Err(_) => Err(std::io::Error::other("the server thread panicked")),
+		};
 		outcome.and(stopped)
 	}
 
@@ -136,6 +171,7 @@ impl Server {
 		mut listener: L,
 		stop: oneshot::Receiver<()>,
 		ready: std::sync::mpsc::SyncSender<std::io::Result<()>>,
+		done: oneshot::Sender<()>,
 	) -> std::io::Result<()>
 	where
 		L: Listener,
@@ -143,7 +179,7 @@ impl Server {
 		let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
 		let local = tokio::task::LocalSet::new();
 
-		local.block_on(&runtime, async move {
+		let outcome = local.block_on(&runtime, async move {
 			let registry = Rc::new(RefCell::new(Registry::default()));
 			let sessions = Sessions::new(Rc::clone(&registry));
 			let app = (self.build_app)(sessions);
@@ -162,12 +198,35 @@ impl Server {
 			}
 			let _ = ready.send(Ok(()));
 
+			// Fires when the server has been empty long enough to stop; never fires unless asked.
+			let empty = Rc::new(tokio::sync::Notify::new());
+			if self.exit_when_empty {
+				let registry = Rc::clone(&registry);
+				let empty = Rc::clone(&empty);
+				tokio::task::spawn_local(async move {
+					let mut empty_since: Option<std::time::Instant> = None;
+					loop {
+						tokio::time::sleep(EMPTY_CHECK_INTERVAL).await;
+						if registry.borrow().is_empty() {
+							let since = *empty_since.get_or_insert_with(std::time::Instant::now);
+							if since.elapsed() >= EMPTY_GRACE {
+								empty.notify_one();
+								return;
+							}
+						} else {
+							empty_since = None;
+						}
+					}
+				});
+			}
+
 			let mut stop = pin!(stop);
 			let mut backoff = ACCEPT_RETRY_INITIAL;
 			loop {
 				tokio::select! {
 					biased;
 					_ = &mut stop => break,
+					_ = empty.notified() => break,
 					accepted = listener.accept() => match accepted {
 						Ok(stream) => {
 							backoff = ACCEPT_RETRY_INITIAL;
@@ -208,13 +267,20 @@ impl Server {
 			}
 			registry.borrow().release_all();
 			Ok(())
-		})
+		});
+
+		// A caller waiting on signals or on a stop channel needs to know the reactor is gone; a
+		// daemon that stopped itself would otherwise leave it waiting forever.
+		let _ = done.send(());
+		outcome
 	}
 }
 
 /// A running server, and the handle that asks it to stop.
 pub struct RunningServer {
 	stop: Option<oneshot::Sender<()>>,
+	/// Completes when the reactor has finished, however it was asked to.
+	done: oneshot::Receiver<()>,
 	thread: std::thread::JoinHandle<std::io::Result<()>>,
 }
 
@@ -237,6 +303,16 @@ impl RunningServer {
 			Ok(result) => result,
 			Err(_) => Err(std::io::Error::other("the server thread panicked")),
 		}
+	}
+
+	fn into_parts(
+		self,
+	) -> (
+		Option<oneshot::Sender<()>>,
+		oneshot::Receiver<()>,
+		std::thread::JoinHandle<std::io::Result<()>>,
+	) {
+		(self.stop, self.done, self.thread)
 	}
 }
 

@@ -40,11 +40,40 @@ Nothing is enabled by default; pick the halves an application actually runs.
 
 - `client` — `client::Client`, the callback API that owns the connection thread.
 - `server` — `server::Server`, the session registry, and the dispatch helpers.
-- `client` + `server` — an application that ships both binaries, which is the common case and
-  what `examples/counter` does.
+- `client` + `server` — the canonical case: one executable that serves when started as a daemon
+  and acts as a client otherwise. `Client::connect_or_start` starts that daemon on demand, so a
+  user never runs a `serve` command. `examples/counter` is built this way.
 
 The vocabulary — `SessionId`, `Address`, and `proto` — is always available, so a crate that
 only defines a schema can depend on `cotter` without either half.
+
+## One executable
+
+The server is not something a user starts. The first client invocation finds nothing listening,
+re-executes its own binary with `DAEMON_FLAG`, detached from the terminal, and waits for it to
+answer; later invocations find that daemon and use it. The binary's `main` therefore has two
+short branches, and neither is a subcommand anyone types:
+
+```text
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if cotter::daemon_requested() {
+        let address = cotter::local::daemon_address()
+            .ok_or("the daemon flag was not followed by an address")??;
+        return serve(&address);
+    }
+
+    let address = cotter::local::default_address("my-app")?;
+    let auto = cotter::client::AutoStart::current_executable()?;
+    let (client, _origin) = cotter::client::Client::connect_or_start(&address, &auto)?;
+    // ... the CLI or TUI proper, using `client`.
+    Ok(())
+}
+```
+
+A daemon started this way writes its output beside its socket — see
+`client::daemon_log_path` — because there is no terminal left to read it from. By default it
+runs until it is asked to stop; `server::Server::exit_when_empty` is what makes it leave once
+its sessions are gone, which is usually what a client-started daemon wants.
 
 ## Example
 
@@ -84,6 +113,8 @@ with a docs.rs page. The alpha reserves the names and is usable; it does not pro
 
 What works, on Unix and Windows alike:
 
+- one executable per application: a client starts the daemon itself, detached from the terminal,
+  and `Server::exit_when_empty` lets it leave once its sessions are gone;
 - one attachment per session, with `detach`, reattach, and a generation-guarded release;
 - the application's own capability through `backplane.app()`, and `Sessions` for takeover;
 - dispatch helpers: `spawn_detached`, `Cancellation`, and `Sessions::exclusive`;
@@ -245,6 +276,23 @@ one this target has, so servers and clients never name a socket, a pipe, or a `c
   write `impl` blocks against the same versions cotter was built with. One thing it cannot hide:
   generated bindings refer to `::capnp::…` absolutely, so any crate owning a schema depends on
   `capnp` itself.
+- **One executable; the client starts the server.** A cotter application is not shipped as a
+  separate daemon program, and a user never types `serve`. The first client invocation finds nothing
+  listening, re-executes its own binary with cotter's `--cotter-daemon` flag — detached, as a new
+  session on Unix and with `DETACHED_PROCESS` plus its own process group on Windows — and waits for
+  the daemon to answer. Later invocations find it already running. Only a connect failure that means
+  "nothing is there" starts one: a busy endpoint or a transport error is reported instead, so a
+  running server is never disturbed. A daemon that exits before accepting a connection is reported
+  with its exit status and log, not as a bare connect failure. Its output goes to a log beside the
+  socket, because a detached process has no terminal; `Client::connect_or_start` and
+  `local::daemon_address` are the two halves of the contract, and `DAEMON_FLAG` is the one argument
+  between them.
+- **A client-started daemon exits when it runs out of sessions.** `Server::exit_when_empty` is opt-in
+  and off by default, like the idle sweep, because a server whose sessions are the point should not
+  disappear on its own. It stops after a one-second empty grace, which covers the moment between the
+  daemon reporting ready and its starter creating the first session. Session lifetime still decides
+  when that is: the server is empty when the registry is, and only a sweep removes a session, so the
+  two settings are meant to be used together.
 - **Codegen: committed bindings.** `cotter-proto` has no build script, so depending on cotter needs
   only the `capnp` runtime crate — never the C++ compiler. `cargo run -p xtask` regenerates the
   bindings from the schema, and the result is reviewed and committed like any other source. The

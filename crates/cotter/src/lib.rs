@@ -29,11 +29,40 @@
 //!
 //! - `client` — `client::Client`, the callback API that owns the connection thread.
 //! - `server` — `server::Server`, the session registry, and the dispatch helpers.
-//! - `client` + `server` — an application that ships both binaries, which is the common case and
-//!   what `examples/counter` does.
+//! - `client` + `server` — the canonical case: one executable that serves when started as a daemon
+//!   and acts as a client otherwise. `Client::connect_or_start` starts that daemon on demand, so a
+//!   user never runs a `serve` command. `examples/counter` is built this way.
 //!
 //! The vocabulary — `SessionId`, `Address`, and `proto` — is always available, so a crate that
 //! only defines a schema can depend on `cotter` without either half.
+//!
+//! # One executable
+//!
+//! The server is not something a user starts. The first client invocation finds nothing listening,
+//! re-executes its own binary with [`DAEMON_FLAG`], detached from the terminal, and waits for it to
+//! answer; later invocations find that daemon and use it. The binary's `main` therefore has two
+//! short branches, and neither is a subcommand anyone types:
+//!
+//! ```text
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     if cotter::daemon_requested() {
+//!         let address = cotter::local::daemon_address()
+//!             .ok_or("the daemon flag was not followed by an address")??;
+//!         return serve(&address);
+//!     }
+//!
+//!     let address = cotter::local::default_address("my-app")?;
+//!     let auto = cotter::client::AutoStart::current_executable()?;
+//!     let (client, _origin) = cotter::client::Client::connect_or_start(&address, &auto)?;
+//!     // ... the CLI or TUI proper, using `client`.
+//!     Ok(())
+//! }
+//! ```
+//!
+//! A daemon started this way writes its output beside its socket — see
+//! `client::daemon_log_path` — because there is no terminal left to read it from. By default it
+//! runs until it is asked to stop; `server::Server::exit_when_empty` is what makes it leave once
+//! its sessions are gone, which is usually what a client-started daemon wants.
 //!
 //! # Example
 //!
@@ -67,7 +96,7 @@
 pub use capnp;
 #[cfg(any(feature = "client", feature = "server"))]
 pub use capnp_rpc;
-pub use cotter_core::SessionId;
+pub use cotter_core::{DAEMON_FLAG, SessionId, daemon_requested};
 pub use cotter_transport::{Address, AddressError, Connector, Listener, PipeName, UnixSocketPath};
 
 /// cotter's wire surface: session lifecycle, and nothing about an application's messages.
@@ -76,7 +105,7 @@ pub use cotter_proto::cotter_capnp as proto;
 /// The connected handle half of the framework.
 #[cfg(feature = "client")]
 pub mod client {
-	pub use cotter_client::{AppCapability, Client, ClientError};
+	pub use cotter_client::{AppCapability, AutoStart, Client, ClientError, Origin, daemon_log_path};
 }
 
 /// The daemon half of the framework.
@@ -91,8 +120,9 @@ pub mod server {
 /// The local transport for the current target: Unix sockets, or named pipes on Windows.
 #[cfg(any(feature = "client", feature = "server"))]
 pub mod local {
-	pub use cotter_transport_local::Listener as LocalListener;
-	pub use cotter_transport_local::{bind, connect, default_address};
+	pub use cotter_transport_local::{
+		Listener as LocalListener, bind, connect, daemon_address, default_address, parse_address,
+	};
 }
 
 /// The imports a typical application needs.

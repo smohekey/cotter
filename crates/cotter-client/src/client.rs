@@ -35,6 +35,15 @@ pub enum ClientError {
 	/// A call was made from inside a callback, which would wait on the thread running it.
 	#[error("call() cannot be used from inside a call() callback")]
 	Reentrant,
+	/// A daemon the client started exited before accepting a connection.
+	#[error("the daemon exited with {status} before accepting a connection; its output is in {}", log.display())]
+	DaemonExited {
+		status: std::process::ExitStatus,
+		log: std::path::PathBuf,
+	},
+	/// A daemon the client started never accepted a connection.
+	#[error("no daemon accepted a connection within {0:?}; it may still be starting")]
+	StartTimeout(std::time::Duration),
 }
 
 impl Client {
