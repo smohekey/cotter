@@ -13,6 +13,16 @@
 //! server, a TUI that dies and takes a session with it, and a daemon nobody can find. Retention is
 //! the part of the problem worth naming after.
 //!
+//! # Installing
+//!
+//! ```toml
+//! [dependencies]
+//! cotter = { version = "0.1.0-alpha.1", features = ["client", "server"] }
+//! ```
+//!
+//! Enable only the half an application runs; a crate that only defines a schema needs neither,
+//! and generated bindings additionally depend on `capnp` itself.
+//!
 //! # Features
 //!
 //! Nothing is enabled by default; pick the halves an application actually runs.

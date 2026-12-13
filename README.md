@@ -24,6 +24,16 @@ client/server application are rarely protocol errors — they are sockets left b
 server, a TUI that dies and takes a session with it, and a daemon nobody can find. Retention is
 the part of the problem worth naming after.
 
+## Installing
+
+```toml
+[dependencies]
+cotter = { version = "0.1.0-alpha.1", features = ["client", "server"] }
+```
+
+Enable only the half an application runs; a crate that only defines a schema needs neither,
+and generated bindings additionally depend on `capnp` itself.
+
 ## Features
 
 Nothing is enabled by default; pick the halves an application actually runs.
@@ -69,35 +79,30 @@ against.
 
 ## Status
 
-The Unix slice is complete. Over a real Unix socket, a client can attach (minting a session), be
-refused while a session is busy, detach, reattach without minting, list sessions, and receive the
-application's root capability; a client that dies without detaching has its attachment released, and
-the session outlives it. Attachments carry a cancellation signal and a generation: dropping the
-capability, closing the connection, `detach`, and the embedding application's `Sessions::release`
-all end the same attachment, and a released client cannot touch its successor. `Sessions::exclusive`
-gives an application one handler per session at a time, detached from the call. The idle sweep is
-opt-in and only forgets detached sessions; shutdown is graceful, tells attached clients
-`ServerShutdown`, and ends every attachment. Servers bind under a single-instance lock.
+`0.1.0-alpha.1` is published: the facade and the eight crates it depends on are on crates.io, each
+with a docs.rs page. The alpha reserves the names and is usable; it does not promise a stable API.
 
-`examples/counter` proves the composition path end to end: an application's own schema, cast
-through `backplane.app::<App>()`, with handlers serialised by `Sessions::exclusive` and state that
-outlives the attachment that wrote it.
+What works, on Unix and Windows alike:
 
-The Windows transport exists and is compile-checked for `aarch64-pc-windows-msvc` and
-`x86_64-pc-windows-msvc`, including its tests, but has not been run on Windows yet.
+- one attachment per session, with `detach`, reattach, and a generation-guarded release;
+- the application's own capability through `backplane.app()`, and `Sessions` for takeover;
+- dispatch helpers: `spawn_detached`, `Cancellation`, and `Sessions::exclusive`;
+- graceful shutdown with lifecycle notices, and an opt-in idle sweep;
+- single-instance locking, a private socket directory, and stale-socket cleanup.
 
-The `cotter` facade is in place: `examples/counter` now depends on it (`features = ["client",
-"server"]`) plus `capnp` for its generated bindings, and on no internal crate.
+CI runs the suite on Linux, macOS and Windows — the Windows job is what executes the named-pipe
+transport. Not in this alpha: client reconnect after a server restart, and an in-memory transport
+for tests.
 
-Not built yet: a run of the test suite on Windows (CI will do it), and optionally an in-memory
-transport, which the traits now make possible for tests.
+The reasoning behind each design choice is in [Decisions](#decisions); what changed is in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Workspace layout
 
 | Crate | Path | Role |
 | --- | --- | --- |
 | `cotter` | `crates/cotter` | Facade. One dependency, `client`/`server` features, `capnp` re-exported. |
-| `cotter-core` | `crates/cotter-core` | Runtime-agnostic vocabulary: session identity, and later errors and session state. |
+| `cotter-core` | `crates/cotter-core` | Session identity only, runtime- and codec-agnostic. |
 | `cotter-proto` | `crates/cotter-proto` | cotter's schema and its committed Cap'n Proto bindings; session lifecycle only. |
 | `cotter-transport` | `crates/cotter-transport` | `Address`, and the `Listener`/`Connector` traits over `futures::io`. No platform. |
 | `cotter-transport-unix` | `crates/cotter-transport-unix` | Unix domain sockets: bind under a `.lock` file, dial, default address, `0600`. |
@@ -105,6 +110,7 @@ transport, which the traits now make possible for tests.
 | `cotter-transport-local` | `crates/cotter-transport-local` | Re-exports the platform transport, so nothing above names a socket or a `cfg`. |
 | `cotter-server` | `crates/cotter-server` | Listener, session registry, session lifetime, shutdown. |
 | `cotter-client` | `crates/cotter-client` | Shared connected handle: dial, call, attach, reattach. |
+| `cotter-tests` | `crates/cotter-tests` | Integration tests that need both halves. `publish = false`. |
 
 `xtask/` is a workspace member that is not part of the library: it regenerates the Cap'n Proto
 bindings and therefore needs the C++ `capnp` compiler. Nothing else does.
@@ -296,8 +302,13 @@ cotter
 ```
 
 `cargo publish --dry-run -p <crate>` is the check before each step; a dependent crate fails with
-`no matching package named ...` until its dependencies are up, which is expected. `xtask` and
-`examples/counter` are `publish = false`.
+`no matching package named ...` until its dependencies are up, which is expected. `xtask`,
+`examples/counter` and `cotter-tests` are `publish = false`.
+
+No publishable crate may dev-depend on another publishable crate. Cargo refuses to package a crate
+whose dev-dependencies are not on the registry yet, so such a cycle blocks both forever — which is
+why the tests that need a server and a client together live in `cotter-tests` rather than in either
+half.
 
 Only `cotter` is the supported surface. The internal crates are published because a published crate
 cannot depend on an unpublished one, and should be treated as implementation detail. docs.rs builds
@@ -310,4 +321,4 @@ every crate in dependency order and creates the tags and GitHub releases. It nee
 
 ## License
 
-MIT OR Apache-2.0.
+MIT OR Apache-2.0 — see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
