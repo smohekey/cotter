@@ -36,6 +36,16 @@ const ERROR_PIPE_BUSY: i32 = 231;
 /// `connect()`. The documented connect race, and the only failure this loop retries.
 const ERROR_NO_DATA: i32 = 232;
 
+/// `ERROR_FILE_NOT_FOUND`: no instance exists yet.
+const ERROR_FILE_NOT_FOUND: i32 = 2;
+
+/// How long dialling keeps trying while the server has no free instance, and the gap between
+/// attempts. Windows documents this wait-and-retry pattern for pipe clients: a server that serves
+/// one client per instance has a moment between accepting one and preparing the successor for the
+/// next, and a client arriving then would otherwise be told the pipe is busy or absent.
+const CONNECT_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
+const CONNECT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
 /// How many times one `accept` will retry the connect race before leaving it to the server's
 /// backoff. A storm of disconnecting clients is better served there than by an unyielding loop.
 const CONNECT_RETRIES: u32 = 8;
@@ -142,7 +152,17 @@ impl Connector for NamedPipes {
 			Address::NamedPipe(name) => name.to_string(),
 			Address::UnixSocket(_) => return Err(wrong_address()),
 		};
-		Ok(ClientOptions::new().open(name)?.compat())
+
+		let deadline = tokio::time::Instant::now() + CONNECT_RETRY_WINDOW;
+		loop {
+			match ClientOptions::new().open(&name) {
+				Ok(client) => return Ok(client.compat()),
+				Err(error) if is_waitable(&error) && tokio::time::Instant::now() < deadline => {
+					tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+				}
+				Err(error) => return Err(error),
+			}
+		}
 	}
 }
 
@@ -176,6 +196,12 @@ pub fn default_address(app: &str) -> io::Result<Address> {
 	PipeName::new(app)
 		.map(Address::from)
 		.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
+/// Whether a failed dial is worth retrying: the server is between instances, or has not made one
+/// yet. Anything else — access denied, an invalid name — is reported at once.
+fn is_waitable(error: &io::Error) -> bool {
+	matches!(error.raw_os_error(), Some(ERROR_PIPE_BUSY | ERROR_FILE_NOT_FOUND))
 }
 
 fn wrong_address() -> io::Error {
