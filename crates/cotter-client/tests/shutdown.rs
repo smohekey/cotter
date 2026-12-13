@@ -69,32 +69,12 @@ fn spawn_server(address: &Address) -> RunningServer {
 	.expect("start")
 }
 
-/// Polls with a throwaway client until the server reports an attached session.
-fn wait_until_attached(address: &Address) {
-	let deadline = Instant::now() + Duration::from_secs(5);
-	loop {
-		let probe = Client::connect(address).expect("probe");
-		let attached = probe
-			.call(|backplane| async move {
-				let response = backplane.sessions_request().send().promise.await?;
-				let ids: Vec<u64> = response.get()?.get_ids()?.iter().collect();
-				Ok::<_, capnp::Error>(!ids.is_empty())
-			})
-			.expect("call")
-			.expect("sessions");
-
-		if attached {
-			return;
-		}
-		assert!(Instant::now() < deadline, "the client never attached to the server");
-		std::thread::sleep(Duration::from_millis(20));
-	}
-}
-
 #[test]
 fn shutdown_tells_attached_clients() -> Result<(), Box<dyn Error + Send + Sync>> {
 	let address = address("shutdown");
 	let server = spawn_server(&address);
+
+	let (watched, watched_rx) = std::sync::mpsc::channel::<()>();
 
 	let client_thread = {
 		let address = address.clone();
@@ -115,6 +95,8 @@ fn shutdown_tells_attached_clients() -> Result<(), Box<dyn Error + Send + Sync>>
 					let mut watch = session.watch_request();
 					watch.get().set_sink(sink);
 					watch.send().promise.await?;
+					// Only now is the sink registered, so only now is a shutdown notice deliverable.
+					let _ = watched.send(());
 
 					let notice = tokio::time::timeout(Duration::from_secs(10), receiver)
 						.await
@@ -128,8 +110,8 @@ fn shutdown_tells_attached_clients() -> Result<(), Box<dyn Error + Send + Sync>>
 		})
 	};
 
-	// Wait until the client is actually attached and watching, then stop the server.
-	wait_until_attached(&address);
+	// Wait until the sink is registered, not merely until a session exists.
+	watched_rx.recv_timeout(Duration::from_secs(10)).expect("the client never watched its session");
 	server.shutdown()?;
 
 	let reason = client_thread.join().expect("client thread")?;
@@ -144,6 +126,7 @@ fn shutdown_is_bounded_when_a_client_wedges() -> Result<(), Box<dyn Error + Send
 
 	let called = Arc::new(AtomicBool::new(false));
 	let (hold, held) = oneshot::channel::<()>();
+	let (watched, watched_rx) = std::sync::mpsc::channel::<()>();
 
 	let client_thread = {
 		let address = address.clone();
@@ -163,6 +146,7 @@ fn shutdown_is_bounded_when_a_client_wedges() -> Result<(), Box<dyn Error + Send
 					let mut watch = session.watch_request();
 					watch.get().set_sink(sink);
 					watch.send().promise.await?;
+					let _ = watched.send(());
 
 					// Stay attached and keep the sink alive until the test lets go.
 					let _ = held.await;
@@ -173,7 +157,7 @@ fn shutdown_is_bounded_when_a_client_wedges() -> Result<(), Box<dyn Error + Send
 		})
 	};
 
-	wait_until_attached(&address);
+	watched_rx.recv_timeout(Duration::from_secs(10)).expect("the client never watched its session");
 
 	let started = Instant::now();
 	server.shutdown()?;
