@@ -22,6 +22,11 @@ fn main() {
 			"crates/cotter-proto/src",
 		),
 		("examples/counter/schema", "examples/counter/schema/counter.capnp", "examples/counter/src"),
+		(
+			"crates/cotter-codec/tests/schema",
+			"crates/cotter-codec/tests/schema/packed.capnp",
+			"crates/cotter-codec/tests/fixture",
+		),
 	];
 
 	for (prefix, file, output) in schemas {

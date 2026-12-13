@@ -1,0 +1,135 @@
+//! The codec's own round-trip tests. Wire compatibility with `capnpc` lives in `round_trip.rs`.
+
+use cotter_codec::{Capnp, from_bytes, to_bytes};
+
+#[derive(Capnp, PartialEq, Debug)]
+struct Nested {
+	x: u32,
+	y: String,
+}
+
+#[derive(Capnp, PartialEq, Debug)]
+struct Message {
+	flag: bool,
+	count: u64,
+	name: String,
+	note: Option<String>,
+	values: Vec<u32>,
+	nested: Nested,
+	children: Vec<Nested>,
+	names: Vec<String>,
+}
+
+#[derive(Capnp, PartialEq, Debug)]
+enum Color {
+	Red,
+	Green,
+	Blue,
+}
+
+#[derive(Capnp, PartialEq, Debug)]
+struct Palette {
+	primary: Color,
+	others: Vec<Color>,
+}
+
+#[test]
+fn a_struct_round_trips() {
+	let value = Message {
+		flag: true,
+		count: 0x0102_0304_0506_0708,
+		name: "cotter".to_owned(),
+		note: None,
+		values: vec![1, 2, 3, 0xffff_ffff],
+		nested: Nested {
+			x: 7,
+			y: "nested".to_owned(),
+		},
+		children: vec![
+			Nested {
+				x: 1,
+				y: "one".to_owned(),
+			},
+			Nested {
+				x: 2,
+				y: "two".to_owned(),
+			},
+		],
+		names: vec!["a".to_owned(), String::new(), "ccc".to_owned()],
+	};
+
+	let bytes = to_bytes(&value).expect("encode");
+	let decoded: Message = from_bytes(&bytes).expect("decode");
+	assert_eq!(decoded, value);
+}
+
+#[test]
+fn a_present_option_is_distinct_from_null() {
+	#[derive(Capnp, PartialEq, Debug)]
+	struct Holder {
+		text: Option<String>,
+	}
+
+	let some = Holder {
+		text: Some(String::new()),
+	};
+	let none = Holder {
+		text: None,
+	};
+
+	let some_bytes = to_bytes(&some).expect("encode");
+	let none_bytes = to_bytes(&none).expect("encode");
+	assert_ne!(some_bytes, none_bytes);
+
+	let decoded: Holder = from_bytes(&some_bytes).expect("decode");
+	assert_eq!(decoded.text, Some(String::new()));
+	let decoded: Holder = from_bytes(&none_bytes).expect("decode");
+	assert_eq!(decoded.text, None);
+}
+
+#[derive(Capnp, PartialEq, Debug)]
+struct Blobs {
+	blob: Vec<u8>,
+	optional: Option<Vec<u8>>,
+}
+
+#[test]
+fn bytes_round_trip_as_data() {
+	let value = Blobs {
+		blob: vec![0, 1, 2, 253, 254, 255],
+		optional: Some(Vec::new()),
+	};
+	let bytes = to_bytes(&value).expect("encode");
+	let decoded: Blobs = from_bytes(&bytes).expect("decode");
+	assert_eq!(decoded, value);
+}
+
+#[test]
+fn unit_enums_are_data_fields_and_list_elements() {
+	let value = Palette {
+		primary: Color::Blue,
+		others: vec![Color::Red, Color::Green, Color::Blue],
+	};
+	let bytes = to_bytes(&value).expect("encode");
+	let decoded: Palette = from_bytes(&bytes).expect("decode");
+	assert_eq!(decoded, value);
+}
+
+#[test]
+fn ordinals_control_layout_not_declaration_order() {
+	#[derive(Capnp, PartialEq, Debug)]
+	struct Ordered {
+		#[cotter(ordinal = 0)]
+		first: u8,
+		#[cotter(ordinal = 1)]
+		second: u64,
+	}
+
+	let value = Ordered {
+		first: 9,
+		second: 0x1122_3344_5566_7788,
+	};
+	let bytes = to_bytes(&value).expect("encode");
+	let decoded: Ordered = from_bytes(&bytes).expect("decode");
+	assert_eq!(decoded, value);
+}

@@ -1,0 +1,12 @@
+[package]
+name = "cotter-codec"
+description = "Cap'n Proto layout and encoding for plain Rust types, without a schema compiler"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+capnp.workspace = true
+cotter-codec-derive.workspace = true
