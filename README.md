@@ -36,6 +36,27 @@ Nothing is enabled by default; pick the halves an application actually runs.
 The vocabulary — `SessionId`, `Address`, and `proto` — is always available, so a crate that
 only defines a schema can depend on `cotter` without either half.
 
+## Example
+
+cotter supplies the two halves and the endpoint between them; the application supplies one
+schema and one capability. `examples/counter` is the compiling version of this sketch.
+
+```text
+// Server: cotter owns the socket, the session registry and shutdown.
+let listener = cotter::local::bind(&address)?;
+cotter::server::Server::new(|sessions| MyApp::capability(sessions))
+    .serve_with_signals(listener)?;
+
+// Client: one callback per unit of work; capabilities never leave cotter's thread.
+let client = cotter::client::Client::connect(&address)?;
+let value = client.call(|backplane| async move {
+    let app: app_capnp::Client = backplane.app().await?;
+    let mut request = app.bump_request();
+    request.get().set_by(1);
+    Ok::<_, cotter::capnp::Error>(request.send().promise.await?.get()?.get_value())
+})??;
+```
+
 ## Composition
 
 cotter never sees an application's protocol. The application defines its own `.capnp` schema,
@@ -83,7 +104,7 @@ transport, which the traits now make possible for tests.
 | `cotter-transport-named-pipe` | `crates/cotter-transport-named-pipe` | Windows named pipes: name claimed on first accept, one instance per client. |
 | `cotter-transport-local` | `crates/cotter-transport-local` | Re-exports the platform transport, so nothing above names a socket or a `cfg`. |
 | `cotter-server` | `crates/cotter-server` | Listener, session registry, session lifetime, shutdown. |
-| `cotter-client` | `crates/cotter-client` | Shared connected handle: dial, spawn-or-wait, attach, reattach. |
+| `cotter-client` | `crates/cotter-client` | Shared connected handle: dial, call, attach, reattach. |
 
 `xtask/` is a workspace member that is not part of the library: it regenerates the Cap'n Proto
 bindings and therefore needs the C++ `capnp` compiler. Nothing else does.
