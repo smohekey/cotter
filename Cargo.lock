@@ -75,7 +75,6 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "cotter-proto",
- "cotter-server",
  "cotter-transport",
  "cotter-transport-local",
  "futures-util",
@@ -118,6 +117,21 @@ dependencies = [
  "futures-io",
  "futures-util",
  "thiserror",
+ "tokio",
+]
+
+[[package]]
+name = "cotter-tests"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "capnp",
+ "capnp-rpc",
+ "cotter-client",
+ "cotter-proto",
+ "cotter-server",
+ "cotter-transport",
+ "cotter-transport-local",
+ "futures-util",
  "tokio",
 ]
 

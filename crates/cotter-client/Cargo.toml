@@ -16,6 +16,3 @@ cotter-transport-local.workspace = true
 futures-util.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["net", "rt", "sync"] }
-
-[dev-dependencies]
-cotter-server.workspace = true
