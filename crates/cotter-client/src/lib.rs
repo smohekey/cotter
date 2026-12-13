@@ -21,9 +21,11 @@
 //! command and a long-running TUI, so anything a terminal needs lives in a front-end crate instead.
 
 mod app_capability;
+mod auto_start;
 mod client;
 
 pub use self::{
 	app_capability::AppCapability,
+	auto_start::{AutoStart, Origin, daemon_log_path},
 	client::{Client, ClientError},
 };

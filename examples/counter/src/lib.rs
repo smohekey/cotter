@@ -5,7 +5,7 @@
 //! places the two meet are [`cotter::server::Sessions`] on the server side and
 //! [`cotter::client::AppCapability`] on the client side.
 
-use std::error::Error;
+use std::{error::Error, time::Duration};
 
 use cotter::Address;
 use cotter::client::{AppCapability, Client};
@@ -17,10 +17,16 @@ mod app;
 
 pub use self::app::CounterApp;
 
-/// Runs a server on `address` until the process is asked to terminate.
+/// Runs a server on `address` until the process is asked to terminate, or until it has no sessions
+/// left.
 pub fn serve(address: &Address) -> Result<(), Box<dyn Error>> {
 	let listener = cotter::local::bind(address)?;
-	Server::new(CounterApp::capability).serve_with_signals(listener)?;
+	Server::new(CounterApp::capability)
+		// A demo daemon should not outlive its usefulness: sessions are forgotten after ten idle
+		// minutes, and the process exits once there are none left.
+		.idle_timeout(Duration::from_secs(600))
+		.exit_when_empty()
+		.serve_with_signals(listener)?;
 	Ok(())
 }
 

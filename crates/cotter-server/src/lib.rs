@@ -53,6 +53,8 @@ mod server;
 mod session_handle;
 mod sessions;
 
+pub use cotter_core::{DAEMON_FLAG, daemon_requested};
+
 pub use self::{
 	cancellation::{Cancellation, CancellationSource},
 	dispatch::spawn_detached,

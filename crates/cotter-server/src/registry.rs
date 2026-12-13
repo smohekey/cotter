@@ -224,6 +224,10 @@ impl Registry {
 		self.sessions.get(&id).and_then(|state| state.cancellation())
 	}
 
+	pub(crate) fn is_empty(&self) -> bool {
+		self.sessions.is_empty()
+	}
+
 	pub(crate) fn ids(&self) -> Vec<u64> {
 		self.sessions.keys().map(|id| id.get().get()).collect()
 	}
