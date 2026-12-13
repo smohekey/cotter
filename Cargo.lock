@@ -56,7 +56,7 @@ dependencies = [
 
 [[package]]
 name = "cotter"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "capnp",
  "capnp-rpc",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-client"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "capnp",
  "capnp-rpc",
@@ -85,14 +85,14 @@ dependencies = [
 
 [[package]]
 name = "cotter-core"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "cotter-example-counter"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "capnp",
  "cotter",
@@ -100,14 +100,14 @@ dependencies = [
 
 [[package]]
 name = "cotter-proto"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "capnp",
 ]
 
 [[package]]
 name = "cotter-server"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "capnp",
  "capnp-rpc",
@@ -123,7 +123,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-transport"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "futures-io",
  "thiserror",
@@ -131,7 +131,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-transport-local"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "cotter-transport",
  "cotter-transport-named-pipe",
@@ -140,7 +140,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-transport-named-pipe"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "cotter-transport",
  "futures-io",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-transport-unix"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "cotter-transport",
  "fs4",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "capnpc",
 ]
