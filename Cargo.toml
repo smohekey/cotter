@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "examples/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# Raised to Cap'n Proto's floor (capnp 0.28 requires 1.87). This is a library others depend on, so
+# raise it only when a dependency genuinely requires it.
+rust-version = "1.87"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/smohekey/cotter"
+
+[workspace.dependencies]
+# Internal crates. Each edge is added here when a crate starts using it, so the manifest never
+# claims a dependency the code does not yet have; the intended graph is in `README.md`.
+#
+# Every entry carries both `path` (local development) and `version` (what a published crate
+# records). Publishing replaces the path with the registry version, so a release must publish in
+# dependency order at one shared version.
+cotter-core = { path = "crates/cotter-core", version = "0.1.0" }
+cotter-proto = { path = "crates/cotter-proto", version = "0.1.0" }
+cotter = { path = "crates/cotter", version = "0.1.0" }
+cotter-client = { path = "crates/cotter-client", version = "0.1.0" }
+cotter-server = { path = "crates/cotter-server", version = "0.1.0" }
+cotter-transport = { path = "crates/cotter-transport", version = "0.1.0" }
+cotter-transport-local = { path = "crates/cotter-transport-local", version = "0.1.0" }
+cotter-transport-named-pipe = { path = "crates/cotter-transport-named-pipe", version = "0.1.0" }
+cotter-transport-unix = { path = "crates/cotter-transport-unix", version = "0.1.0" }
+
+# Serialization: Cap'n Proto, wire format and RPC. Bindings are committed, so the C++ `capnp`
+# compiler is needed only by `xtask`, never by a consumer's build.
+capnp = "0.28"
+capnp-rpc = "0.28"
+
+# Async runtime. Only the crates that touch a reactor ask for tokio; the vocabulary and schema
+# crates never do.
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+
+# File locking, for the single-instance lock beside the socket.
+fs4 = { version = "1", features = ["sync"] }
+
+# Transport IO traits. Runtime-neutral on purpose: the traits live here, the reactors live above.
+futures-io = "0.3"
+futures-util = "0.3"
+
+# Error handling
+thiserror = "2"

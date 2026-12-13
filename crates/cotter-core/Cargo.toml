@@ -1,0 +1,11 @@
+[package]
+name = "cotter-core"
+description = "Runtime-agnostic session vocabulary shared by the server and client halves of a cotter application"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror.workspace = true

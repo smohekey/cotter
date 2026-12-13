@@ -1,0 +1,9 @@
+# Normalise line endings everywhere: this workspace targets Windows too, and a CRLF diff in a
+# generated file is noise nobody wants to review.
+* text=auto eol=lf
+
+*.capnp text eol=lf
+
+# Generated Cap'n Proto bindings. Regenerate with `cargo run -p xtask`; never edit by hand.
+crates/cotter-proto/src/cotter_capnp.rs linguist-generated=true
+examples/counter/src/counter_capnp.rs linguist-generated=true

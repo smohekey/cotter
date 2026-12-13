@@ -1,0 +1,100 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      # The Windows job is what actually runs the named-pipe transport: the integration suites are
+      # written against cotter-transport-local, so they exercise pipes on Windows without a cfg.
+      - run: cargo test --workspace
+
+  features:
+    name: feature combinations and docs
+    runs-on: ubuntu-latest
+    env:
+      # Feature-gated modules only exist here, so this is the job that catches doc link rot.
+      RUSTDOCFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      # Nothing else builds the client-only and server-only halves.
+      - run: cargo check -p cotter --no-default-features
+      - run: cargo check -p cotter --no-default-features --features client
+      - run: cargo check -p cotter --no-default-features --features server
+      - run: cargo check -p cotter --no-default-features --features "client server"
+      - run: cargo doc -p cotter --no-default-features --no-deps
+      - run: cargo doc -p cotter --no-default-features --features "client server" --no-deps
+      # The internal crates carry most of the prose; document them under the same -D warnings.
+      - run: cargo doc --workspace --no-deps
+
+  readme:
+    name: readme in sync
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-rdme
+      # The description section of README.md is generated from `crates/cotter/src/lib.rs`.
+      - run: >-
+          cargo rdme --manifest-path crates/cotter/Cargo.toml -r README.md
+          --intralinks-strip-links --heading-base-level 1 --check
+
+  msrv:
+    name: msrv (1.87)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: "1.87"
+      - run: cargo check --workspace --all-targets
+
+  lint:
+    name: typos and licenses
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: crate-ci/typos@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check
+
+  semver:
+    name: semver
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      # Only meaningful once the facade exists on crates.io; skip until then rather than fail.
+      - name: baseline exists?
+        id: baseline
+        run: |
+          if curl -fsS https://crates.io/api/v1/crates/cotter >/dev/null; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: obi1kenobi/cargo-semver-checks-action@v2
+        if: steps.baseline.outputs.exists == 'true'
+        with:
+          package: cotter
+          feature-group: all-features

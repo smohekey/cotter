@@ -1,0 +1,12 @@
+[package]
+name = "cotter-transport"
+description = "Local transport plumbing for cotter servers and clients"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+futures-io.workspace = true
+thiserror.workspace = true

@@ -1,0 +1,17 @@
+[package]
+name = "cotter-transport-local"
+description = "The local cotter transport for the current target"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cotter-transport.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+cotter-transport-unix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+cotter-transport-named-pipe.workspace = true

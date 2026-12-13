@@ -1,0 +1,16 @@
+[package]
+name = "cotter-example-counter"
+description = "A worked example of a cotter consumer: its own schema, its own capability, cotter's session plumbing"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# The point of the facade: one framework dependency, two feature flags, no internal crates.
+cotter = { workspace = true, features = ["client", "server"] }
+# Exception: generated bindings refer to `::capnp::…` absolutely, so any crate that owns a schema
+# needs the runtime crate itself. Everything else comes through `cotter`.
+capnp.workspace = true

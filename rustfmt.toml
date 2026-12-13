@@ -1,0 +1,17 @@
+edition = "2024"
+
+# Indent with real tabs, displayed at width 2.
+hard_tabs = true
+tab_spaces = 2
+
+# Favour vertical layout: disables the width heuristics that pack
+# constructs onto a single line, so structs/calls/matches expand
+# across lines instead of being condensed.
+use_small_heuristics = "Off"
+
+# Merge all imports from the same crate into a single `use`, collapsing
+# shared path prefixes instead of repeating them.
+#
+# NOTE: this option is nightly-only. Stable `cargo fmt` warns and skips it;
+# format with nightly to apply it:  cargo +nightly fmt --all
+imports_granularity = "Crate"

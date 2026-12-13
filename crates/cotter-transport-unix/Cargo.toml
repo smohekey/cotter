@@ -1,0 +1,20 @@
+[package]
+name = "cotter-transport-unix"
+description = "Unix domain socket transport for cotter servers and clients"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# The crate is empty off Unix: `#![cfg(unix)]` in its root leaves nothing to compile, so its
+# dependencies are gated too.
+[target.'cfg(unix)'.dependencies]
+cotter-transport.workspace = true
+futures-io.workspace = true
+fs4.workspace = true
+tokio = { workspace = true, features = ["net"] }
+tokio-util.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }

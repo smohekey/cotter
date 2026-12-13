@@ -1,0 +1,21 @@
+[package]
+name = "cotter-client"
+description = "Client half of a cotter application: attach, detach, reattach, and request dispatch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+capnp.workspace = true
+capnp-rpc.workspace = true
+cotter-proto.workspace = true
+cotter-transport.workspace = true
+cotter-transport-local.workspace = true
+futures-util.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync"] }
+
+[dev-dependencies]
+cotter-server.workspace = true
