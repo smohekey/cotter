@@ -133,3 +133,30 @@ fn ordinals_control_layout_not_declaration_order() {
 	let decoded: Ordered = from_bytes(&bytes).expect("decode");
 	assert_eq!(decoded, value);
 }
+
+#[derive(Capnp, PartialEq, Debug)]
+struct OptionalScalars {
+	small: Option<u32>,
+	wide: Option<u64>,
+	color: Option<Color>,
+}
+
+#[test]
+fn optional_scalars_round_trip() {
+	let value = OptionalScalars {
+		small: Some(1),
+		wide: Some(u64::MAX),
+		color: Some(Color::Green),
+	};
+	let bytes = to_bytes(&value).expect("encode");
+	assert_eq!(from_bytes::<OptionalScalars>(&bytes).expect("decode"), value);
+
+	let empty = OptionalScalars {
+		small: None,
+		wide: None,
+		color: None,
+	};
+	let bytes = to_bytes(&empty).expect("encode");
+	assert_eq!(from_bytes::<OptionalScalars>(&bytes).expect("decode"), empty);
+	assert_eq!(__COTTER_ORDINALS_OPTIONALSCALARS, 6);
+}

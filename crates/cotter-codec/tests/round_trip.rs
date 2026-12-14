@@ -3,6 +3,7 @@
 //! These tests are the gate for the layout algorithm: the same values must produce the same bytes,
 //! and each side must read the other's messages.
 
+use capnp::traits::HasStructSize;
 use cotter_codec::{Capnp, Codec, from_bytes, to_bytes};
 
 #[path = "fixture/packed_capnp.rs"]
@@ -323,4 +324,51 @@ fn ordinal_order_matches_capnpc() {
 	let mut their_bytes = Vec::new();
 	capnp::serialize::write_message(&mut their_bytes, &message).expect("serialize");
 	assert_eq!(our_bytes, their_bytes);
+}
+
+#[derive(Capnp, PartialEq, Debug)]
+struct Linked {
+	value: u32,
+	next: Option<Box<Linked>>,
+}
+
+fn capnpc_linked_bytes(value: &Linked) -> Vec<u8> {
+	fn build(builder: packed_capnp::linked::Builder<'_>, value: &Linked) {
+		let mut builder = builder;
+		builder.set_value(value.value);
+		if let Some(next) = &value.next {
+			build(builder.init_next(), next);
+		}
+	}
+
+	let mut message = capnp::message::Builder::new_default();
+	build(message.init_root::<packed_capnp::linked::Builder>(), value);
+	let mut bytes = Vec::new();
+	capnp::serialize::write_message(&mut bytes, &message).expect("serialize");
+	bytes
+}
+
+#[test]
+fn boxed_recursive_structs_match_capnpc() {
+	let value = Linked {
+		value: 1,
+		next: Some(Box::new(Linked {
+			value: 2,
+			next: Some(Box::new(Linked {
+				value: 3,
+				next: None,
+			})),
+		})),
+	};
+
+	let theirs = <packed_capnp::linked::Builder<'_> as HasStructSize>::STRUCT_SIZE;
+	assert_eq!(
+		(<Linked as Codec>::STRUCT_SIZE.data, <Linked as Codec>::STRUCT_SIZE.pointers),
+		(theirs.data, theirs.pointers)
+	);
+	assert_eq!(__COTTER_ORDINALS_LINKED, 2);
+
+	let ours = to_bytes(&value).expect("encode");
+	assert_eq!(ours, capnpc_linked_bytes(&value));
+	assert_eq!(from_bytes::<Linked>(&capnpc_linked_bytes(&value)).expect("decode"), value);
 }

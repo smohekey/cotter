@@ -55,3 +55,8 @@ struct ManyBools {
   b8 @8 :Bool;
   b9 @9 :Bool;
 }
+
+struct Linked {
+  value @0 :UInt32;
+  next @1 :Linked;
+}

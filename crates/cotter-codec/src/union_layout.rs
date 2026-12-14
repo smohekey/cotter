@@ -74,6 +74,52 @@ impl UnionContext {
 	}
 }
 
+/// Where an `Option<T>` field lives in its parent.
+///
+/// The union variant is larger, but this is a const descriptor stored once per optional field, not
+/// a value collected in bulk, and const evaluation cannot allocate a box for it.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Copy, Debug)]
+pub enum FieldPlacement {
+	/// A pointer offset, when `T` is pointer-encoded and `Option` is nullability.
+	Offset(u32),
+	/// The inline `none`/`some` union, when `T` is a scalar.
+	Union(UnionContext),
+}
+
+const OPTION_VOID: &[Spec] = &[Spec::Void, Spec::Void];
+const OPTION_0: &[Spec] = &[Spec::Void, Spec::Data(0)];
+const OPTION_1: &[Spec] = &[Spec::Void, Spec::Data(1)];
+const OPTION_2: &[Spec] = &[Spec::Void, Spec::Data(2)];
+const OPTION_3: &[Spec] = &[Spec::Void, Spec::Data(3)];
+const OPTION_4: &[Spec] = &[Spec::Void, Spec::Data(4)];
+const OPTION_5: &[Spec] = &[Spec::Void, Spec::Data(5)];
+const OPTION_6: &[Spec] = &[Spec::Void, Spec::Data(6)];
+
+/// The layout of an `Option<T>` field: nullability for pointer types, `none`/`some` otherwise.
+pub const fn option_spec(wire: Wire) -> Spec {
+	match wire {
+		Wire::Pointer => Spec::Pointer,
+		Wire::Void => Spec::Union(OPTION_VOID),
+		Wire::Data(0) => Spec::Union(OPTION_0),
+		Wire::Data(1) => Spec::Union(OPTION_1),
+		Wire::Data(2) => Spec::Union(OPTION_2),
+		Wire::Data(3) => Spec::Union(OPTION_3),
+		Wire::Data(4) => Spec::Union(OPTION_4),
+		Wire::Data(5) => Spec::Union(OPTION_5),
+		Wire::Data(6) => Spec::Union(OPTION_6),
+		Wire::Data(_) => panic!("unsupported Option field width"),
+	}
+}
+
+/// Resolves an `Option<T>` field's placement from the parent's spec list.
+pub const fn field_placement(specs: &[Spec], field_index: u16) -> FieldPlacement {
+	match specs[field_index as usize] {
+		Spec::Union(_) => FieldPlacement::Union(union_context(specs, field_index)),
+		_ => FieldPlacement::Offset(offset_of(specs, &[field_index])),
+	}
+}
+
 /// The maximum number of data or pointer locations a single union may create.
 const MAX_UNION_LOCATIONS: usize = 64;
 /// The maximum number of member-field offsets a single inline union may need.

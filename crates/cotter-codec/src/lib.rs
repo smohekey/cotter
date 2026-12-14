@@ -14,9 +14,11 @@
 //!
 //! Supported: packed structs of scalars, `bool`, `String`, `Vec<u8>` (as a `Data` blob), lists of
 //! scalars, text, structs and unit enums, nested structs, `Option<pointer>`, and unit enums as
-//! fields. Inline unions are supported through `#[cotter(union)]`: a payload enum's unit,
-//! single-field, and named-group variants are laid out inside the containing struct, so the union
-//! costs no pointer and its wire bytes match an inline capnp union.
+//! fields, `Option<pointer>` as nullability, `Option<scalar>` as an inline `none`/`some` union,
+//! and `Box<T>` for pointer-encoded recursive types. Inline unions are supported through
+//! `#[cotter(union)]`: a payload enum's unit, single-field, and named-group variants are laid out
+//! inside the containing struct, so the union costs no pointer and its wire bytes match an inline
+//! capnp union.
 //!
 //! Ordinals are all-or-none: every field carries `#[cotter(ordinal = N)]`, or none does and
 //! declaration order is used. An inline union field starts a contiguous block of ordinals whose
@@ -24,10 +26,11 @@
 //! fields may carry their own local ordinals under the same rule, and an inline union needs at
 //! least two variants to be expressible as a capnp union.
 //!
-//! Not here yet: `Option<scalar>` (which wants a union), schema-text constants, `Box<T>` recursion,
-//! and nested lists (`Vec<Vec<T>>`). `List(UInt8)` is not expressible, because `Vec<u8>` is `Data`.
-//! Decoding always produces owned values. The derived `Introspect` implementation is a placeholder
-//! required by `capnp`'s list machinery; dynamic reflection is not supported.
+//! Not here yet: nested lists (`Vec<Vec<T>>`), because `capnp`'s public `ListReader` does not expose
+//! pointer-list elements; and schema-text constants, which are emitted with the trait derive.
+//! `List(UInt8)` is not expressible, because `Vec<u8>` is `Data`. Decoding always produces owned
+//! values. The derived `Introspect` implementation is a placeholder required by `capnp`'s list
+//! machinery; dynamic reflection is not supported.
 //!
 //! ```
 //! use cotter_codec::{from_bytes, to_bytes, Capnp};
@@ -59,10 +62,12 @@ use capnp::{
 	traits::{FromPointerBuilder, FromPointerReader},
 };
 
+use crate::union_layout::{FieldPlacement, Spec, option_spec};
+
 /// How a field occupies the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Wire {
-	/// Occupies no space. Only useful for unions, which the derive does not support yet.
+	/// Occupies no space. A union member can be `Void`.
 	Void,
 	/// A data-section field, with `lg` the base-2 logarithm of its size in bits.
 	Data(u8),
@@ -265,6 +270,89 @@ pub trait VecElement: Sized {
 	fn decode_vec(pointer: &PointerReader<'_>) -> Result<Vec<Self>>;
 }
 
+/// An `Option<T>` field: nullability for pointer types, an inline `none`/`some` union for scalar
+/// types.
+pub trait OptionalField: Sized {
+	const SPEC: Spec;
+	/// The ordinals this field occupies in its parent: 1 for a pointer, 2 for an inline union.
+	const ORDINAL_COUNT: u16;
+
+	fn encode_optional(
+		&self,
+		builder: &mut StructBuilder<'_>,
+		placement: &FieldPlacement,
+	) -> Result<()>;
+
+	fn decode_optional(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self>;
+}
+
+impl<T: Field> OptionalField for Option<T> {
+	const SPEC: Spec = option_spec(T::WIRE);
+	const ORDINAL_COUNT: u16 = match T::WIRE {
+		Wire::Pointer => 1,
+		Wire::Void | Wire::Data(_) => 2,
+	};
+
+	fn encode_optional(
+		&self,
+		builder: &mut StructBuilder<'_>,
+		placement: &FieldPlacement,
+	) -> Result<()> {
+		match Self::SPEC {
+			Spec::Pointer => match placement {
+				FieldPlacement::Offset(offset) => match self {
+					Some(value) => T::encode(value, builder, *offset),
+					None => {
+						builder.reborrow().get_pointer_field(*offset as usize).clear();
+						Ok(())
+					}
+				},
+				_ => Err(capnp::Error::failed("a pointer Option needs a pointer placement".to_owned())),
+			},
+			Spec::Union(_) => match placement {
+				FieldPlacement::Union(context) => match self {
+					Some(value) => {
+						builder.set_data_field::<u16>(context.discriminant as usize, 1);
+						T::encode(value, builder, context.offsets[1])
+					}
+					None => {
+						builder.set_data_field::<u16>(context.discriminant as usize, 0);
+						Ok(())
+					}
+				},
+				_ => Err(capnp::Error::failed("a scalar Option needs a union placement".to_owned())),
+			},
+			_ => Err(capnp::Error::failed("unsupported Option layout".to_owned())),
+		}
+	}
+
+	fn decode_optional(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
+		match Self::SPEC {
+			Spec::Pointer => match placement {
+				FieldPlacement::Offset(offset) => {
+					if reader.is_pointer_field_null(*offset as usize) {
+						Ok(None)
+					} else {
+						Ok(Some(T::decode(reader, *offset)?))
+					}
+				}
+				_ => Err(capnp::Error::failed("a pointer Option needs a pointer placement".to_owned())),
+			},
+			Spec::Union(_) => match placement {
+				FieldPlacement::Union(context) => {
+					match reader.get_data_field::<u16>(context.discriminant as usize) {
+						0 => Ok(None),
+						1 => Ok(Some(T::decode(reader, context.offsets[1])?)),
+						other => Err(capnp::Error::failed(format!("unknown Option discriminant {other}",))),
+					}
+				}
+				_ => Err(capnp::Error::failed("a scalar Option needs a union placement".to_owned())),
+			},
+			_ => Err(capnp::Error::failed("unsupported Option layout".to_owned())),
+		}
+	}
+}
+
 /// A type that can be the root of a capnp message.
 pub trait Codec: Sized + Send + 'static {
 	const STRUCT_SIZE: StructSize;
@@ -390,6 +478,20 @@ impl<T: VecElement> Field for Vec<T> {
 }
 
 impl<T: VecElement> PointerValue for Vec<T> {}
+
+impl<T: PointerValue> Field for Box<T> {
+	const WIRE: Wire = Wire::Pointer;
+
+	fn encode(&self, builder: &mut StructBuilder<'_>, offset: u32) -> Result<()> {
+		T::encode(self.as_ref(), builder, offset)
+	}
+
+	fn decode(reader: &StructReader<'_>, offset: u32) -> Result<Self> {
+		Ok(Box::new(T::decode(reader, offset)?))
+	}
+}
+
+impl<T: PointerValue> PointerValue for Box<T> {}
 
 macro_rules! primitive_list_element {
 	($ty:ty) => {

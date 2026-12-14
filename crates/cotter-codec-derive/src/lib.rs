@@ -43,6 +43,38 @@ struct Spec {
 	ty: Type,
 	ordinal: u32,
 	union: bool,
+	optional: bool,
+}
+
+fn is_option(ty: &Type) -> bool {
+	let Type::Path(path) = ty else {
+		return false;
+	};
+	let Some(segment) = path.path.segments.last() else {
+		return false;
+	};
+	if segment.ident != "Option" {
+		return false;
+	}
+	matches!(
+		&segment.arguments,
+		syn::PathArguments::AngleBracketed(arguments) if arguments.args.len() == 1
+	)
+}
+
+fn field_span(spec: &Spec) -> TokenStream2 {
+	let ty = &spec.ty;
+	if spec.union {
+		quote! {
+			<#ty as ::cotter_codec::union_layout::UnionField>::ORDINAL_COUNT as u32
+		}
+	} else if spec.optional {
+		quote! {
+			<#ty as ::cotter_codec::OptionalField>::ORDINAL_COUNT as u32
+		}
+	} else {
+		quote! { 1u32 }
+	}
 }
 
 struct FieldAttrs {
@@ -103,6 +135,7 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 			ty: field.ty.clone(),
 			ordinal: attributes[position].ordinal.unwrap_or(position as u32),
 			union: attributes[position].union,
+			optional: !attributes[position].union && is_option(&field.ty),
 		});
 	}
 
@@ -111,7 +144,8 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 	let builder = format_ident!("__Cotter{}Builder", name);
 	let upper = name.to_string().to_uppercase();
 
-	let (setup, encode, decode, struct_size) = if specs.iter().any(|spec| spec.union) {
+	let (setup, encode, decode, struct_size) = if specs.iter().any(|spec| spec.union || spec.optional)
+	{
 		let pinned = attributes.iter().any(|attribute| attribute.ordinal.is_some());
 		let mut order: Vec<usize> = (0..specs.len()).collect();
 		if pinned {
@@ -145,14 +179,7 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 				let next = &specs[pair[1]];
 				let previous_ordinal = previous.ordinal;
 				let next_ordinal = next.ordinal;
-				let span = if previous.union {
-					let ty = &previous.ty;
-					quote! {
-						<#ty as ::cotter_codec::union_layout::UnionField>::ORDINAL_COUNT as u32
-					}
-				} else {
-					quote! { 1u32 }
-				};
+				let span = field_span(previous);
 				ordinal_asserts.push(quote! {
 					const _: () = assert!(
 						#next_ordinal == #previous_ordinal + #span,
@@ -166,29 +193,10 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 		let ordinal_count = if pinned {
 			let last = &specs[*order.last().expect("a union struct has fields")];
 			let last_ordinal = last.ordinal;
-			let last_span = if last.union {
-				let ty = &last.ty;
-				quote! {
-					<#ty as ::cotter_codec::union_layout::UnionField>::ORDINAL_COUNT as u32
-				}
-			} else {
-				quote! { 1u32 }
-			};
+			let last_span = field_span(last);
 			quote! { #last_ordinal + #last_span }
 		} else {
-			let parts: Vec<_> = specs
-				.iter()
-				.map(|spec| {
-					if spec.union {
-						let ty = &spec.ty;
-						quote! {
-							<#ty as ::cotter_codec::union_layout::UnionField>::ORDINAL_COUNT as u32
-						}
-					} else {
-						quote! { 1u32 }
-					}
-				})
-				.collect();
+			let parts: Vec<_> = specs.iter().map(field_span).collect();
 			quote! { #(#parts)+* }
 		};
 
@@ -201,6 +209,10 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 					::cotter_codec::union_layout::Spec::Union(
 						<#ty as ::cotter_codec::union_layout::UnionField>::SPEC,
 					)
+				}
+			} else if spec.optional {
+				quote! {
+					<#ty as ::cotter_codec::OptionalField>::SPEC
 				}
 			} else {
 				quote! {
@@ -246,6 +258,25 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 					#ident: <#ty as ::cotter_codec::union_layout::UnionField>::decode_union(
 						&reader,
 						&#context,
+					)?
+				});
+			} else if spec.optional {
+				let placement = format_ident!("__COTTER_PLACEMENT_{}_{}", upper, index);
+				setup.extend(quote! {
+					const #placement: ::cotter_codec::union_layout::FieldPlacement =
+						::cotter_codec::union_layout::field_placement(#specs_name, #position as u16);
+				});
+				encode.push(quote! {
+					<#ty as ::cotter_codec::OptionalField>::encode_optional(
+						&self.#ident,
+						builder,
+						&#placement,
+					)?;
+				});
+				decode.push(quote! {
+					#ident: <#ty as ::cotter_codec::OptionalField>::decode_optional(
+						&reader,
+						&#placement,
 					)?
 				});
 			} else {
@@ -571,6 +602,7 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 			ty: syn::parse_quote!(()),
 			ordinal: explicit[position].unwrap_or(position as u32),
 			union: false,
+			optional: false,
 		});
 	}
 	check_ordinals(&specs)?;

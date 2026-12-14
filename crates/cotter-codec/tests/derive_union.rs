@@ -432,3 +432,79 @@ fn named_variant_field_ordinals_match_capnpc() {
 		assert_eq!(from_bytes::<OrderedHolder>(&capnpc_ordered_bytes(&value)).expect("decode"), value);
 	}
 }
+
+#[derive(Capnp, PartialEq, Debug)]
+struct Maybe {
+	before: u16,
+	maybe: Option<u32>,
+	after: u32,
+}
+
+fn capnpc_maybe_bytes(value: &Maybe) -> Vec<u8> {
+	let mut message = capnp::message::Builder::new_default();
+	{
+		let mut root = message.init_root::<union_capnp::maybe::Builder>();
+		root.set_before(value.before);
+		{
+			let mut maybe = root.reborrow().init_value();
+			if let Some(item) = value.maybe {
+				maybe.set_some(item);
+			}
+		}
+		root.set_after(value.after);
+	}
+	let mut bytes = Vec::new();
+	capnp::serialize::write_message(&mut bytes, &message).expect("serialize");
+	bytes
+}
+
+#[derive(Capnp, PartialEq, Debug)]
+struct PinnedMaybe {
+	#[cotter(ordinal = 0)]
+	before: u16,
+	#[cotter(ordinal = 1)]
+	maybe: Option<u32>,
+	#[cotter(ordinal = 3)]
+	after: u32,
+}
+
+#[test]
+fn pinned_optional_scalars_match_capnpc() {
+	let value = PinnedMaybe {
+		before: 1,
+		maybe: Some(9),
+		after: 2,
+	};
+	let ours = to_bytes(&value).expect("encode");
+	let capnpc = {
+		let mut message = capnp::message::Builder::new_default();
+		{
+			let mut root = message.init_root::<union_capnp::maybe::Builder>();
+			root.set_before(value.before);
+			root.reborrow().init_value().set_some(9);
+			root.set_after(value.after);
+		}
+		let mut bytes = Vec::new();
+		capnp::serialize::write_message(&mut bytes, &message).expect("serialize");
+		bytes
+	};
+	assert_eq!(ours, capnpc);
+	assert_eq!(from_bytes::<PinnedMaybe>(&capnpc).expect("decode"), value);
+	assert_eq!(__COTTER_ORDINALS_PINNEDMAYBE, 4);
+}
+
+#[test]
+fn optional_scalars_match_capnpc() {
+	assert_eq!(__COTTER_ORDINALS_MAYBE, 4);
+
+	for maybe in [None, Some(9), Some(u32::MAX)] {
+		let value = Maybe {
+			before: 1,
+			maybe,
+			after: 2,
+		};
+		let ours = to_bytes(&value).expect("encode");
+		assert_eq!(ours, capnpc_maybe_bytes(&value));
+		assert_eq!(from_bytes::<Maybe>(&capnpc_maybe_bytes(&value)).expect("decode"), value);
+	}
+}

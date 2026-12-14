@@ -41,3 +41,12 @@ struct OrderedUnion {
   }
   after @4 :UInt32;
 }
+
+struct Maybe {
+  before @0 :UInt16;
+  value :union {
+    none @1 :Void;
+    some @2 :UInt32;
+  }
+  after @3 :UInt32;
+}
