@@ -160,3 +160,35 @@ fn optional_scalars_round_trip() {
 	assert_eq!(from_bytes::<OptionalScalars>(&bytes).expect("decode"), empty);
 	assert_eq!(__COTTER_ORDINALS_OPTIONALSCALARS, 6);
 }
+
+type OptionalCount = Option<u32>;
+
+#[derive(Capnp, PartialEq, Debug)]
+struct AliasedOptional {
+	value: OptionalCount,
+}
+
+#[test]
+fn optional_scalars_behind_an_alias_round_trip() {
+	assert_eq!(__COTTER_ORDINALS_ALIASEDOPTIONAL, 2);
+
+	for value in [None, Some(5), Some(u32::MAX)] {
+		let original = AliasedOptional {
+			value,
+		};
+		let bytes = to_bytes(&original).expect("encode");
+		assert_eq!(from_bytes::<AliasedOptional>(&bytes).expect("decode"), original);
+	}
+}
+
+#[derive(Capnp, PartialEq, Debug)]
+struct Empty {}
+
+#[test]
+fn empty_structs_round_trip() {
+	assert_eq!(__COTTER_ORDINALS_EMPTY, 0);
+	let bytes = to_bytes(&Empty {}).expect("encode");
+	assert_eq!(from_bytes::<Empty>(&bytes).expect("decode"), Empty {});
+	let size = <Empty as cotter_codec::Codec>::STRUCT_SIZE;
+	assert_eq!((size.data, size.pointers), (0, 0));
+}

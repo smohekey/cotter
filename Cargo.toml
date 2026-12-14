@@ -18,7 +18,10 @@ repository = "https://github.com/smohekey/cotter"
 # Every entry carries both `path` (local development) and `version` (what a published crate
 # records). Publishing replaces the path with the registry version, so a release must publish in
 # dependency order at one shared version.
+cotter-codec = { path = "crates/cotter-codec", version = "0.1.0-alpha.1" }
 cotter-codec-derive = { path = "crates/cotter-codec-derive", version = "0.1.0-alpha.1" }
+cotter-rpc = { path = "crates/cotter-rpc", version = "0.1.0-alpha.1" }
+cotter-rpc-derive = { path = "crates/cotter-rpc-derive", version = "0.1.0-alpha.1" }
 cotter-core = { path = "crates/cotter-core", version = "0.1.0-alpha.1" }
 cotter-proto = { path = "crates/cotter-proto", version = "0.1.0-alpha.1" }
 cotter = { path = "crates/cotter", version = "0.1.0-alpha.1" }
@@ -51,5 +54,6 @@ thiserror = "2"
 
 # Proc-macro support for cotter's wire derives.
 proc-macro2 = "1"
+proc-macro-crate = "3"
 quote = "1"
 syn = { version = "2", features = ["full"] }

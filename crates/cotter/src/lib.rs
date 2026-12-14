@@ -99,6 +99,16 @@ pub use capnp_rpc;
 pub use cotter_core::{DAEMON_FLAG, SessionId, daemon_requested};
 pub use cotter_transport::{Address, AddressError, Connector, Listener, PipeName, UnixSocketPath};
 
+/// The RPC vocabulary and derives: `#[cotter::rpc]`, `cotter::rpc::Error`, and the runtime types.
+pub use cotter_rpc as rpc;
+pub use cotter_rpc::rpc;
+
+/// Runtime paths used by generated code. Not a stable API.
+#[doc(hidden)]
+pub mod __private {
+	pub use cotter_codec;
+}
+
 /// cotter's wire surface: session lifecycle, and nothing about an application's messages.
 pub use cotter_proto::cotter_capnp as proto;
 

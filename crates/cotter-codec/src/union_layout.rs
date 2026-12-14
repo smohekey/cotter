@@ -1,8 +1,10 @@
-//! Const layout for inline unions and groups.
+//! Const layout for structs: fields, groups, and inline unions.
 //!
-//! This is the union/group half of Cap'n Proto's compiler layout algorithm, ported to `const fn`.
-//! A parent layout absorbs a union's discriminant and member fields, including named groups, so an
-//! inline union costs no pointer and its wire bytes match `capnpc`.
+//! This is the half of Cap'n Proto's compiler layout algorithm that decides where fields go,
+//! ported to `const fn` so the derive can compute a layout at compile time. Every struct uses it,
+//! not just unions. A parent layout absorbs an inline union's discriminant and member fields,
+//! including named groups, so an inline union costs no pointer and its wire bytes match
+//! `capnpc`.
 //!
 //! The state is fixed-size: a union may have at most `MAX_UNION_LOCATIONS` data/pointer locations
 //! and a `UnionContext` holds at most `MAX_UNION_OFFSETS` member-field offsets. Exceeding either
@@ -11,7 +13,7 @@
 use capnp::Result;
 use capnp::private::layout::{StructBuilder, StructReader, StructSize};
 
-use crate::{Holes, Top, Wire};
+use crate::{Holes, Top};
 
 /// One field in a prototype layout.
 #[derive(Clone, Copy, Debug)]
@@ -26,26 +28,20 @@ pub enum Spec {
 	Union(&'static [Spec]),
 }
 
-impl Spec {
-	pub const fn from_wire(wire: Wire) -> Self {
-		match wire {
-			Wire::Void => Self::Void,
-			Wire::Data(lg) => Self::Data(lg),
-			Wire::Pointer => Self::Pointer,
-		}
-	}
-}
-
 /// A payload enum used as an inline union field.
 ///
 /// The parent struct expands [`SPEC`](Self::SPEC) into its own layout and passes the resulting
 /// [`UnionContext`] to these methods, so the union costs no pointer and shares the parent's data
 /// and pointer sections.
-pub trait UnionField: Sized {
+pub trait UnionField: Sized + 'static {
 	const SPEC: &'static [Spec];
 
 	/// How many ordinals this inline union's members occupy in its parent.
 	const ORDINAL_COUNT: u16;
+
+	/// Mixes this union's structural wire shape into a fingerprint walk.
+	#[doc(hidden)]
+	fn fingerprint(state: &mut crate::fingerprint::Fingerprinter);
 
 	fn encode_union(&self, builder: &mut StructBuilder<'_>, context: &UnionContext) -> Result<()>;
 
@@ -87,6 +83,18 @@ pub enum FieldPlacement {
 	Union(UnionContext),
 }
 
+impl FieldPlacement {
+	/// Resolves an ordinary field offset. An inline union has no single offset.
+	pub fn as_offset(&self) -> Result<u32> {
+		match self {
+			Self::Offset(offset) => Ok(*offset),
+			Self::Union(_) => {
+				Err(capnp::Error::failed("an inline union field needs a union placement".to_owned()))
+			}
+		}
+	}
+}
+
 const OPTION_VOID: &[Spec] = &[Spec::Void, Spec::Void];
 const OPTION_0: &[Spec] = &[Spec::Void, Spec::Data(0)];
 const OPTION_1: &[Spec] = &[Spec::Void, Spec::Data(1)];
@@ -97,18 +105,19 @@ const OPTION_5: &[Spec] = &[Spec::Void, Spec::Data(5)];
 const OPTION_6: &[Spec] = &[Spec::Void, Spec::Data(6)];
 
 /// The layout of an `Option<T>` field: nullability for pointer types, `none`/`some` otherwise.
-pub const fn option_spec(wire: Wire) -> Spec {
-	match wire {
-		Wire::Pointer => Spec::Pointer,
-		Wire::Void => Spec::Union(OPTION_VOID),
-		Wire::Data(0) => Spec::Union(OPTION_0),
-		Wire::Data(1) => Spec::Union(OPTION_1),
-		Wire::Data(2) => Spec::Union(OPTION_2),
-		Wire::Data(3) => Spec::Union(OPTION_3),
-		Wire::Data(4) => Spec::Union(OPTION_4),
-		Wire::Data(5) => Spec::Union(OPTION_5),
-		Wire::Data(6) => Spec::Union(OPTION_6),
-		Wire::Data(_) => panic!("unsupported Option field width"),
+pub const fn option_spec(spec: Spec) -> Spec {
+	match spec {
+		Spec::Pointer => Spec::Pointer,
+		Spec::Void => Spec::Union(OPTION_VOID),
+		Spec::Data(0) => Spec::Union(OPTION_0),
+		Spec::Data(1) => Spec::Union(OPTION_1),
+		Spec::Data(2) => Spec::Union(OPTION_2),
+		Spec::Data(3) => Spec::Union(OPTION_3),
+		Spec::Data(4) => Spec::Union(OPTION_4),
+		Spec::Data(5) => Spec::Union(OPTION_5),
+		Spec::Data(6) => Spec::Union(OPTION_6),
+		Spec::Data(_) => panic!("unsupported Option field width"),
+		Spec::Group(_) | Spec::Union(_) => panic!("nested unions are not supported"),
 	}
 }
 
@@ -809,4 +818,23 @@ pub const fn union_context(specs: &[Spec], field_index: u16) -> UnionContext {
 		index += 1;
 	}
 	panic!("field index is past the end of the struct");
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{Spec, offset_of, struct_size};
+
+	#[test]
+	fn data_offsets_are_not_limited_to_16_bits() {
+		// A legal capnp struct can have 65,535 data words; a byte-or-smaller field after the
+		// first 64 KiB therefore has an offset beyond `u16::MAX`.
+		let mut bytes = [Spec::Data(6); 8193];
+		bytes[8192] = Spec::Data(3);
+		assert_eq!(struct_size(&bytes).data, 8193);
+		assert_eq!(offset_of(&bytes, &[8192]), 65_536);
+
+		let mut bits = [Spec::Data(6); 8193];
+		bits[8192] = Spec::Data(0);
+		assert_eq!(offset_of(&bits, &[8192]), 524_288);
+	}
 }

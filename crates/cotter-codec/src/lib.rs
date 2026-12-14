@@ -13,9 +13,11 @@
 //! # Scope of this slice
 //!
 //! Supported: packed structs of scalars, `bool`, `String`, `Vec<u8>` (as a `Data` blob), lists of
-//! scalars, text, structs and unit enums, nested structs, `Option<pointer>`, and unit enums as
-//! fields, `Option<pointer>` as nullability, `Option<scalar>` as an inline `none`/`some` union,
-//! and `Box<T>` for pointer-encoded recursive types. Inline unions are supported through
+//! scalars, text, structs and unit enums, nested structs, `Option<pointer>` as nullability,
+//! `Option<scalar>` as an inline `none`/`some` union, and `Box<T>` for pointer-encoded recursive
+//! types. Nested options are rejected when written directly; an alias to `Option<Option<T>>`
+//! cannot be detected, and both layers share one slot, so `Some(None)` would decode as `None`.
+//! Use a newtype when two nullable layers are needed. Inline unions are supported through
 //! `#[cotter(union)]`: a payload enum's unit, single-field, and named-group variants are laid out
 //! inside the containing struct, so the union costs no pointer and its wire bytes match an inline
 //! capnp union.
@@ -24,13 +26,21 @@
 //! declaration order is used. An inline union field starts a contiguous block of ordinals whose
 //! size is the enum's member count; pinned layouts are checked at compile time. A named variant's
 //! fields may carry their own local ordinals under the same rule, and an inline union needs at
-//! least two variants to be expressible as a capnp union.
+//! least two variants to be expressible as a capnp union. A union member cannot itself be an
+//! inline union: a scalar `Option` or a nested inline union in a variant is rejected, while a
+//! pointer `Option` remains an ordinary nullable member.
 //!
 //! Not here yet: nested lists (`Vec<Vec<T>>`), because `capnp`'s public `ListReader` does not expose
 //! pointer-list elements; and schema-text constants, which are emitted with the trait derive.
 //! `List(UInt8)` is not expressible, because `Vec<u8>` is `Data`. Decoding always produces owned
 //! values. The derived `Introspect` implementation is a placeholder required by `capnp`'s list
 //! machinery; dynamic reflection is not supported.
+//!
+//! Generated code resolves its runtime crate from the consuming manifest. If `cotter` or
+//! `cotter-rpc` appears in the manifest, even under `[dev-dependencies]`, it wins resolution and
+//! must therefore be a normal dependency; `cotter-codec` is used only when neither runtime is
+//! present. A dev-dependency-only runtime resolves for tests but does not exist for the library
+//! target.
 //!
 //! ```
 //! use cotter_codec::{from_bytes, to_bytes, Capnp};
@@ -50,7 +60,135 @@
 pub use capnp;
 pub use cotter_codec_derive::Capnp;
 
-/// Prototype layout for inline unions and groups. Not a stable API.
+/// Structural fingerprints for wire types and interfaces.
+///
+/// A fingerprint is an FNV-1a 64 hash over a structural graph. Rust type and field names are not
+/// hashed. Recursion is handled by visit indices: a type already met in the walk contributes a
+/// back-reference, so recursive messages have a finite, deterministic fingerprint.
+#[doc(hidden)]
+pub mod fingerprint {
+	use std::{any::TypeId, collections::HashMap};
+
+	/// FNV-1a 64 offset basis.
+	pub const SEED: u64 = 0xcbf2_9ce4_8422_2325;
+	const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+	pub const TAG_BOOL: u64 = 1;
+	pub const TAG_U8: u64 = 2;
+	pub const TAG_I8: u64 = 3;
+	pub const TAG_U16: u64 = 4;
+	pub const TAG_I16: u64 = 5;
+	pub const TAG_U32: u64 = 6;
+	pub const TAG_I32: u64 = 7;
+	pub const TAG_U64: u64 = 8;
+	pub const TAG_I64: u64 = 9;
+	pub const TAG_F32: u64 = 10;
+	pub const TAG_F64: u64 = 11;
+	pub const TAG_TEXT: u64 = 12;
+	pub const TAG_BYTES: u64 = 13;
+	pub const TAG_LIST: u64 = 14;
+	pub const TAG_STRUCT: u64 = 15;
+	pub const TAG_ENUM: u64 = 16;
+	pub const TAG_UNION: u64 = 17;
+	pub const TAG_OPTION: u64 = 18;
+	pub const TAG_UNIT_VARIANT: u64 = 19;
+	pub const TAG_TUPLE_VARIANT: u64 = 20;
+	pub const TAG_GROUP_VARIANT: u64 = 21;
+	pub const TAG_INTERFACE: u64 = 22;
+	pub const TAG_BOX: u64 = 23;
+	pub const TAG_BACKREF: u64 = 24;
+	pub const TAG_NULLABLE: u64 = 0;
+	pub const TAG_INLINE: u64 = 1;
+
+	const fn byte(hash: u64, byte: u8) -> u64 {
+		(hash ^ byte as u64).wrapping_mul(PRIME)
+	}
+
+	const fn word(hash: u64, word: u64) -> u64 {
+		let mut hash = hash;
+		let mut shift = 0;
+		while shift < 64 {
+			hash = byte(hash, (word >> shift) as u8);
+			shift += 8;
+		}
+		hash
+	}
+
+	/// The state of one fingerprint walk.
+	///
+	/// `indices` assigns each visited type a small ordinal in traversal order. A repeated type mixes
+	/// its ordinal as a back-reference instead of recursing; the `TypeId` itself is never hashed, so
+	/// the result is platform-independent for a fixed traversal order.
+	#[derive(Default)]
+	pub struct Fingerprinter {
+		hash: u64,
+		indices: HashMap<TypeId, u32>,
+	}
+
+	impl Fingerprinter {
+		pub fn new() -> Self {
+			Self {
+				hash: SEED,
+				indices: HashMap::new(),
+			}
+		}
+
+		pub fn finish(self) -> u64 {
+			self.hash
+		}
+
+		/// Mixes one structural tag or ordinal.
+		pub fn mix(&mut self, value: u64) {
+			self.hash = word(self.hash, value);
+		}
+
+		/// Mixes raw bytes, used for interface names.
+		pub fn mix_str(&mut self, text: &str) {
+			for &value in text.as_bytes() {
+				self.hash = byte(self.hash, value);
+			}
+		}
+
+		/// Enters a type. Returns `false` after mixing a back-reference when the type was already
+		/// visited, so callers must not walk its fields again.
+		pub fn enter(&mut self, id: TypeId) -> bool {
+			if let Some(&index) = self.indices.get(&id) {
+				self.mix(TAG_BACKREF);
+				self.mix(index as u64);
+				false
+			} else {
+				let index = self.indices.len() as u32;
+				self.indices.insert(id, index);
+				true
+			}
+		}
+	}
+
+	/// The fingerprint of a type's field shape.
+	pub fn field<T: crate::Field>() -> u64 {
+		let mut state = Fingerprinter::new();
+		T::fingerprint(&mut state);
+		state.finish()
+	}
+
+	/// The fingerprint of a struct's root shape.
+	pub fn codec<T: crate::Codec>() -> u64 {
+		let mut state = Fingerprinter::new();
+		T::fingerprint(&mut state);
+		state.finish()
+	}
+
+	/// The fingerprint of a union's shape.
+	pub fn union<T: crate::union_layout::UnionField>() -> u64 {
+		let mut state = Fingerprinter::new();
+		T::fingerprint(&mut state);
+		state.finish()
+	}
+}
+
+/// Compile-time layout vocabulary shared with the derive.
+///
+/// This is public because generated code names it, not because it is a stable extension point.
 #[doc(hidden)]
 pub mod union_layout;
 
@@ -63,36 +201,6 @@ use capnp::{
 };
 
 use crate::union_layout::{FieldPlacement, Spec, option_spec};
-
-/// How a field occupies the wire.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wire {
-	/// Occupies no space. A union member can be `Void`.
-	Void,
-	/// A data-section field, with `lg` the base-2 logarithm of its size in bits.
-	Data(u8),
-	/// A pointer-section field.
-	Pointer,
-}
-
-/// The result of laying out a struct's fields.
-pub struct LayoutSpec<const N: usize> {
-	/// Words in the data section.
-	pub data_words: u16,
-	/// Words in the pointer section.
-	pub pointer_words: u16,
-	/// Each field's offset, in units of the field's own size.
-	pub offsets: [u32; N],
-}
-
-impl<const N: usize> LayoutSpec<N> {
-	pub const fn struct_size(&self) -> StructSize {
-		StructSize {
-			data: self.data_words,
-			pointers: self.pointer_words,
-		}
-	}
-}
 
 /// One set of padding holes, mirroring `StructLayout::HoleSet` from the Cap'n Proto compiler.
 ///
@@ -228,32 +336,22 @@ impl Top {
 	}
 }
 
-/// Lays out fields, in ordinal order, exactly as the Cap'n Proto compiler would.
-pub const fn layout<const N: usize>(fields: [Wire; N]) -> LayoutSpec<N> {
-	let mut top = Top::new();
-	let mut offsets = [0u32; N];
-	let mut index = 0;
-	while index < N {
-		offsets[index] = match fields[index] {
-			Wire::Void => 0,
-			Wire::Pointer => top.add_pointer(),
-			Wire::Data(lg) => top.add_data(lg),
-		};
-		index += 1;
-	}
-	LayoutSpec {
-		data_words: top.data_words,
-		pointer_words: top.pointer_words,
-		offsets,
-	}
-}
-
 /// A type that can occupy one field of a capnp struct.
-pub trait Field: Sized {
-	const WIRE: Wire;
+pub trait Field: Sized + 'static {
+	/// The field's wire layout: data, pointer, or the inline union an `Option<scalar>` needs.
+	#[doc(hidden)]
+	const SPEC: Spec;
 
-	fn encode(&self, builder: &mut StructBuilder<'_>, offset: u32) -> Result<()>;
-	fn decode(reader: &StructReader<'_>, offset: u32) -> Result<Self>;
+	/// The ordinals this field occupies in its parent: 1 normally, 2 for an inline union.
+	#[doc(hidden)]
+	const ORDINAL_COUNT: u16 = 1;
+
+	fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()>;
+	fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self>;
+
+	/// Mixes this field's structural wire shape into a fingerprint walk.
+	#[doc(hidden)]
+	fn fingerprint(state: &mut fingerprint::Fingerprinter);
 }
 
 /// A field type that is always represented by a pointer, which is what makes `Option<T>` mean
@@ -265,59 +363,79 @@ pub trait PointerValue: Field {}
 /// Most implementations encode a capnp list. `u8` is the exception: `Vec<u8>` is encoded as a
 /// capnp `Data` blob, because that is the natural wire type for bytes. `List(UInt8)` is therefore
 /// not expressible through this type; a separate wrapper would be needed if it ever is.
-pub trait VecElement: Sized {
+pub trait VecElement: Sized + 'static {
+	/// Whether `Vec<Self>` is encoded as `Data` rather than a list of `Self`.
+	#[doc(hidden)]
+	const IS_DATA: bool = false;
+
 	fn encode_vec(values: &[Self], pointer: PointerBuilder<'_>) -> Result<()>;
 	fn decode_vec(pointer: &PointerReader<'_>) -> Result<Vec<Self>>;
+
+	/// Mixes one list element's structural wire shape into a fingerprint walk.
+	#[doc(hidden)]
+	fn fingerprint(state: &mut fingerprint::Fingerprinter);
 }
 
-/// An `Option<T>` field: nullability for pointer types, an inline `none`/`some` union for scalar
-/// types.
-pub trait OptionalField: Sized {
-	const SPEC: Spec;
-	/// The ordinals this field occupies in its parent: 1 for a pointer, 2 for an inline union.
-	const ORDINAL_COUNT: u16;
-
-	fn encode_optional(
-		&self,
-		builder: &mut StructBuilder<'_>,
-		placement: &FieldPlacement,
-	) -> Result<()>;
-
-	fn decode_optional(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self>;
+/// Zeroes a field's storage so an inactive union member is not left behind when the caller reuses
+/// a builder.
+fn clear_field<T: Field>(builder: &mut StructBuilder<'_>, offset: u32) -> Result<()> {
+	match T::SPEC {
+		Spec::Void => Ok(()),
+		Spec::Data(0) => {
+			builder.set_bool_field(offset as usize, false);
+			Ok(())
+		}
+		Spec::Data(3) => {
+			builder.set_data_field::<u8>(offset as usize, 0);
+			Ok(())
+		}
+		Spec::Data(4) => {
+			builder.set_data_field::<u16>(offset as usize, 0);
+			Ok(())
+		}
+		Spec::Data(5) => {
+			builder.set_data_field::<u32>(offset as usize, 0);
+			Ok(())
+		}
+		Spec::Data(6) => {
+			builder.set_data_field::<u64>(offset as usize, 0);
+			Ok(())
+		}
+		Spec::Pointer => {
+			builder.reborrow().get_pointer_field(offset as usize).clear();
+			Ok(())
+		}
+		Spec::Data(_) => Err(capnp::Error::failed("unsupported field width".to_owned())),
+		Spec::Group(_) | Spec::Union(_) => {
+			Err(capnp::Error::failed("nested unions are not supported".to_owned()))
+		}
+	}
 }
 
-impl<T: Field> OptionalField for Option<T> {
-	const SPEC: Spec = option_spec(T::WIRE);
-	const ORDINAL_COUNT: u16 = match T::WIRE {
-		Wire::Pointer => 1,
-		Wire::Void | Wire::Data(_) => 2,
+impl<T: Field> Field for Option<T> {
+	const SPEC: Spec = option_spec(T::SPEC);
+	const ORDINAL_COUNT: u16 = match Self::SPEC {
+		Spec::Pointer => 1,
+		_ => 2,
 	};
-
-	fn encode_optional(
-		&self,
-		builder: &mut StructBuilder<'_>,
-		placement: &FieldPlacement,
-	) -> Result<()> {
+	fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()> {
 		match Self::SPEC {
-			Spec::Pointer => match placement {
-				FieldPlacement::Offset(offset) => match self {
-					Some(value) => T::encode(value, builder, *offset),
-					None => {
-						builder.reborrow().get_pointer_field(*offset as usize).clear();
-						Ok(())
-					}
-				},
-				_ => Err(capnp::Error::failed("a pointer Option needs a pointer placement".to_owned())),
-			},
+			Spec::Pointer => {
+				let offset = placement.as_offset()?;
+				match self {
+					Some(value) => T::encode(value, builder, &FieldPlacement::Offset(offset)),
+					None => clear_field::<T>(builder, offset),
+				}
+			}
 			Spec::Union(_) => match placement {
 				FieldPlacement::Union(context) => match self {
 					Some(value) => {
 						builder.set_data_field::<u16>(context.discriminant as usize, 1);
-						T::encode(value, builder, context.offsets[1])
+						T::encode(value, builder, &FieldPlacement::Offset(context.offsets[1]))
 					}
 					None => {
 						builder.set_data_field::<u16>(context.discriminant as usize, 0);
-						Ok(())
+						clear_field::<T>(builder, context.offsets[1])
 					}
 				},
 				_ => Err(capnp::Error::failed("a scalar Option needs a union placement".to_owned())),
@@ -326,30 +444,37 @@ impl<T: Field> OptionalField for Option<T> {
 		}
 	}
 
-	fn decode_optional(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
+	fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
 		match Self::SPEC {
-			Spec::Pointer => match placement {
-				FieldPlacement::Offset(offset) => {
-					if reader.is_pointer_field_null(*offset as usize) {
-						Ok(None)
-					} else {
-						Ok(Some(T::decode(reader, *offset)?))
-					}
+			Spec::Pointer => {
+				let offset = placement.as_offset()?;
+				if reader.is_pointer_field_null(offset as usize) {
+					Ok(None)
+				} else {
+					Ok(Some(T::decode(reader, &FieldPlacement::Offset(offset))?))
 				}
-				_ => Err(capnp::Error::failed("a pointer Option needs a pointer placement".to_owned())),
-			},
+			}
 			Spec::Union(_) => match placement {
 				FieldPlacement::Union(context) => {
 					match reader.get_data_field::<u16>(context.discriminant as usize) {
 						0 => Ok(None),
-						1 => Ok(Some(T::decode(reader, context.offsets[1])?)),
-						other => Err(capnp::Error::failed(format!("unknown Option discriminant {other}",))),
+						1 => Ok(Some(T::decode(reader, &FieldPlacement::Offset(context.offsets[1]))?)),
+						other => Err(capnp::Error::failed(format!("unknown Option discriminant {other}"))),
 					}
 				}
 				_ => Err(capnp::Error::failed("a scalar Option needs a union placement".to_owned())),
 			},
 			_ => Err(capnp::Error::failed("unsupported Option layout".to_owned())),
 		}
+	}
+
+	fn fingerprint(state: &mut fingerprint::Fingerprinter) {
+		state.mix(fingerprint::TAG_OPTION);
+		state.mix(match T::SPEC {
+			Spec::Pointer => fingerprint::TAG_NULLABLE,
+			_ => fingerprint::TAG_INLINE,
+		});
+		T::fingerprint(state);
 	}
 }
 
@@ -360,10 +485,16 @@ pub trait Codec: Sized + Send + 'static {
 	/// The generated builder type, so a message root can be initialized without naming it.
 	type Init<'a>: FromPointerBuilder<'a> + Into<StructBuilder<'a>>;
 
+	/// Writes over the target struct. Like `capnpc`, this does not canonicalize the message:
+	/// inactive union members and padding keep whatever bytes the builder already held.
 	fn encode_into(&self, builder: &mut StructBuilder<'_>) -> Result<()>;
 	fn decode_from(reader: StructReader<'_>) -> Result<Self>;
 
 	fn decode_root(reader: &Reader<OwnedSegments>) -> Result<Self>;
+
+	/// Mixes this struct's structural wire shape into a fingerprint walk.
+	#[doc(hidden)]
+	fn fingerprint(state: &mut fingerprint::Fingerprinter);
 }
 
 /// Encodes a value as one capnp message.
@@ -387,107 +518,118 @@ pub fn from_bytes<T: Codec>(bytes: &[u8]) -> Result<T> {
 }
 
 impl Field for bool {
-	const WIRE: Wire = Wire::Data(0);
+	const SPEC: Spec = Spec::Data(0);
 
-	fn encode(&self, builder: &mut StructBuilder<'_>, offset: u32) -> Result<()> {
+	fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()> {
+		let offset = placement.as_offset()?;
 		builder.set_bool_field(offset as usize, *self);
 		Ok(())
 	}
 
-	fn decode(reader: &StructReader<'_>, offset: u32) -> Result<Self> {
-		Ok(reader.get_bool_field(offset as usize))
+	fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
+		Ok(reader.get_bool_field(placement.as_offset()? as usize))
+	}
+
+	fn fingerprint(state: &mut fingerprint::Fingerprinter) {
+		state.mix(fingerprint::TAG_BOOL);
 	}
 }
 
 macro_rules! data_field {
-	($ty:ty, $lg:expr) => {
+	($ty:ty, $lg:expr, $tag:expr) => {
 		impl Field for $ty {
-			const WIRE: Wire = Wire::Data($lg);
+			const SPEC: Spec = Spec::Data($lg);
 
-			fn encode(&self, builder: &mut StructBuilder<'_>, offset: u32) -> Result<()> {
+			fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()> {
+				let offset = placement.as_offset()?;
 				builder.set_data_field::<$ty>(offset as usize, *self);
 				Ok(())
 			}
 
-			fn decode(reader: &StructReader<'_>, offset: u32) -> Result<Self> {
-				Ok(reader.get_data_field::<$ty>(offset as usize))
+			fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
+				Ok(reader.get_data_field::<$ty>(placement.as_offset()? as usize))
+			}
+
+			fn fingerprint(state: &mut fingerprint::Fingerprinter) {
+				state.mix($tag);
 			}
 		}
 	};
 }
 
-data_field!(u8, 3);
-data_field!(i8, 3);
-data_field!(u16, 4);
-data_field!(i16, 4);
-data_field!(u32, 5);
-data_field!(i32, 5);
-data_field!(f32, 5);
-data_field!(u64, 6);
-data_field!(i64, 6);
-data_field!(f64, 6);
+data_field!(u8, 3, fingerprint::TAG_U8);
+data_field!(i8, 3, fingerprint::TAG_I8);
+data_field!(u16, 4, fingerprint::TAG_U16);
+data_field!(i16, 4, fingerprint::TAG_I16);
+data_field!(u32, 5, fingerprint::TAG_U32);
+data_field!(i32, 5, fingerprint::TAG_I32);
+data_field!(f32, 5, fingerprint::TAG_F32);
+data_field!(u64, 6, fingerprint::TAG_U64);
+data_field!(i64, 6, fingerprint::TAG_I64);
+data_field!(f64, 6, fingerprint::TAG_F64);
 
 impl Field for String {
-	const WIRE: Wire = Wire::Pointer;
+	const SPEC: Spec = Spec::Pointer;
 
-	fn encode(&self, builder: &mut StructBuilder<'_>, offset: u32) -> Result<()> {
+	fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()> {
+		let offset = placement.as_offset()?;
 		builder.reborrow().get_pointer_field(offset as usize).set_text(self.as_str().into());
 		Ok(())
 	}
 
-	fn decode(reader: &StructReader<'_>, offset: u32) -> Result<Self> {
+	fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
+		let offset = placement.as_offset()?;
 		let text = reader.get_pointer_field(offset as usize).get_text(None)?;
 		Ok(text.to_str().map_err(|error| capnp::Error::failed(error.to_string()))?.to_owned())
+	}
+
+	fn fingerprint(state: &mut fingerprint::Fingerprinter) {
+		state.mix(fingerprint::TAG_TEXT);
 	}
 }
 
 impl PointerValue for String {}
 
-impl<T: PointerValue> Field for Option<T> {
-	const WIRE: Wire = Wire::Pointer;
-
-	fn encode(&self, builder: &mut StructBuilder<'_>, offset: u32) -> Result<()> {
-		match self {
-			Some(value) => T::encode(value, builder, offset),
-			None => {
-				builder.reborrow().get_pointer_field(offset as usize).clear();
-				Ok(())
-			}
-		}
-	}
-
-	fn decode(reader: &StructReader<'_>, offset: u32) -> Result<Self> {
-		if reader.is_pointer_field_null(offset as usize) {
-			Ok(None)
-		} else {
-			Ok(Some(T::decode(reader, offset)?))
-		}
-	}
-}
-
 impl<T: VecElement> Field for Vec<T> {
-	const WIRE: Wire = Wire::Pointer;
+	const SPEC: Spec = Spec::Pointer;
 
-	fn encode(&self, builder: &mut StructBuilder<'_>, offset: u32) -> Result<()> {
+	fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()> {
+		let offset = placement.as_offset()?;
 		T::encode_vec(self, builder.reborrow().get_pointer_field(offset as usize))
 	}
 
-	fn decode(reader: &StructReader<'_>, offset: u32) -> Result<Self> {
-		T::decode_vec(&reader.get_pointer_field(offset as usize))
+	fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
+		T::decode_vec(&reader.get_pointer_field(placement.as_offset()? as usize))
+	}
+
+	fn fingerprint(state: &mut fingerprint::Fingerprinter) {
+		if T::IS_DATA {
+			state.mix(fingerprint::TAG_BYTES);
+		} else {
+			state.mix(fingerprint::TAG_LIST);
+			T::fingerprint(state);
+		}
 	}
 }
 
 impl<T: VecElement> PointerValue for Vec<T> {}
 
 impl<T: PointerValue> Field for Box<T> {
-	const WIRE: Wire = Wire::Pointer;
+	const SPEC: Spec = Spec::Pointer;
 
-	fn encode(&self, builder: &mut StructBuilder<'_>, offset: u32) -> Result<()> {
-		T::encode(self.as_ref(), builder, offset)
+	fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()> {
+		let offset = placement.as_offset()?;
+		T::encode(self.as_ref(), builder, &FieldPlacement::Offset(offset))
 	}
 
-	fn decode(reader: &StructReader<'_>, offset: u32) -> Result<Self> {
-		Ok(Box::new(T::decode(reader, offset)?))
+	fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
+		let offset = placement.as_offset()?;
+		Ok(Box::new(T::decode(reader, &FieldPlacement::Offset(offset))?))
+	}
+
+	fn fingerprint(state: &mut fingerprint::Fingerprinter) {
+		state.mix(fingerprint::TAG_BOX);
+		T::fingerprint(state);
 	}
 }
 
@@ -514,11 +656,17 @@ macro_rules! primitive_list_element {
 				}
 				Ok(values)
 			}
+
+			fn fingerprint(state: &mut fingerprint::Fingerprinter) {
+				<$ty as Field>::fingerprint(state);
+			}
 		}
 	};
 }
 
 impl VecElement for u8 {
+	const IS_DATA: bool = true;
+
 	fn encode_vec(values: &[Self], mut pointer: PointerBuilder<'_>) -> Result<()> {
 		pointer.set_data(values);
 		Ok(())
@@ -526,6 +674,10 @@ impl VecElement for u8 {
 
 	fn decode_vec(pointer: &PointerReader<'_>) -> Result<Vec<Self>> {
 		Ok(pointer.get_data(None)?.to_vec())
+	}
+
+	fn fingerprint(state: &mut fingerprint::Fingerprinter) {
+		state.mix(fingerprint::TAG_BYTES);
 	}
 }
 
@@ -564,25 +716,8 @@ impl VecElement for String {
 		}
 		Ok(values)
 	}
-}
 
-#[cfg(test)]
-mod tests {
-	use super::{Wire, layout};
-
-	#[test]
-	fn data_offsets_are_not_limited_to_16_bits() {
-		// A legal capnp struct can have 65,535 data words; a byte-or-smaller field after the
-		// first 64 KiB therefore has an offset beyond `u16::MAX`.
-		let mut bytes = [Wire::Data(6); 8193];
-		bytes[8192] = Wire::Data(3);
-		let spec = layout(bytes);
-		assert_eq!(spec.data_words, 8193);
-		assert_eq!(spec.offsets[8192], 65_536);
-
-		let mut bits = [Wire::Data(6); 8193];
-		bits[8192] = Wire::Data(0);
-		let spec = layout(bits);
-		assert_eq!(spec.offsets[8192], 524_288);
+	fn fingerprint(state: &mut fingerprint::Fingerprinter) {
+		<String as Field>::fingerprint(state);
 	}
 }

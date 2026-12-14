@@ -60,3 +60,9 @@ struct Linked {
   value @0 :UInt32;
   next @1 :Linked;
 }
+
+struct PinnedOptionalText {
+  before @0 :UInt16;
+  note @1 :Text;
+  after @2 :UInt32;
+}

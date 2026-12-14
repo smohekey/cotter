@@ -1,0 +1,56 @@
+//! The client side of an RPC interface.
+
+use std::{fmt, future::Future, pin::Pin, sync::Arc};
+
+use crate::Fault;
+
+/// A boxed, `Send` future. Generated proxies and dispatchers hand these across the boundary.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// The connection a generated client calls through.
+///
+/// The wire core implements this; tests can implement it in-process. `target` is the object's
+/// export handle, `interface` its structural fingerprint, and `method` the method ordinal.
+pub trait Caller: Send + Sync {
+	fn call(
+		&self,
+		target: u64,
+		interface: u64,
+		method: u16,
+		params: Vec<u8>,
+	) -> BoxFuture<'_, Result<Vec<u8>, Fault>>;
+}
+
+/// The client proxy generated for every `#[rpc]` trait.
+///
+/// One proxy serves every interface: the generated impls use their own interface fingerprint, so a
+/// proxy can implement a trait and all of its RPC supertraits at once.
+#[derive(Clone)]
+pub struct Proxy {
+	caller: Arc<dyn Caller>,
+	target: u64,
+}
+
+impl Proxy {
+	pub fn new(caller: Arc<dyn Caller>, target: u64) -> Self {
+		Self {
+			caller,
+			target,
+		}
+	}
+
+	pub fn target(&self) -> u64 {
+		self.target
+	}
+
+	/// Calls one method on this proxy's target.
+	pub async fn call(&self, interface: u64, method: u16, params: Vec<u8>) -> Result<Vec<u8>, Fault> {
+		self.caller.call(self.target, interface, method, params).await
+	}
+}
+
+impl fmt::Debug for Proxy {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.debug_struct("Proxy").field("target", &self.target).finish_non_exhaustive()
+	}
+}

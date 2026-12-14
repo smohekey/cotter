@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: an inline union member must occupy one ordinal: a scalar `Option` inside a variant would be a nested union, so use a pointer option or a wrapper struct
+ --> tests/ui/optional_scalar_in_tuple_variant.rs:3:10
+  |
+3 | #[derive(Capnp)]
+  |          ^^^^^ evaluation of `_` failed here

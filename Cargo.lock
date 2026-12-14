@@ -61,8 +61,10 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "cotter-client",
+ "cotter-codec",
  "cotter-core",
  "cotter-proto",
+ "cotter-rpc",
  "cotter-server",
  "cotter-transport",
  "cotter-transport-local",
@@ -97,6 +99,7 @@ dependencies = [
 name = "cotter-codec-derive"
 version = "0.1.0-alpha.1"
 dependencies = [
+ "proc-macro-crate",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -118,10 +121,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "cotter-facade-probe"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "cotter",
+ "cotter-codec",
+]
+
+[[package]]
 name = "cotter-proto"
 version = "0.1.0-alpha.1"
 dependencies = [
  "capnp",
+]
+
+[[package]]
+name = "cotter-rpc"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "cotter-codec",
+ "cotter-rpc-derive",
+ "tokio",
+]
+
+[[package]]
+name = "cotter-rpc-derive"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "cotter-rpc-probe"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "cotter-rpc",
 ]
 
 [[package]]
@@ -366,6 +403,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
+name = "proc-macro-crate"
+version = "3.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f"
+dependencies = [
+ "toml_edit",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -595,6 +641,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml_edit"
+version = "0.25.21+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "88497dab46de5bf343ec66b05c251e48c6213f3e9170c70a70a823f7abe886a4"
+dependencies = [
+ "indexmap",
+ "toml_datetime",
+ "toml_parser",
+ "winnow",
+]
+
+[[package]]
 name = "toml_parser"
 version = "1.1.7+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -680,6 +738,9 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+dependencies = [
+ "memchr",
+]
 
 [[package]]
 name = "xtask"

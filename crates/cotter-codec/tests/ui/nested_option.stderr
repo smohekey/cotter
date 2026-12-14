@@ -1,0 +1,5 @@
+error: options do not nest: `Option<Option<T>>` has no wire representation
+ --> tests/ui/nested_option.rs:5:9
+  |
+5 |     value: Option<Option<String>>,
+  |            ^^^^^^^^^^^^^^^^^^^^^^

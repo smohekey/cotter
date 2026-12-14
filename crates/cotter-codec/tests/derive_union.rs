@@ -508,3 +508,60 @@ fn optional_scalars_match_capnpc() {
 		assert_eq!(from_bytes::<Maybe>(&capnpc_maybe_bytes(&value)).expect("decode"), value);
 	}
 }
+
+#[test]
+fn none_clears_a_previous_scalar_option() {
+	let mut message = capnp::message::Builder::new_default();
+	{
+		let init: <Maybe as Codec>::Init<'_> = message.init_root();
+		let mut builder: capnp::private::layout::StructBuilder<'_> = init.into();
+		Maybe {
+			before: 1,
+			maybe: Some(7),
+			after: 2,
+		}
+		.encode_into(&mut builder)
+		.expect("encode some");
+		Maybe {
+			before: 1,
+			maybe: None,
+			after: 2,
+		}
+		.encode_into(&mut builder)
+		.expect("encode none");
+	}
+	let mut bytes = Vec::new();
+	capnp::serialize::write_message(&mut bytes, &message).expect("serialize");
+	assert_eq!(
+		bytes,
+		to_bytes(&Maybe {
+			before: 1,
+			maybe: None,
+			after: 2,
+		})
+		.expect("fresh encode"),
+	);
+}
+
+#[derive(Capnp, PartialEq, Debug)]
+enum OptionalMember {
+	Empty,
+	Text(Option<String>),
+}
+
+#[derive(Capnp, PartialEq, Debug)]
+struct MemberHolder {
+	#[cotter(union)]
+	payload: OptionalMember,
+}
+
+#[test]
+fn pointer_options_work_as_union_members() {
+	for text in [None, Some("hello".to_owned()), Some(String::new())] {
+		let value = MemberHolder {
+			payload: OptionalMember::Text(text),
+		};
+		let bytes = to_bytes(&value).expect("encode");
+		assert_eq!(from_bytes::<MemberHolder>(&bytes).expect("decode"), value);
+	}
+}

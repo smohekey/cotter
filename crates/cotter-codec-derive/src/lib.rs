@@ -3,13 +3,20 @@
 //! The derive computes nothing at run time: it emits a const layout (using the same algorithm as
 //! the Cap'n Proto compiler), the field codecs, and the small reader/builder plumbing that lets
 //! `capnp`'s message and list machinery use the type.
+//!
+//! Generated paths are resolved from the consuming manifest. `cotter` or `cotter-rpc` wins
+//! resolution whenever either appears, even as a dev-dependency, and must be a normal dependency;
+//! `cotter-codec` is used only when neither runtime is present. A dev-dependency-only entry
+//! resolves for tests but is missing from the library target.
 
 use std::collections::BTreeSet;
+
+mod paths;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use syn::{DeriveInput, Error, Fields, Ident, LitInt, Result, Type};
+use syn::{DeriveInput, Error, Fields, Ident, LitInt, Result, Type, ext::IdentExt};
 
 #[proc_macro_derive(Capnp, attributes(cotter))]
 pub fn derive_capnp(input: TokenStream) -> TokenStream {
@@ -43,37 +50,60 @@ struct Spec {
 	ty: Type,
 	ordinal: u32,
 	union: bool,
-	optional: bool,
-}
-
-fn is_option(ty: &Type) -> bool {
-	let Type::Path(path) = ty else {
-		return false;
-	};
-	let Some(segment) = path.path.segments.last() else {
-		return false;
-	};
-	if segment.ident != "Option" {
-		return false;
-	}
-	matches!(
-		&segment.arguments,
-		syn::PathArguments::AngleBracketed(arguments) if arguments.args.len() == 1
-	)
 }
 
 fn field_span(spec: &Spec) -> TokenStream2 {
+	let codec = paths::codec();
 	let ty = &spec.ty;
 	if spec.union {
 		quote! {
-			<#ty as ::cotter_codec::union_layout::UnionField>::ORDINAL_COUNT as u32
-		}
-	} else if spec.optional {
-		quote! {
-			<#ty as ::cotter_codec::OptionalField>::ORDINAL_COUNT as u32
+			<#ty as #codec::union_layout::UnionField>::ORDINAL_COUNT as u32
 		}
 	} else {
-		quote! { 1u32 }
+		quote! {
+			<#ty as #codec::Field>::ORDINAL_COUNT as u32
+		}
+	}
+}
+
+/// The `T` in `Option<T>`, when the type is written that way.
+fn option_inner(ty: &Type) -> Option<&Type> {
+	let Type::Path(path) = ty else {
+		return None;
+	};
+	let segment = path.path.segments.last()?;
+	if segment.ident != "Option" {
+		return None;
+	}
+	let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+		return None;
+	};
+	let mut types = arguments.args.iter().filter_map(|argument| match argument {
+		syn::GenericArgument::Type(ty) => Some(ty),
+		_ => None,
+	});
+	let inner = types.next()?;
+	if types.next().is_some() {
+		return None;
+	}
+	Some(inner)
+}
+
+/// `Option<Option<T>>` has no wire representation: both layers would use the same pointer or
+/// union slot, so `Some(None)` would decode as `None`.
+fn is_nested_option(ty: &Type) -> bool {
+	option_inner(ty).and_then(option_inner).is_some()
+}
+
+/// Rejects a union member that is itself an inline union, such as a scalar `Option`.
+fn variant_field_assert(ty: &Type) -> TokenStream2 {
+	let codec = paths::codec();
+	quote! {
+		const _: () = assert!(
+			<#ty as #codec::Field>::ORDINAL_COUNT == 1,
+			"an inline union member must occupy one ordinal: a scalar `Option` inside a variant \
+			 would be a nested union, so use a pointer option or a wrapper struct",
+		);
 	}
 }
 
@@ -109,6 +139,7 @@ fn field_attr(attributes: &[syn::Attribute]) -> Result<FieldAttrs> {
 }
 
 fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStream2> {
+	let codec = paths::codec();
 	let fields = match &data.fields {
 		Fields::Named(fields) => &fields.named,
 		_ => {
@@ -130,12 +161,17 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 
 	let mut specs = Vec::with_capacity(fields.len());
 	for (position, field) in fields.iter().enumerate() {
+		if is_nested_option(&field.ty) {
+			return Err(Error::new_spanned(
+				&field.ty,
+				"options do not nest: `Option<Option<T>>` has no wire representation",
+			));
+		}
 		specs.push(Spec {
 			ident: field.ident.clone().expect("named fields always have identifiers"),
 			ty: field.ty.clone(),
 			ordinal: attributes[position].ordinal.unwrap_or(position as u32),
 			union: attributes[position].union,
-			optional: !attributes[position].union && is_option(&field.ty),
 		});
 	}
 
@@ -144,8 +180,9 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 	let builder = format_ident!("__Cotter{}Builder", name);
 	let upper = name.to_string().to_uppercase();
 
-	let (setup, encode, decode, struct_size) = if specs.iter().any(|spec| spec.union || spec.optional)
-	{
+	let fingerprint_name = format_ident!("__cotter_fingerprint_{}", name.unraw());
+
+	let (setup, encode, decode, struct_size) = {
 		let pinned = attributes.iter().any(|attribute| attribute.ordinal.is_some());
 		let mut order: Vec<usize> = (0..specs.len()).collect();
 		if pinned {
@@ -167,23 +204,31 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 
 		let mut ordinal_asserts = Vec::new();
 		if pinned {
-			let first_ordinal = specs[order[0]].ordinal;
+			let first = &specs[order[0]];
+			let first_ordinal = first.ordinal;
+			let first_ident = &first.ident;
+			let first_message =
+				format!("wire ordinals must start at 0: `{first_ident}` has ordinal {first_ordinal}");
 			ordinal_asserts.push(quote! {
-				const _: () = assert!(
-					#first_ordinal == 0,
-					"wire ordinals must start at 0",
-				);
+				const _: () = assert!(#first_ordinal == 0, #first_message);
 			});
 			for pair in order.windows(2) {
 				let previous = &specs[pair[0]];
 				let next = &specs[pair[1]];
 				let previous_ordinal = previous.ordinal;
 				let next_ordinal = next.ordinal;
+				let previous_ident = &previous.ident;
+				let next_ident = &next.ident;
 				let span = field_span(previous);
+				let message = format!(
+					"wire ordinals must form a contiguous block: `{next_ident}` has ordinal \
+					 {next_ordinal}, but `{previous_ident}` (ordinal {previous_ordinal}) does not \
+					 end directly before it",
+				);
 				ordinal_asserts.push(quote! {
 					const _: () = assert!(
 						#next_ordinal == #previous_ordinal + #span,
-						"wire ordinals must form a contiguous block, including inline union members",
+						#message,
 					);
 				});
 			}
@@ -195,6 +240,8 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 			let last_ordinal = last.ordinal;
 			let last_span = field_span(last);
 			quote! { #last_ordinal + #last_span }
+		} else if specs.is_empty() {
+			quote! { 0u32 }
 		} else {
 			let parts: Vec<_> = specs.iter().map(field_span).collect();
 			quote! { #(#parts)+* }
@@ -206,24 +253,40 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 			let ty = &spec.ty;
 			if spec.union {
 				quote! {
-					::cotter_codec::union_layout::Spec::Union(
-						<#ty as ::cotter_codec::union_layout::UnionField>::SPEC,
+					#codec::union_layout::Spec::Union(
+						<#ty as #codec::union_layout::UnionField>::SPEC,
 					)
-				}
-			} else if spec.optional {
-				quote! {
-					<#ty as ::cotter_codec::OptionalField>::SPEC
 				}
 			} else {
 				quote! {
-					::cotter_codec::union_layout::Spec::from_wire(
-						<#ty as ::cotter_codec::Field>::WIRE,
-					)
+					<#ty as #codec::Field>::SPEC
 				}
 			}
 		});
+		let fingerprint_items = order.iter().map(|&index| {
+			let spec = &specs[index];
+			let ty = &spec.ty;
+			let ordinal = spec.ordinal;
+			let fingerprint = if spec.union {
+				quote! { <#ty as #codec::union_layout::UnionField>::fingerprint(state) }
+			} else {
+				quote! { <#ty as #codec::Field>::fingerprint(state) }
+			};
+			quote! {
+				state.mix(#ordinal as u64);
+				#fingerprint;
+			}
+		});
 		let mut setup = quote! {
-			const #specs_name: &[::cotter_codec::union_layout::Spec] = &[#(#spec_items),*];
+			#[allow(non_snake_case)]
+			fn #fingerprint_name(state: &mut #codec::fingerprint::Fingerprinter) {
+				if !state.enter(::std::any::TypeId::of::<#name>()) {
+					return;
+				}
+				state.mix(#codec::fingerprint::TAG_STRUCT);
+				#(#fingerprint_items)*
+			}
+			const #specs_name: &[#codec::union_layout::Spec] = &[#(#spec_items),*];
 			#[allow(dead_code)]
 			const #ordinal_name: u32 = #ordinal_count;
 			#(#ordinal_asserts)*
@@ -238,218 +301,164 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 			if spec.union {
 				setup.extend(quote! {
 					const _: () = assert!(
-						<#ty as ::cotter_codec::union_layout::UnionField>::ORDINAL_COUNT >= 2,
+						<#ty as #codec::union_layout::UnionField>::ORDINAL_COUNT >= 2,
 						"an inline union needs at least two members",
 					);
 				});
 				let context = format_ident!("__COTTER_CONTEXT_{}_{}", upper, index);
 				setup.extend(quote! {
-					const #context: ::cotter_codec::union_layout::UnionContext =
-						::cotter_codec::union_layout::union_context(#specs_name, #position as u16);
+					const #context: #codec::union_layout::UnionContext =
+						#codec::union_layout::union_context(#specs_name, #position as u16);
 				});
 				encode.push(quote! {
-					<#ty as ::cotter_codec::union_layout::UnionField>::encode_union(
+					<#ty as #codec::union_layout::UnionField>::encode_union(
 						&self.#ident,
 						builder,
 						&#context,
 					)?;
 				});
 				decode.push(quote! {
-					#ident: <#ty as ::cotter_codec::union_layout::UnionField>::decode_union(
+					#ident: <#ty as #codec::union_layout::UnionField>::decode_union(
 						&reader,
 						&#context,
-					)?
-				});
-			} else if spec.optional {
-				let placement = format_ident!("__COTTER_PLACEMENT_{}_{}", upper, index);
-				setup.extend(quote! {
-					const #placement: ::cotter_codec::union_layout::FieldPlacement =
-						::cotter_codec::union_layout::field_placement(#specs_name, #position as u16);
-				});
-				encode.push(quote! {
-					<#ty as ::cotter_codec::OptionalField>::encode_optional(
-						&self.#ident,
-						builder,
-						&#placement,
-					)?;
-				});
-				decode.push(quote! {
-					#ident: <#ty as ::cotter_codec::OptionalField>::decode_optional(
-						&reader,
-						&#placement,
 					)?
 				});
 			} else {
-				let offset = format_ident!("__COTTER_OFFSET_{}_{}", upper, index);
+				let placement = format_ident!("__COTTER_PLACEMENT_{}_{}", upper, index);
 				setup.extend(quote! {
-					const #offset: u32 = ::cotter_codec::union_layout::offset_of(
-						#specs_name,
-						&[#position as u16],
-					);
+					const #placement: #codec::union_layout::FieldPlacement =
+						#codec::union_layout::field_placement(#specs_name, #position as u16);
 				});
 				encode.push(quote! {
-					<#ty as ::cotter_codec::Field>::encode(&self.#ident, builder, #offset)?;
+					<#ty as #codec::Field>::encode(
+						&self.#ident,
+						builder,
+						&#placement,
+					)?;
 				});
 				decode.push(quote! {
-					#ident: <#ty as ::cotter_codec::Field>::decode(&reader, #offset)?
+					#ident: <#ty as #codec::Field>::decode(
+						&reader,
+						&#placement,
+					)?
 				});
 			}
 		}
 
 		let struct_size = quote! {
-			::cotter_codec::union_layout::struct_size(#specs_name)
+			#codec::union_layout::struct_size(#specs_name)
 		};
-		(setup, encode, decode, struct_size)
-	} else {
-		check_ordinals(&specs)?;
-
-		let count = specs.len();
-		let ordered: Vec<&Spec> = {
-			let mut ordered: Vec<&Spec> = specs.iter().collect();
-			ordered.sort_by_key(|spec| spec.ordinal);
-			ordered
-		};
-
-		let layout_name = format_ident!("__COTTER_LAYOUT_{}", upper);
-		let wire = ordered.iter().map(|spec| {
-			let ty = &spec.ty;
-			quote! { <#ty as ::cotter_codec::Field>::WIRE }
-		});
-		let encode: Vec<_> = specs
-			.iter()
-			.map(|spec| {
-				let ident = &spec.ident;
-				let ty = &spec.ty;
-				let ordinal = spec.ordinal as usize;
-				quote! {
-					<#ty as ::cotter_codec::Field>::encode(
-						&self.#ident,
-						builder,
-						#layout_name.offsets[#ordinal],
-					)?;
-				}
-			})
-			.collect();
-		let decode: Vec<_> = specs
-			.iter()
-			.map(|spec| {
-				let ident = &spec.ident;
-				let ty = &spec.ty;
-				let ordinal = spec.ordinal as usize;
-				quote! {
-					#ident: <#ty as ::cotter_codec::Field>::decode(
-						&reader,
-						#layout_name.offsets[#ordinal],
-					)?
-				}
-			})
-			.collect();
-		let ordinal_name = format_ident!("__COTTER_ORDINALS_{}", upper);
-		let setup = quote! {
-			const #layout_name: ::cotter_codec::LayoutSpec<#count> =
-				::cotter_codec::layout([#(#wire),*]);
-			#[allow(dead_code)]
-			const #ordinal_name: u32 = #count as u32;
-		};
-		let struct_size = quote! { #layout_name.struct_size() };
 		(setup, encode, decode, struct_size)
 	};
 
 	let tokens = quote! {
 		#setup
 
-		impl ::cotter_codec::Codec for #name {
-			const STRUCT_SIZE: ::cotter_codec::capnp::private::layout::StructSize =
+		impl #codec::Codec for #name {
+			const STRUCT_SIZE: #codec::capnp::private::layout::StructSize =
 				#struct_size;
+			fn fingerprint(state: &mut #codec::fingerprint::Fingerprinter) {
+				#fingerprint_name(state);
+			}
 
 			type Init<'a> = #builder<'a>;
 
 			fn encode_into(
 				&self,
-				builder: &mut ::cotter_codec::capnp::private::layout::StructBuilder<'_>,
-			) -> ::cotter_codec::capnp::Result<()> {
+				builder: &mut #codec::capnp::private::layout::StructBuilder<'_>,
+			) -> #codec::capnp::Result<()> {
 				#(#encode)*
 				Ok(())
 			}
 
 			fn decode_from(
-				reader: ::cotter_codec::capnp::private::layout::StructReader<'_>,
-			) -> ::cotter_codec::capnp::Result<Self> {
+				reader: #codec::capnp::private::layout::StructReader<'_>,
+			) -> #codec::capnp::Result<Self> {
 				Ok(Self { #(#decode,)* })
 			}
 
 			fn decode_root(
-				reader: &::cotter_codec::capnp::message::Reader<
-					::cotter_codec::capnp::serialize::OwnedSegments,
+				reader: &#codec::capnp::message::Reader<
+					#codec::capnp::serialize::OwnedSegments,
 				>,
-			) -> ::cotter_codec::capnp::Result<Self> {
+			) -> #codec::capnp::Result<Self> {
 				let root = reader.get_root::<#reader<'_>>()?;
 				Self::decode_from(
-					::cotter_codec::capnp::traits::IntoInternalStructReader::into_internal_struct_reader(root),
+					#codec::capnp::traits::IntoInternalStructReader::into_internal_struct_reader(root),
 				)
 			}
 		}
 
-		impl ::cotter_codec::Field for #name {
-			const WIRE: ::cotter_codec::Wire = ::cotter_codec::Wire::Pointer;
+		impl #codec::Field for #name {
+			const SPEC: #codec::union_layout::Spec =
+				#codec::union_layout::Spec::Pointer;
+			fn fingerprint(state: &mut #codec::fingerprint::Fingerprinter) {
+				#fingerprint_name(state);
+			}
 
 			fn encode(
 				&self,
-				builder: &mut ::cotter_codec::capnp::private::layout::StructBuilder<'_>,
-				offset: u32,
-			) -> ::cotter_codec::capnp::Result<()> {
+				builder: &mut #codec::capnp::private::layout::StructBuilder<'_>,
+				placement: &#codec::union_layout::FieldPlacement,
+			) -> #codec::capnp::Result<()> {
+				let offset = placement.as_offset()?;
 				let mut builder = builder
 					.reborrow()
 					.get_pointer_field(offset as usize)
-					.init_struct(<Self as ::cotter_codec::Codec>::STRUCT_SIZE);
-				<Self as ::cotter_codec::Codec>::encode_into(self, &mut builder)
+					.init_struct(<Self as #codec::Codec>::STRUCT_SIZE);
+				<Self as #codec::Codec>::encode_into(self, &mut builder)
 			}
 
 			fn decode(
-				reader: &::cotter_codec::capnp::private::layout::StructReader<'_>,
-				offset: u32,
-			) -> ::cotter_codec::capnp::Result<Self> {
+				reader: &#codec::capnp::private::layout::StructReader<'_>,
+				placement: &#codec::union_layout::FieldPlacement,
+			) -> #codec::capnp::Result<Self> {
+				let offset = placement.as_offset()?;
 				let reader = reader.get_pointer_field(offset as usize).get_struct(None)?;
-				<Self as ::cotter_codec::Codec>::decode_from(reader)
+				<Self as #codec::Codec>::decode_from(reader)
 			}
 		}
 
-		impl ::cotter_codec::PointerValue for #name {}
+		impl #codec::PointerValue for #name {}
 
-		impl ::cotter_codec::VecElement for #name {
+		impl #codec::VecElement for #name {
+			fn fingerprint(state: &mut #codec::fingerprint::Fingerprinter) {
+				#fingerprint_name(state);
+			}
+
 			fn encode_vec(
 				values: &[Self],
-				pointer: ::cotter_codec::capnp::private::layout::PointerBuilder<'_>,
-			) -> ::cotter_codec::capnp::Result<()> {
-				let mut list: ::cotter_codec::capnp::struct_list::Builder<'_, Self> =
-					::cotter_codec::capnp::traits::FromPointerBuilder::init_pointer(
+				pointer: #codec::capnp::private::layout::PointerBuilder<'_>,
+			) -> #codec::capnp::Result<()> {
+				let mut list: #codec::capnp::struct_list::Builder<'_, Self> =
+					#codec::capnp::traits::FromPointerBuilder::init_pointer(
 						pointer,
 						values.len() as u32,
 					);
 				for (index, value) in values.iter().enumerate() {
 					let element = list.reborrow().get(index as u32);
-					let mut element: ::cotter_codec::capnp::private::layout::StructBuilder<'_> =
+					let mut element: #codec::capnp::private::layout::StructBuilder<'_> =
 						element.into();
-					<Self as ::cotter_codec::Codec>::encode_into(value, &mut element)?;
+					<Self as #codec::Codec>::encode_into(value, &mut element)?;
 				}
 				Ok(())
 			}
 
 			fn decode_vec(
-				pointer: &::cotter_codec::capnp::private::layout::PointerReader<'_>,
-			) -> ::cotter_codec::capnp::Result<Vec<Self>> {
-				let list: ::cotter_codec::capnp::struct_list::Reader<'_, Self> =
-					::cotter_codec::capnp::traits::FromPointerReader::get_from_pointer(
+				pointer: &#codec::capnp::private::layout::PointerReader<'_>,
+			) -> #codec::capnp::Result<Vec<Self>> {
+				let list: #codec::capnp::struct_list::Reader<'_, Self> =
+					#codec::capnp::traits::FromPointerReader::get_from_pointer(
 						pointer,
 						None,
 					)?;
 				let mut values = Vec::with_capacity(list.len() as usize);
 				for index in 0..list.len() {
 					let reader =
-						::cotter_codec::capnp::traits::IntoInternalStructReader::into_internal_struct_reader(
+						#codec::capnp::traits::IntoInternalStructReader::into_internal_struct_reader(
 							list.get(index),
 						);
-					values.push(<Self as ::cotter_codec::Codec>::decode_from(reader)?);
+					values.push(<Self as #codec::Codec>::decode_from(reader)?);
 				}
 				Ok(values)
 			}
@@ -457,107 +466,107 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 
 		#[doc(hidden)]
 		pub struct #reader<'a>(
-			::cotter_codec::capnp::private::layout::StructReader<'a>,
+			#codec::capnp::private::layout::StructReader<'a>,
 		);
 
 		#[doc(hidden)]
 		pub struct #builder<'a>(
-			::cotter_codec::capnp::private::layout::StructBuilder<'a>,
+			#codec::capnp::private::layout::StructBuilder<'a>,
 		);
 
 		impl<'a> ::core::convert::From<
-			::cotter_codec::capnp::private::layout::StructReader<'a>,
+			#codec::capnp::private::layout::StructReader<'a>,
 		> for #reader<'a> {
 			fn from(
-				reader: ::cotter_codec::capnp::private::layout::StructReader<'a>,
+				reader: #codec::capnp::private::layout::StructReader<'a>,
 			) -> Self {
 				Self(reader)
 			}
 		}
 
 		impl<'a> ::core::convert::From<
-			::cotter_codec::capnp::private::layout::StructBuilder<'a>,
+			#codec::capnp::private::layout::StructBuilder<'a>,
 		> for #builder<'a> {
 			fn from(
-				builder: ::cotter_codec::capnp::private::layout::StructBuilder<'a>,
+				builder: #codec::capnp::private::layout::StructBuilder<'a>,
 			) -> Self {
 				Self(builder)
 			}
 		}
 
 		impl<'a> ::core::convert::From<#builder<'a>>
-			for ::cotter_codec::capnp::private::layout::StructBuilder<'a>
+			for #codec::capnp::private::layout::StructBuilder<'a>
 		{
 			fn from(builder: #builder<'a>) -> Self {
 				builder.0
 			}
 		}
 
-		impl<'a> ::cotter_codec::capnp::traits::HasStructSize for #builder<'a> {
-			const STRUCT_SIZE: ::cotter_codec::capnp::private::layout::StructSize =
-				<#name as ::cotter_codec::Codec>::STRUCT_SIZE;
+		impl<'a> #codec::capnp::traits::HasStructSize for #builder<'a> {
+			const STRUCT_SIZE: #codec::capnp::private::layout::StructSize =
+				<#name as #codec::Codec>::STRUCT_SIZE;
 		}
 
-		impl<'a> ::cotter_codec::capnp::traits::IntoInternalStructReader<'a>
+		impl<'a> #codec::capnp::traits::IntoInternalStructReader<'a>
 			for #reader<'a>
 		{
 			fn into_internal_struct_reader(
 				self,
-			) -> ::cotter_codec::capnp::private::layout::StructReader<'a> {
+			) -> #codec::capnp::private::layout::StructReader<'a> {
 				self.0
 			}
 		}
 
-		impl<'a> ::cotter_codec::capnp::traits::FromPointerReader<'a> for #reader<'a> {
+		impl<'a> #codec::capnp::traits::FromPointerReader<'a> for #reader<'a> {
 			fn get_from_pointer(
-				reader: &::cotter_codec::capnp::private::layout::PointerReader<'a>,
-				default: ::core::option::Option<&'a [::cotter_codec::capnp::Word]>,
-			) -> ::cotter_codec::capnp::Result<Self> {
+				reader: &#codec::capnp::private::layout::PointerReader<'a>,
+				default: ::core::option::Option<&'a [#codec::capnp::Word]>,
+			) -> #codec::capnp::Result<Self> {
 				Ok(Self(reader.get_struct(default)?))
 			}
 		}
 
-		impl<'a> ::cotter_codec::capnp::traits::FromPointerBuilder<'a> for #builder<'a> {
+		impl<'a> #codec::capnp::traits::FromPointerBuilder<'a> for #builder<'a> {
 			fn init_pointer(
-				builder: ::cotter_codec::capnp::private::layout::PointerBuilder<'a>,
+				builder: #codec::capnp::private::layout::PointerBuilder<'a>,
 				_size: u32,
 			) -> Self {
-				Self(builder.init_struct(<#name as ::cotter_codec::Codec>::STRUCT_SIZE))
+				Self(builder.init_struct(<#name as #codec::Codec>::STRUCT_SIZE))
 			}
 
 			fn get_from_pointer(
-				builder: ::cotter_codec::capnp::private::layout::PointerBuilder<'a>,
-				default: ::core::option::Option<&'a [::cotter_codec::capnp::Word]>,
-			) -> ::cotter_codec::capnp::Result<Self> {
+				builder: #codec::capnp::private::layout::PointerBuilder<'a>,
+				default: ::core::option::Option<&'a [#codec::capnp::Word]>,
+			) -> #codec::capnp::Result<Self> {
 				Ok(Self(builder.get_struct(
-					<#name as ::cotter_codec::Codec>::STRUCT_SIZE,
+					<#name as #codec::Codec>::STRUCT_SIZE,
 					default,
 				)?))
 			}
 		}
 
-		impl<'a> ::cotter_codec::capnp::traits::SetterInput<#name> for #reader<'a> {
+		impl<'a> #codec::capnp::traits::SetterInput<#name> for #reader<'a> {
 			fn set_pointer_builder(
-				mut pointer: ::cotter_codec::capnp::private::layout::PointerBuilder<'_>,
+				mut pointer: #codec::capnp::private::layout::PointerBuilder<'_>,
 				value: Self,
 				canonicalize: bool,
-			) -> ::cotter_codec::capnp::Result<()> {
+			) -> #codec::capnp::Result<()> {
 				pointer.set_struct(&value.0, canonicalize)
 			}
 		}
 
-		impl ::cotter_codec::capnp::introspect::Introspect for #name {
-			fn introspect() -> ::cotter_codec::capnp::introspect::Type {
-				::cotter_codec::capnp::introspect::TypeVariant::Void.into()
+		impl #codec::capnp::introspect::Introspect for #name {
+			fn introspect() -> #codec::capnp::introspect::Type {
+				#codec::capnp::introspect::TypeVariant::Void.into()
 			}
 		}
 
-		impl ::cotter_codec::capnp::traits::OwnedStruct for #name {
+		impl #codec::capnp::traits::OwnedStruct for #name {
 			type Reader<'a> = #reader<'a>;
 			type Builder<'a> = #builder<'a>;
 		}
 
-		impl ::cotter_codec::capnp::traits::Owned for #name {
+		impl #codec::capnp::traits::Owned for #name {
 			type Reader<'a> = #reader<'a>;
 			type Builder<'a> = #builder<'a>;
 		}
@@ -567,6 +576,7 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 }
 
 fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2> {
+	let codec = paths::codec();
 	if data.variants.iter().any(|variant| !matches!(variant.fields, Fields::Unit)) {
 		return expand_payload_enum(input, data);
 	}
@@ -602,7 +612,6 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 			ty: syn::parse_quote!(()),
 			ordinal: explicit[position].unwrap_or(position as u32),
 			union: false,
-			optional: false,
 		});
 	}
 	check_ordinals(&specs)?;
@@ -642,7 +651,7 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 	let mut union_specs: Vec<&Spec> = specs.iter().collect();
 	union_specs.sort_by_key(|spec| spec.ordinal);
 	let union_spec_items = union_specs.iter().map(|_| {
-		quote! { ::cotter_codec::union_layout::Spec::Void }
+		quote! { #codec::union_layout::Spec::Void }
 	});
 	let union_disc_arms = union_specs.iter().map(|spec| {
 		let ident = &spec.ident;
@@ -658,16 +667,32 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 		})
 		.collect();
 	let union_ordinal_count = specs.len() as u16;
+	let fingerprint_name = format_ident!("__cotter_fingerprint_{}", name.unraw());
+	let fingerprint_items = union_specs.iter().map(|spec| {
+		let ordinal = spec.ordinal;
+		quote! { state.mix(#ordinal as u64); }
+	});
 
 	let tokens = quote! {
-		impl ::cotter_codec::Field for #name {
-			const WIRE: ::cotter_codec::Wire = ::cotter_codec::Wire::Data(4);
+		#[allow(non_snake_case)]
+		fn #fingerprint_name(state: &mut #codec::fingerprint::Fingerprinter) {
+			state.mix(#codec::fingerprint::TAG_ENUM);
+			#(#fingerprint_items)*
+		}
+
+		impl #codec::Field for #name {
+			const SPEC: #codec::union_layout::Spec =
+				#codec::union_layout::Spec::Data(4);
+			fn fingerprint(state: &mut #codec::fingerprint::Fingerprinter) {
+				#fingerprint_name(state);
+			}
 
 			fn encode(
 				&self,
-				builder: &mut ::cotter_codec::capnp::private::layout::StructBuilder<'_>,
-				offset: u32,
-			) -> ::cotter_codec::capnp::Result<()> {
+				builder: &mut #codec::capnp::private::layout::StructBuilder<'_>,
+				placement: &#codec::union_layout::FieldPlacement,
+			) -> #codec::capnp::Result<()> {
+				let offset = placement.as_offset()?;
 				let value: u16 = match self {
 					#(#encode_arms,)*
 				};
@@ -676,12 +701,13 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 			}
 
 			fn decode(
-				reader: &::cotter_codec::capnp::private::layout::StructReader<'_>,
-				offset: u32,
-			) -> ::cotter_codec::capnp::Result<Self> {
+				reader: &#codec::capnp::private::layout::StructReader<'_>,
+				placement: &#codec::union_layout::FieldPlacement,
+			) -> #codec::capnp::Result<Self> {
+				let offset = placement.as_offset()?;
 				match reader.get_data_field::<u16>(offset as usize) {
 					#(#decode_arms,)*
-					other => Err(::cotter_codec::capnp::Error::failed(
+					other => Err(#codec::capnp::Error::failed(
 						::std::format!(
 							"unknown {} value {}",
 							::std::stringify!(#name),
@@ -692,13 +718,17 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 			}
 		}
 
-		impl ::cotter_codec::VecElement for #name {
+		impl #codec::VecElement for #name {
+			fn fingerprint(state: &mut #codec::fingerprint::Fingerprinter) {
+				#fingerprint_name(state);
+			}
+
 			fn encode_vec(
 				values: &[Self],
-				pointer: ::cotter_codec::capnp::private::layout::PointerBuilder<'_>,
-			) -> ::cotter_codec::capnp::Result<()> {
-				let mut list: ::cotter_codec::capnp::primitive_list::Builder<'_, u16> =
-					::cotter_codec::capnp::traits::FromPointerBuilder::init_pointer(
+				pointer: #codec::capnp::private::layout::PointerBuilder<'_>,
+			) -> #codec::capnp::Result<()> {
+				let mut list: #codec::capnp::primitive_list::Builder<'_, u16> =
+					#codec::capnp::traits::FromPointerBuilder::init_pointer(
 						pointer,
 						values.len() as u32,
 					);
@@ -712,10 +742,10 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 			}
 
 			fn decode_vec(
-				pointer: &::cotter_codec::capnp::private::layout::PointerReader<'_>,
-			) -> ::cotter_codec::capnp::Result<Vec<Self>> {
-				let list: ::cotter_codec::capnp::primitive_list::Reader<'_, u16> =
-					::cotter_codec::capnp::traits::FromPointerReader::get_from_pointer(
+				pointer: &#codec::capnp::private::layout::PointerReader<'_>,
+			) -> #codec::capnp::Result<Vec<Self>> {
+				let list: #codec::capnp::primitive_list::Reader<'_, u16> =
+					#codec::capnp::traits::FromPointerReader::get_from_pointer(
 						pointer,
 						None,
 					)?;
@@ -725,7 +755,7 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 					let value = match raw {
 						#(#list_decode_arms,)*
 						other => {
-							return Err(::cotter_codec::capnp::Error::failed(
+							return Err(#codec::capnp::Error::failed(
 								::std::format!(
 									"unknown {} value {}",
 									::std::stringify!(#name),
@@ -742,16 +772,19 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 	};
 
 	let union_tokens = quote! {
-		impl ::cotter_codec::union_layout::UnionField for #name {
-			const SPEC: &'static [::cotter_codec::union_layout::Spec] =
+		impl #codec::union_layout::UnionField for #name {
+			const SPEC: &'static [#codec::union_layout::Spec] =
 				&[#(#union_spec_items),*];
 			const ORDINAL_COUNT: u16 = #union_ordinal_count;
+			fn fingerprint(state: &mut #codec::fingerprint::Fingerprinter) {
+				#fingerprint_name(state);
+			}
 
 			fn encode_union(
 				&self,
-				builder: &mut ::cotter_codec::capnp::private::layout::StructBuilder<'_>,
-				context: &::cotter_codec::union_layout::UnionContext,
-			) -> ::cotter_codec::capnp::Result<()> {
+				builder: &mut #codec::capnp::private::layout::StructBuilder<'_>,
+				context: &#codec::union_layout::UnionContext,
+			) -> #codec::capnp::Result<()> {
 				let value: u16 = match self {
 					#(#union_disc_arms,)*
 				};
@@ -760,12 +793,12 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 			}
 
 			fn decode_union(
-				reader: &::cotter_codec::capnp::private::layout::StructReader<'_>,
-				context: &::cotter_codec::union_layout::UnionContext,
-			) -> ::cotter_codec::capnp::Result<Self> {
+				reader: &#codec::capnp::private::layout::StructReader<'_>,
+				context: &#codec::union_layout::UnionContext,
+			) -> #codec::capnp::Result<Self> {
 				match reader.get_data_field::<u16>(context.discriminant as usize) {
 					#(#union_decode_arms,)*
-					other => Err(::cotter_codec::capnp::Error::failed(
+					other => Err(#codec::capnp::Error::failed(
 						::std::format!(
 							"unknown {} value {}",
 							::std::stringify!(#name),
@@ -781,6 +814,7 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 }
 
 fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2> {
+	let codec = paths::codec();
 	if data.variants.len() < 2 {
 		return Err(Error::new_spanned(data.enum_token, "an inline union needs at least two variants"));
 	}
@@ -845,23 +879,33 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 	let mut disc_arms = Vec::with_capacity(variants.len());
 	let mut encode_arms = Vec::with_capacity(variants.len());
 	let mut decode_arms = Vec::with_capacity(variants.len());
+	let mut field_asserts = Vec::new();
+	let mut variant_fingerprints = Vec::with_capacity(variants.len());
 	let mut next_offset = 0usize;
 
-	for (index, (ident, fields, _)) in variants.iter().enumerate() {
+	for (index, (ident, fields, ordinal)) in variants.iter().enumerate() {
 		let discriminant = index as u16;
 		match fields {
 			Fields::Unit => {
-				spec_items.push(quote! { ::cotter_codec::union_layout::Spec::Void });
+				spec_items.push(quote! { #codec::union_layout::Spec::Void });
 				disc_arms.push(quote! { #name::#ident => #discriminant });
 				encode_arms.push(quote! { #name::#ident => {} });
 				decode_arms.push(quote! { #discriminant => Ok(#name::#ident) });
+				variant_fingerprints.push(quote! {
+					state.mix(#codec::fingerprint::TAG_UNIT_VARIANT);
+					state.mix(#ordinal as u64);
+				});
 				next_offset += 1;
 			}
 			Fields::Unnamed(fields) if fields.unnamed.is_empty() => {
-				spec_items.push(quote! { ::cotter_codec::union_layout::Spec::Void });
+				spec_items.push(quote! { #codec::union_layout::Spec::Void });
 				disc_arms.push(quote! { #name::#ident() => #discriminant });
 				encode_arms.push(quote! { #name::#ident() => {} });
 				decode_arms.push(quote! { #discriminant => Ok(#name::#ident()) });
+				variant_fingerprints.push(quote! {
+					state.mix(#codec::fingerprint::TAG_UNIT_VARIANT);
+					state.mix(#ordinal as u64);
+				});
 				next_offset += 1;
 			}
 			Fields::Unnamed(fields) => {
@@ -873,37 +917,53 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 					));
 				}
 				let ty = &fields.unnamed[0].ty;
+				if is_nested_option(ty) {
+					return Err(Error::new_spanned(
+						ty,
+						"options do not nest: `Option<Option<T>>` has no wire representation",
+					));
+				}
 				let start = next_offset;
-				spec_items.push(quote! {
-					::cotter_codec::union_layout::Spec::from_wire(
-						<#ty as ::cotter_codec::Field>::WIRE,
-					)
+				field_asserts.push(variant_field_assert(ty));
+				variant_fingerprints.push(quote! {
+					state.mix(#codec::fingerprint::TAG_TUPLE_VARIANT);
+					state.mix(#ordinal as u64);
+					<#ty as #codec::Field>::fingerprint(state);
 				});
+				spec_items.push(quote! { <#ty as #codec::Field>::SPEC });
 				disc_arms.push(quote! { #name::#ident(..) => #discriminant });
 				encode_arms.push(quote! {
 					#name::#ident(value) => {
-						<#ty as ::cotter_codec::Field>::encode(
+						<#ty as #codec::Field>::encode(
 							value,
 							builder,
-							context.offsets[#start],
+							&#codec::union_layout::FieldPlacement::Offset(
+								context.offsets[#start],
+							),
 						)?;
 					}
 				});
 				decode_arms.push(quote! {
 					#discriminant => Ok(#name::#ident(
-						<#ty as ::cotter_codec::Field>::decode(
+						<#ty as #codec::Field>::decode(
 							&reader,
-							context.offsets[#start],
+							&#codec::union_layout::FieldPlacement::Offset(
+								context.offsets[#start],
+							),
 						)?,
 					))
 				});
 				next_offset += 1;
 			}
 			Fields::Named(fields) if fields.named.is_empty() => {
-				spec_items.push(quote! { ::cotter_codec::union_layout::Spec::Void });
+				spec_items.push(quote! { #codec::union_layout::Spec::Void });
 				disc_arms.push(quote! { #name::#ident {} => #discriminant });
 				encode_arms.push(quote! { #name::#ident {} => {} });
 				decode_arms.push(quote! { #discriminant => Ok(#name::#ident {}) });
+				variant_fingerprints.push(quote! {
+					state.mix(#codec::fingerprint::TAG_UNIT_VARIANT);
+					state.mix(#ordinal as u64);
+				});
 				next_offset += 1;
 			}
 			Fields::Named(fields) => {
@@ -911,7 +971,14 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 
 				let mut field_attributes = Vec::with_capacity(fields.named.len());
 				for field in fields.named.iter() {
+					if is_nested_option(&field.ty) {
+						return Err(Error::new_spanned(
+							&field.ty,
+							"options do not nest: `Option<Option<T>>` has no wire representation",
+						));
+					}
 					field_attributes.push(field_attr(&field.attrs)?);
+					field_asserts.push(variant_field_assert(&field.ty));
 				}
 				let field_pinned =
 					field_attributes.iter().filter(|attribute| attribute.ordinal.is_some()).count();
@@ -955,16 +1022,25 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 				}
 				ordered_fields.sort_by_key(|(_, ordinal)| *ordinal);
 
-				let inner_specs = ordered_fields.iter().map(|(position, _)| {
+				let field_fingerprints = ordered_fields.iter().map(|(position, local)| {
 					let ty = &fields.named[*position].ty;
 					quote! {
-						::cotter_codec::union_layout::Spec::from_wire(
-							<#ty as ::cotter_codec::Field>::WIRE,
-						)
+						state.mix(#local as u64);
+						<#ty as #codec::Field>::fingerprint(state);
 					}
 				});
+				variant_fingerprints.push(quote! {
+					state.mix(#codec::fingerprint::TAG_GROUP_VARIANT);
+					state.mix(#ordinal as u64);
+					#(#field_fingerprints)*
+				});
+
+				let inner_specs = ordered_fields.iter().map(|(position, _)| {
+					let ty = &fields.named[*position].ty;
+					quote! { <#ty as #codec::Field>::SPEC }
+				});
 				spec_items.push(quote! {
-					::cotter_codec::union_layout::Spec::Group(&[#(#inner_specs),*])
+					#codec::union_layout::Spec::Group(&[#(#inner_specs),*])
 				});
 
 				let field_idents: Vec<Ident> = ordered_fields
@@ -978,10 +1054,12 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 					let field_ident = &field_idents[inner];
 					let offset = start + inner;
 					quote! {
-						<#ty as ::cotter_codec::Field>::encode(
+						<#ty as #codec::Field>::encode(
 							#field_ident,
 							builder,
-							context.offsets[#offset],
+							&#codec::union_layout::FieldPlacement::Offset(
+								context.offsets[#offset],
+							),
 						)?;
 					}
 				});
@@ -990,9 +1068,11 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 					let field_ident = &field_idents[inner];
 					let offset = start + inner;
 					quote! {
-						#field_ident: <#ty as ::cotter_codec::Field>::decode(
+						#field_ident: <#ty as #codec::Field>::decode(
 							&reader,
-							context.offsets[#offset],
+							&#codec::union_layout::FieldPlacement::Offset(
+								context.offsets[#offset],
+							),
 						)?
 					}
 				});
@@ -1014,17 +1094,29 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 	}
 
 	let ordinal_count = next_offset as u16;
+	let fingerprint_name = format_ident!("__cotter_fingerprint_{}", name.unraw());
 	let tokens = quote! {
-		impl ::cotter_codec::union_layout::UnionField for #name {
-			const SPEC: &'static [::cotter_codec::union_layout::Spec] =
+		#(#field_asserts)*
+
+		#[allow(non_snake_case)]
+		fn #fingerprint_name(state: &mut #codec::fingerprint::Fingerprinter) {
+			state.mix(#codec::fingerprint::TAG_UNION);
+			#(#variant_fingerprints)*
+		}
+
+		impl #codec::union_layout::UnionField for #name {
+			const SPEC: &'static [#codec::union_layout::Spec] =
 				&[#(#spec_items),*];
 			const ORDINAL_COUNT: u16 = #ordinal_count;
+			fn fingerprint(state: &mut #codec::fingerprint::Fingerprinter) {
+				#fingerprint_name(state);
+			}
 
 			fn encode_union(
 				&self,
-				builder: &mut ::cotter_codec::capnp::private::layout::StructBuilder<'_>,
-				context: &::cotter_codec::union_layout::UnionContext,
-			) -> ::cotter_codec::capnp::Result<()> {
+				builder: &mut #codec::capnp::private::layout::StructBuilder<'_>,
+				context: &#codec::union_layout::UnionContext,
+			) -> #codec::capnp::Result<()> {
 				let discriminant: u16 = match self {
 					#(#disc_arms,)*
 				};
@@ -1036,12 +1128,12 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 			}
 
 			fn decode_union(
-				reader: &::cotter_codec::capnp::private::layout::StructReader<'_>,
-				context: &::cotter_codec::union_layout::UnionContext,
-			) -> ::cotter_codec::capnp::Result<Self> {
+				reader: &#codec::capnp::private::layout::StructReader<'_>,
+				context: &#codec::union_layout::UnionContext,
+			) -> #codec::capnp::Result<Self> {
 				match reader.get_data_field::<u16>(context.discriminant as usize) {
 					#(#decode_arms,)*
-					other => Err(::cotter_codec::capnp::Error::failed(
+					other => Err(#codec::capnp::Error::failed(
 						::std::format!(
 							"unknown {} discriminant {}",
 							::std::stringify!(#name),
@@ -1140,10 +1232,13 @@ mod tests {
 
 	#[test]
 	fn a_hole_names_the_field_that_skipped_the_ordinal() {
-		let message =
-			error("struct Hole { #[cotter(ordinal = 0)] a: u8, #[cotter(ordinal = 2)] b: u8 }");
-		assert!(message.contains("ordinal 1 is missing"), "{message}");
-		assert!(message.contains("`b`"), "{message}");
+		let input = parse_str::<DeriveInput>(
+			"struct Hole { #[cotter(ordinal = 0)] a: u8, #[cotter(ordinal = 2)] b: u8 }",
+		)
+		.expect("parse input");
+		let tokens = expand(input).expect("expand").to_string();
+		assert!(tokens.contains("must form a contiguous block"), "{tokens}");
+		assert!(tokens.contains("`b`"), "{tokens}");
 	}
 
 	#[test]

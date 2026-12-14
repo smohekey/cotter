@@ -23,8 +23,10 @@ server = ["dep:cotter-server", "dep:cotter-transport-local", "dep:capnp-rpc"]
 [dependencies]
 capnp.workspace = true
 capnp-rpc = { workspace = true, optional = true }
+cotter-codec.workspace = true
 cotter-core.workspace = true
 cotter-proto.workspace = true
+cotter-rpc.workspace = true
 cotter-transport.workspace = true
 
 cotter-client = { workspace = true, optional = true }

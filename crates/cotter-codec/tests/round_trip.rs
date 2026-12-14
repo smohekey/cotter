@@ -372,3 +372,52 @@ fn boxed_recursive_structs_match_capnpc() {
 	assert_eq!(ours, capnpc_linked_bytes(&value));
 	assert_eq!(from_bytes::<Linked>(&capnpc_linked_bytes(&value)).expect("decode"), value);
 }
+
+#[derive(Capnp, PartialEq, Debug)]
+struct PinnedOptionalText {
+	#[cotter(ordinal = 0)]
+	before: u16,
+	#[cotter(ordinal = 1)]
+	note: Option<String>,
+	#[cotter(ordinal = 2)]
+	after: u32,
+}
+
+fn capnpc_pinned_optional_text_bytes(value: &PinnedOptionalText) -> Vec<u8> {
+	let mut message = capnp::message::Builder::new_default();
+	{
+		let mut root = message.init_root::<packed_capnp::pinned_optional_text::Builder>();
+		root.set_before(value.before);
+		if let Some(note) = &value.note {
+			root.set_note(note.as_str());
+		}
+		root.set_after(value.after);
+	}
+	let mut bytes = Vec::new();
+	capnp::serialize::write_message(&mut bytes, &message).expect("serialize");
+	bytes
+}
+
+#[test]
+fn pinned_optional_pointers_match_capnpc() {
+	let theirs = <packed_capnp::pinned_optional_text::Builder<'_> as HasStructSize>::STRUCT_SIZE;
+	assert_eq!(
+		(
+			<PinnedOptionalText as Codec>::STRUCT_SIZE.data,
+			<PinnedOptionalText as Codec>::STRUCT_SIZE.pointers
+		),
+		(theirs.data, theirs.pointers)
+	);
+	assert_eq!(__COTTER_ORDINALS_PINNEDOPTIONALTEXT, 3);
+
+	for note in [None, Some(String::new()), Some("note".to_owned())] {
+		let value = PinnedOptionalText {
+			before: 1,
+			note,
+			after: 2,
+		};
+		let capnpc = capnpc_pinned_optional_text_bytes(&value);
+		assert_eq!(to_bytes(&value).expect("encode"), capnpc);
+		assert_eq!(from_bytes::<PinnedOptionalText>(&capnpc).expect("decode"), value);
+	}
+}

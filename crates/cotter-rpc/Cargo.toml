@@ -1,0 +1,15 @@
+[package]
+name = "cotter-rpc"
+description = "Structural RPC over Cap'n Proto for Rust traits, without capnp-rpc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+cotter-codec.workspace = true
+cotter-rpc-derive.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
