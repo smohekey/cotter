@@ -5,7 +5,10 @@
 //! encoding.
 //!
 //! A client call is a `u64` target, a structural interface fingerprint, a method ordinal, and an
-//! encoded parameter struct. The wire envelope that carries those calls is phase 3.
+//! encoded parameter struct. The wire core carries those calls over a fixed prelude and
+//! length-prefixed capnp envelopes: a `Hello`/`Welcome` handshake negotiates the root interface
+//! fingerprint, the server exports the root object as handle 1, and a request table resolves
+//! `Call`/`Return`. General capability exports, cancellation, and resource limits follow.
 //!
 //! Generated code resolves the runtime and codec paths from the consuming crate's manifest. A
 //! protocol crate must depend on `cotter` or `cotter-rpc` as a normal dependency; if either
@@ -14,11 +17,14 @@
 pub use cotter_codec::{capnp, fingerprint};
 pub use cotter_rpc_derive::{Error, rpc};
 
+mod connection;
 mod error;
 mod object;
 mod part;
 mod proxy;
+mod wire;
 
+pub use connection::{ClientConnection, serve};
 pub use error::{Error, ErrorEncoder, ErrorReader, Fault, FaultKind, decode_error, encode_error};
 pub use object::Object;
 pub use part::Part;

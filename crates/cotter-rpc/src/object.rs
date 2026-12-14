@@ -49,6 +49,9 @@ impl Object {
 	}
 
 	/// Dispatches one call. Returns `UnknownInterface` when no part answers the interface.
+	///
+	/// A connection dispatches calls in concurrent tasks. If the connection fails, those tasks are
+	/// aborted; handlers can be cancelled after side effects.
 	pub async fn dispatch(
 		&self,
 		interface: u64,

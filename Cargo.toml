@@ -39,7 +39,7 @@ capnp-rpc = "0.28"
 
 # Async runtime. Only the crates that touch a reactor ask for tokio; the vocabulary and schema
 # crates never do.
-tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 
 # File locking, for the single-instance lock beside the socket.
