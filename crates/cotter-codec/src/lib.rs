@@ -30,6 +30,13 @@
 //! inline union: a scalar `Option` or a nested inline union in a variant is rejected, while a
 //! pointer `Option` remains an ordinary nullable member.
 //!
+//! A message may carry opaque handles, which is how `cotter-rpc` represents capabilities. An
+//! encoded field asks [`Handles`] for a handle and writes it as a plain `u64`; decoding asks it to
+//! resolve one. [`to_bytes_with`] and [`from_bytes_with`] take that context through
+//! [`EncodeStruct`]/[`DecodeStruct`], so nested structs, options, lists, and unions keep it. The
+//! plain [`to_bytes`]/[`from_bytes`] use [`NoHandles`] and reject any capability. Encoding is a
+//! scope: the context can withdraw what it granted when a message fails to encode.
+//!
 //! Not here yet: nested lists (`Vec<Vec<T>>`), because `capnp`'s public `ListReader` does not expose
 //! pointer-list elements; and schema-text constants, which are emitted with the trait derive.
 //! `List(UInt8)` is not expressible, because `Vec<u8>` is `Data`. Decoding always produces owned
@@ -192,6 +199,11 @@ pub mod fingerprint {
 #[doc(hidden)]
 pub mod union_layout;
 
+use std::{
+	any::{Any, TypeId},
+	ops::{Deref, DerefMut},
+};
+
 use capnp::{
 	Result,
 	message::Reader,
@@ -201,6 +213,118 @@ use capnp::{
 };
 
 use crate::union_layout::{FieldPlacement, Spec, option_spec};
+
+/// Allocates and resolves the wire handles that capability values encode as.
+///
+/// The codec does not know what a capability is: [`put`](Handles::put) receives an opaque value and
+/// returns the `u64` handle that represents it in this message, and [`take`](Handles::take) returns
+/// the opaque value a handle denotes. `cotter-rpc` implements this over a connection's export and
+/// import tables. The plain [`to_bytes`]/[`from_bytes`] functions use [`NoHandles`], which rejects
+/// every capability.
+pub trait Handles: Send + Sync {
+	fn put(&self, value: &(dyn Any + Send + Sync)) -> Result<u64>;
+	fn take(&self, handle: u64, expect: TypeId) -> Result<Box<dyn Any + Send + Sync>>;
+
+	/// Called before a message is encoded, so an implementation can track what it grants.
+	fn begin_encode(&self) {}
+
+	/// Called after a message is encoded successfully; anything granted is now the peer's.
+	fn commit_encode(&self) {}
+
+	/// Called when encoding fails or panics; anything granted in this scope must be withdrawn.
+	fn rollback_encode(&self) {}
+}
+
+/// A [`Handles`] for messages that cannot carry capabilities.
+pub struct NoHandles;
+
+impl Handles for NoHandles {
+	fn put(&self, _value: &(dyn Any + Send + Sync)) -> Result<u64> {
+		Err(capnp::Error::failed("capabilities are not supported in this message".to_owned()))
+	}
+
+	fn take(&self, _handle: u64, _expect: TypeId) -> Result<Box<dyn Any + Send + Sync>> {
+		Err(capnp::Error::failed("capabilities are not supported in this message".to_owned()))
+	}
+}
+
+/// A struct builder plus the capability context its fields may need.
+///
+/// Dereferences to the capnp builder, so field code that only touches ordinary values is unchanged.
+pub struct EncodeStruct<'a> {
+	inner: StructBuilder<'a>,
+	handles: &'a dyn Handles,
+}
+
+impl<'a> EncodeStruct<'a> {
+	pub fn new(inner: StructBuilder<'a>, handles: &'a dyn Handles) -> Self {
+		Self {
+			inner,
+			handles,
+		}
+	}
+
+	/// Wraps a nested builder with the same capability context.
+	pub fn child<'b>(&'b self, inner: StructBuilder<'b>) -> EncodeStruct<'b> {
+		EncodeStruct {
+			inner,
+			handles: self.handles,
+		}
+	}
+
+	pub fn handles(&self) -> &'a dyn Handles {
+		self.handles
+	}
+}
+
+impl<'a> Deref for EncodeStruct<'a> {
+	type Target = StructBuilder<'a>;
+
+	fn deref(&self) -> &Self::Target {
+		&self.inner
+	}
+}
+
+impl<'a> DerefMut for EncodeStruct<'a> {
+	fn deref_mut(&mut self) -> &mut Self::Target {
+		&mut self.inner
+	}
+}
+
+/// A struct reader plus the capability context its fields may need.
+pub struct DecodeStruct<'a> {
+	inner: StructReader<'a>,
+	handles: &'a dyn Handles,
+}
+
+impl<'a> DecodeStruct<'a> {
+	pub fn new(inner: StructReader<'a>, handles: &'a dyn Handles) -> Self {
+		Self {
+			inner,
+			handles,
+		}
+	}
+
+	/// Wraps a nested reader with the same capability context.
+	pub fn child<'b>(&'b self, inner: StructReader<'b>) -> DecodeStruct<'b> {
+		DecodeStruct {
+			inner,
+			handles: self.handles,
+		}
+	}
+
+	pub fn handles(&self) -> &'a dyn Handles {
+		self.handles
+	}
+}
+
+impl<'a> Deref for DecodeStruct<'a> {
+	type Target = StructReader<'a>;
+
+	fn deref(&self) -> &Self::Target {
+		&self.inner
+	}
+}
 
 /// One set of padding holes, mirroring `StructLayout::HoleSet` from the Cap'n Proto compiler.
 ///
@@ -346,8 +470,8 @@ pub trait Field: Sized + 'static {
 	#[doc(hidden)]
 	const ORDINAL_COUNT: u16 = 1;
 
-	fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()>;
-	fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self>;
+	fn encode(&self, builder: &mut EncodeStruct<'_>, placement: &FieldPlacement) -> Result<()>;
+	fn decode(reader: &DecodeStruct<'_>, placement: &FieldPlacement) -> Result<Self>;
 
 	/// Mixes this field's structural wire shape into a fingerprint walk.
 	#[doc(hidden)]
@@ -368,8 +492,8 @@ pub trait VecElement: Sized + 'static {
 	#[doc(hidden)]
 	const IS_DATA: bool = false;
 
-	fn encode_vec(values: &[Self], pointer: PointerBuilder<'_>) -> Result<()>;
-	fn decode_vec(pointer: &PointerReader<'_>) -> Result<Vec<Self>>;
+	fn encode_vec(values: &[Self], pointer: PointerBuilder<'_>, handles: &dyn Handles) -> Result<()>;
+	fn decode_vec(pointer: &PointerReader<'_>, handles: &dyn Handles) -> Result<Vec<Self>>;
 
 	/// Mixes one list element's structural wire shape into a fingerprint walk.
 	#[doc(hidden)]
@@ -378,7 +502,7 @@ pub trait VecElement: Sized + 'static {
 
 /// Zeroes a field's storage so an inactive union member is not left behind when the caller reuses
 /// a builder.
-fn clear_field<T: Field>(builder: &mut StructBuilder<'_>, offset: u32) -> Result<()> {
+fn clear_field<T: Field>(builder: &mut EncodeStruct<'_>, offset: u32) -> Result<()> {
 	match T::SPEC {
 		Spec::Void => Ok(()),
 		Spec::Data(0) => {
@@ -418,7 +542,7 @@ impl<T: Field> Field for Option<T> {
 		Spec::Pointer => 1,
 		_ => 2,
 	};
-	fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()> {
+	fn encode(&self, builder: &mut EncodeStruct<'_>, placement: &FieldPlacement) -> Result<()> {
 		match Self::SPEC {
 			Spec::Pointer => {
 				let offset = placement.as_offset()?;
@@ -444,7 +568,7 @@ impl<T: Field> Field for Option<T> {
 		}
 	}
 
-	fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
+	fn decode(reader: &DecodeStruct<'_>, placement: &FieldPlacement) -> Result<Self> {
 		match Self::SPEC {
 			Spec::Pointer => {
 				let offset = placement.as_offset()?;
@@ -487,10 +611,10 @@ pub trait Codec: Sized + Send + 'static {
 
 	/// Writes over the target struct. Like `capnpc`, this does not canonicalize the message:
 	/// inactive union members and padding keep whatever bytes the builder already held.
-	fn encode_into(&self, builder: &mut StructBuilder<'_>) -> Result<()>;
-	fn decode_from(reader: StructReader<'_>) -> Result<Self>;
+	fn encode_into(&self, builder: &mut EncodeStruct<'_>) -> Result<()>;
+	fn decode_from(reader: DecodeStruct<'_>) -> Result<Self>;
 
-	fn decode_root(reader: &Reader<OwnedSegments>) -> Result<Self>;
+	fn decode_root(reader: &Reader<OwnedSegments>, handles: &dyn Handles) -> Result<Self>;
 
 	/// Mixes this struct's structural wire shape into a fingerprint walk.
 	#[doc(hidden)]
@@ -498,11 +622,58 @@ pub trait Codec: Sized + Send + 'static {
 }
 
 /// Encodes a value as one capnp message.
+///
+/// Capabilities are rejected; use [`to_bytes_with`] when the message can carry them.
 pub fn to_bytes<T: Codec>(value: &T) -> Result<Vec<u8>> {
+	to_bytes_with(value, &NoHandles)
+}
+
+/// Encodes a value as one capnp message, resolving capabilities through `handles`.
+///
+/// The encode is a scope: [`Handles::begin_encode`] runs first, and a failure or panic calls
+/// [`Handles::rollback_encode`] so granted references are withdrawn.
+pub fn to_bytes_with<T: Codec>(value: &T, handles: &dyn Handles) -> Result<Vec<u8>> {
+	handles.begin_encode();
+	let scope = EncodeScope {
+		handles,
+		active: true,
+	};
+	match encode_message(value, handles) {
+		Ok(bytes) => {
+			scope.commit();
+			Ok(bytes)
+		}
+		Err(error) => Err(error),
+	}
+}
+
+/// Rolls back granted capabilities unless the encode commits.
+struct EncodeScope<'a> {
+	handles: &'a dyn Handles,
+	active: bool,
+}
+
+impl EncodeScope<'_> {
+	fn commit(mut self) {
+		self.handles.commit_encode();
+		self.active = false;
+	}
+}
+
+impl Drop for EncodeScope<'_> {
+	fn drop(&mut self) {
+		if self.active {
+			self.handles.rollback_encode();
+		}
+	}
+}
+
+fn encode_message<T: Codec>(value: &T, handles: &dyn Handles) -> Result<Vec<u8>> {
 	let mut message = capnp::message::Builder::new_default();
 	{
 		let init: T::Init<'_> = message.init_root();
-		let mut builder: StructBuilder<'_> = init.into();
+		let builder: StructBuilder<'_> = init.into();
+		let mut builder = EncodeStruct::new(builder, handles);
 		value.encode_into(&mut builder)?;
 	}
 	let mut bytes = Vec::new();
@@ -511,22 +682,29 @@ pub fn to_bytes<T: Codec>(value: &T) -> Result<Vec<u8>> {
 }
 
 /// Decodes a value from one capnp message.
+///
+/// Capabilities are rejected; use [`from_bytes_with`] when the message can carry them.
 pub fn from_bytes<T: Codec>(bytes: &[u8]) -> Result<T> {
+	from_bytes_with(bytes, &NoHandles)
+}
+
+/// Decodes a value from one capnp message, resolving capabilities through `handles`.
+pub fn from_bytes_with<T: Codec>(bytes: &[u8], handles: &dyn Handles) -> Result<T> {
 	let mut slice = bytes;
 	let reader = capnp::serialize::read_message(&mut slice, Default::default())?;
-	T::decode_root(&reader)
+	T::decode_root(&reader, handles)
 }
 
 impl Field for bool {
 	const SPEC: Spec = Spec::Data(0);
 
-	fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()> {
+	fn encode(&self, builder: &mut EncodeStruct<'_>, placement: &FieldPlacement) -> Result<()> {
 		let offset = placement.as_offset()?;
 		builder.set_bool_field(offset as usize, *self);
 		Ok(())
 	}
 
-	fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
+	fn decode(reader: &DecodeStruct<'_>, placement: &FieldPlacement) -> Result<Self> {
 		Ok(reader.get_bool_field(placement.as_offset()? as usize))
 	}
 
@@ -540,13 +718,13 @@ macro_rules! data_field {
 		impl Field for $ty {
 			const SPEC: Spec = Spec::Data($lg);
 
-			fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()> {
+			fn encode(&self, builder: &mut EncodeStruct<'_>, placement: &FieldPlacement) -> Result<()> {
 				let offset = placement.as_offset()?;
 				builder.set_data_field::<$ty>(offset as usize, *self);
 				Ok(())
 			}
 
-			fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
+			fn decode(reader: &DecodeStruct<'_>, placement: &FieldPlacement) -> Result<Self> {
 				Ok(reader.get_data_field::<$ty>(placement.as_offset()? as usize))
 			}
 
@@ -571,13 +749,13 @@ data_field!(f64, 6, fingerprint::TAG_F64);
 impl Field for String {
 	const SPEC: Spec = Spec::Pointer;
 
-	fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()> {
+	fn encode(&self, builder: &mut EncodeStruct<'_>, placement: &FieldPlacement) -> Result<()> {
 		let offset = placement.as_offset()?;
 		builder.reborrow().get_pointer_field(offset as usize).set_text(self.as_str().into());
 		Ok(())
 	}
 
-	fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
+	fn decode(reader: &DecodeStruct<'_>, placement: &FieldPlacement) -> Result<Self> {
 		let offset = placement.as_offset()?;
 		let text = reader.get_pointer_field(offset as usize).get_text(None)?;
 		Ok(text.to_str().map_err(|error| capnp::Error::failed(error.to_string()))?.to_owned())
@@ -593,13 +771,14 @@ impl PointerValue for String {}
 impl<T: VecElement> Field for Vec<T> {
 	const SPEC: Spec = Spec::Pointer;
 
-	fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()> {
+	fn encode(&self, builder: &mut EncodeStruct<'_>, placement: &FieldPlacement) -> Result<()> {
+		let handles = builder.handles();
 		let offset = placement.as_offset()?;
-		T::encode_vec(self, builder.reborrow().get_pointer_field(offset as usize))
+		T::encode_vec(self, builder.reborrow().get_pointer_field(offset as usize), handles)
 	}
 
-	fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
-		T::decode_vec(&reader.get_pointer_field(placement.as_offset()? as usize))
+	fn decode(reader: &DecodeStruct<'_>, placement: &FieldPlacement) -> Result<Self> {
+		T::decode_vec(&reader.get_pointer_field(placement.as_offset()? as usize), reader.handles())
 	}
 
 	fn fingerprint(state: &mut fingerprint::Fingerprinter) {
@@ -617,12 +796,12 @@ impl<T: VecElement> PointerValue for Vec<T> {}
 impl<T: PointerValue> Field for Box<T> {
 	const SPEC: Spec = Spec::Pointer;
 
-	fn encode(&self, builder: &mut StructBuilder<'_>, placement: &FieldPlacement) -> Result<()> {
+	fn encode(&self, builder: &mut EncodeStruct<'_>, placement: &FieldPlacement) -> Result<()> {
 		let offset = placement.as_offset()?;
 		T::encode(self.as_ref(), builder, &FieldPlacement::Offset(offset))
 	}
 
-	fn decode(reader: &StructReader<'_>, placement: &FieldPlacement) -> Result<Self> {
+	fn decode(reader: &DecodeStruct<'_>, placement: &FieldPlacement) -> Result<Self> {
 		let offset = placement.as_offset()?;
 		Ok(Box::new(T::decode(reader, &FieldPlacement::Offset(offset))?))
 	}
@@ -638,7 +817,11 @@ impl<T: PointerValue> PointerValue for Box<T> {}
 macro_rules! primitive_list_element {
 	($ty:ty) => {
 		impl VecElement for $ty {
-			fn encode_vec(values: &[Self], pointer: PointerBuilder<'_>) -> Result<()> {
+			fn encode_vec(
+				values: &[Self],
+				pointer: PointerBuilder<'_>,
+				_handles: &dyn Handles,
+			) -> Result<()> {
 				let mut list: capnp::primitive_list::Builder<'_, $ty> =
 					FromPointerBuilder::init_pointer(pointer, values.len() as u32);
 				for (index, value) in values.iter().enumerate() {
@@ -647,7 +830,7 @@ macro_rules! primitive_list_element {
 				Ok(())
 			}
 
-			fn decode_vec(pointer: &PointerReader<'_>) -> Result<Vec<Self>> {
+			fn decode_vec(pointer: &PointerReader<'_>, _handles: &dyn Handles) -> Result<Vec<Self>> {
 				let list: capnp::primitive_list::Reader<'_, $ty> =
 					FromPointerReader::get_from_pointer(pointer, None)?;
 				let mut values = Vec::with_capacity(list.len() as usize);
@@ -667,12 +850,16 @@ macro_rules! primitive_list_element {
 impl VecElement for u8 {
 	const IS_DATA: bool = true;
 
-	fn encode_vec(values: &[Self], mut pointer: PointerBuilder<'_>) -> Result<()> {
+	fn encode_vec(
+		values: &[Self],
+		mut pointer: PointerBuilder<'_>,
+		_handles: &dyn Handles,
+	) -> Result<()> {
 		pointer.set_data(values);
 		Ok(())
 	}
 
-	fn decode_vec(pointer: &PointerReader<'_>) -> Result<Vec<Self>> {
+	fn decode_vec(pointer: &PointerReader<'_>, _handles: &dyn Handles) -> Result<Vec<Self>> {
 		Ok(pointer.get_data(None)?.to_vec())
 	}
 
@@ -693,7 +880,11 @@ primitive_list_element!(i64);
 primitive_list_element!(f64);
 
 impl VecElement for String {
-	fn encode_vec(values: &[Self], pointer: PointerBuilder<'_>) -> Result<()> {
+	fn encode_vec(
+		values: &[Self],
+		pointer: PointerBuilder<'_>,
+		_handles: &dyn Handles,
+	) -> Result<()> {
 		let mut list: capnp::text_list::Builder<'_> =
 			FromPointerBuilder::init_pointer(pointer, values.len() as u32);
 		for (index, value) in values.iter().enumerate() {
@@ -702,7 +893,7 @@ impl VecElement for String {
 		Ok(())
 	}
 
-	fn decode_vec(pointer: &PointerReader<'_>) -> Result<Vec<Self>> {
+	fn decode_vec(pointer: &PointerReader<'_>, _handles: &dyn Handles) -> Result<Vec<Self>> {
 		let list: capnp::text_list::Reader<'_> = FromPointerReader::get_from_pointer(pointer, None)?;
 		let mut values = Vec::with_capacity(list.len() as usize);
 		for index in 0..list.len() {

@@ -2,6 +2,8 @@
 
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
+use cotter_codec::{Handles, NoHandles};
+
 use crate::Fault;
 
 /// A boxed, `Send` future. Generated proxies and dispatchers hand these across the boundary.
@@ -19,6 +21,13 @@ pub trait Caller: Send + Sync {
 		method: u16,
 		params: Vec<u8>,
 	) -> BoxFuture<'_, Result<Vec<u8>, Fault>>;
+
+	/// The capability context used to encode parameters and decode results.
+	///
+	/// In-process callers have no tables, so the default rejects capabilities.
+	fn handles(&self) -> &dyn Handles {
+		&NoHandles
+	}
 }
 
 /// The client proxy generated for every `#[rpc]` trait.
@@ -46,6 +55,11 @@ impl Proxy {
 	/// Calls one method on this proxy's target.
 	pub async fn call(&self, interface: u64, method: u16, params: Vec<u8>) -> Result<Vec<u8>, Fault> {
 		self.caller.call(self.target, interface, method, params).await
+	}
+
+	/// The capability context used to encode parameters and decode results.
+	pub fn capability_handles(&self) -> &dyn Handles {
+		self.caller.handles()
 	}
 }
 

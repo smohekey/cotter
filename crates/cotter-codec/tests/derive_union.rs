@@ -514,7 +514,8 @@ fn none_clears_a_previous_scalar_option() {
 	let mut message = capnp::message::Builder::new_default();
 	{
 		let init: <Maybe as Codec>::Init<'_> = message.init_root();
-		let mut builder: capnp::private::layout::StructBuilder<'_> = init.into();
+		let builder: capnp::private::layout::StructBuilder<'_> = init.into();
+		let mut builder = cotter_codec::EncodeStruct::new(builder, &cotter_codec::NoHandles);
 		Maybe {
 			before: 1,
 			maybe: Some(7),

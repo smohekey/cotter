@@ -365,14 +365,14 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 
 			fn encode_into(
 				&self,
-				builder: &mut #codec::capnp::private::layout::StructBuilder<'_>,
+				builder: &mut #codec::EncodeStruct<'_>,
 			) -> #codec::capnp::Result<()> {
 				#(#encode)*
 				Ok(())
 			}
 
 			fn decode_from(
-				reader: #codec::capnp::private::layout::StructReader<'_>,
+				reader: #codec::DecodeStruct<'_>,
 			) -> #codec::capnp::Result<Self> {
 				Ok(Self { #(#decode,)* })
 			}
@@ -381,11 +381,13 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 				reader: &#codec::capnp::message::Reader<
 					#codec::capnp::serialize::OwnedSegments,
 				>,
+				handles: &dyn #codec::Handles,
 			) -> #codec::capnp::Result<Self> {
 				let root = reader.get_root::<#reader<'_>>()?;
-				Self::decode_from(
+				Self::decode_from(#codec::DecodeStruct::new(
 					#codec::capnp::traits::IntoInternalStructReader::into_internal_struct_reader(root),
-				)
+					handles,
+				))
 			}
 		}
 
@@ -398,24 +400,26 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 
 			fn encode(
 				&self,
-				builder: &mut #codec::capnp::private::layout::StructBuilder<'_>,
+				builder: &mut #codec::EncodeStruct<'_>,
 				placement: &#codec::union_layout::FieldPlacement,
 			) -> #codec::capnp::Result<()> {
 				let offset = placement.as_offset()?;
-				let mut builder = builder
+				let handles = builder.handles();
+				let inner = builder
 					.reborrow()
 					.get_pointer_field(offset as usize)
 					.init_struct(<Self as #codec::Codec>::STRUCT_SIZE);
-				<Self as #codec::Codec>::encode_into(self, &mut builder)
+				let mut child = #codec::EncodeStruct::new(inner, handles);
+				<Self as #codec::Codec>::encode_into(self, &mut child)
 			}
 
 			fn decode(
-				reader: &#codec::capnp::private::layout::StructReader<'_>,
+				reader: &#codec::DecodeStruct<'_>,
 				placement: &#codec::union_layout::FieldPlacement,
 			) -> #codec::capnp::Result<Self> {
 				let offset = placement.as_offset()?;
-				let reader = reader.get_pointer_field(offset as usize).get_struct(None)?;
-				<Self as #codec::Codec>::decode_from(reader)
+				let inner = reader.get_pointer_field(offset as usize).get_struct(None)?;
+				<Self as #codec::Codec>::decode_from(reader.child(inner))
 			}
 		}
 
@@ -429,6 +433,7 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 			fn encode_vec(
 				values: &[Self],
 				pointer: #codec::capnp::private::layout::PointerBuilder<'_>,
+				handles: &dyn #codec::Handles,
 			) -> #codec::capnp::Result<()> {
 				let mut list: #codec::capnp::struct_list::Builder<'_, Self> =
 					#codec::capnp::traits::FromPointerBuilder::init_pointer(
@@ -437,8 +442,9 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 					);
 				for (index, value) in values.iter().enumerate() {
 					let element = list.reborrow().get(index as u32);
-					let mut element: #codec::capnp::private::layout::StructBuilder<'_> =
+					let inner: #codec::capnp::private::layout::StructBuilder<'_> =
 						element.into();
+					let mut element = #codec::EncodeStruct::new(inner, handles);
 					<Self as #codec::Codec>::encode_into(value, &mut element)?;
 				}
 				Ok(())
@@ -446,6 +452,7 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 
 			fn decode_vec(
 				pointer: &#codec::capnp::private::layout::PointerReader<'_>,
+				handles: &dyn #codec::Handles,
 			) -> #codec::capnp::Result<Vec<Self>> {
 				let list: #codec::capnp::struct_list::Reader<'_, Self> =
 					#codec::capnp::traits::FromPointerReader::get_from_pointer(
@@ -454,11 +461,13 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 					)?;
 				let mut values = Vec::with_capacity(list.len() as usize);
 				for index in 0..list.len() {
-					let reader =
+					let inner =
 						#codec::capnp::traits::IntoInternalStructReader::into_internal_struct_reader(
 							list.get(index),
 						);
-					values.push(<Self as #codec::Codec>::decode_from(reader)?);
+					values.push(<Self as #codec::Codec>::decode_from(
+						#codec::DecodeStruct::new(inner, handles),
+					)?);
 				}
 				Ok(values)
 			}
@@ -689,7 +698,7 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 
 			fn encode(
 				&self,
-				builder: &mut #codec::capnp::private::layout::StructBuilder<'_>,
+				builder: &mut #codec::EncodeStruct<'_>,
 				placement: &#codec::union_layout::FieldPlacement,
 			) -> #codec::capnp::Result<()> {
 				let offset = placement.as_offset()?;
@@ -701,7 +710,7 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 			}
 
 			fn decode(
-				reader: &#codec::capnp::private::layout::StructReader<'_>,
+				reader: &#codec::DecodeStruct<'_>,
 				placement: &#codec::union_layout::FieldPlacement,
 			) -> #codec::capnp::Result<Self> {
 				let offset = placement.as_offset()?;
@@ -726,6 +735,7 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 			fn encode_vec(
 				values: &[Self],
 				pointer: #codec::capnp::private::layout::PointerBuilder<'_>,
+				handles: &dyn #codec::Handles,
 			) -> #codec::capnp::Result<()> {
 				let mut list: #codec::capnp::primitive_list::Builder<'_, u16> =
 					#codec::capnp::traits::FromPointerBuilder::init_pointer(
@@ -743,6 +753,7 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 
 			fn decode_vec(
 				pointer: &#codec::capnp::private::layout::PointerReader<'_>,
+				handles: &dyn #codec::Handles,
 			) -> #codec::capnp::Result<Vec<Self>> {
 				let list: #codec::capnp::primitive_list::Reader<'_, u16> =
 					#codec::capnp::traits::FromPointerReader::get_from_pointer(
@@ -782,7 +793,7 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 
 			fn encode_union(
 				&self,
-				builder: &mut #codec::capnp::private::layout::StructBuilder<'_>,
+				builder: &mut #codec::EncodeStruct<'_>,
 				context: &#codec::union_layout::UnionContext,
 			) -> #codec::capnp::Result<()> {
 				let value: u16 = match self {
@@ -793,7 +804,7 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 			}
 
 			fn decode_union(
-				reader: &#codec::capnp::private::layout::StructReader<'_>,
+				reader: &#codec::DecodeStruct<'_>,
 				context: &#codec::union_layout::UnionContext,
 			) -> #codec::capnp::Result<Self> {
 				match reader.get_data_field::<u16>(context.discriminant as usize) {
@@ -1114,7 +1125,7 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 
 			fn encode_union(
 				&self,
-				builder: &mut #codec::capnp::private::layout::StructBuilder<'_>,
+				builder: &mut #codec::EncodeStruct<'_>,
 				context: &#codec::union_layout::UnionContext,
 			) -> #codec::capnp::Result<()> {
 				let discriminant: u16 = match self {
@@ -1128,7 +1139,7 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 			}
 
 			fn decode_union(
-				reader: &#codec::capnp::private::layout::StructReader<'_>,
+				reader: &#codec::DecodeStruct<'_>,
 				context: &#codec::union_layout::UnionContext,
 			) -> #codec::capnp::Result<Self> {
 				match reader.get_data_field::<u16>(context.discriminant as usize) {

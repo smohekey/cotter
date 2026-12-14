@@ -11,7 +11,7 @@ use std::{
 	time::Duration,
 };
 
-use cotter_rpc::{ClientConnection, Error, Fault, FaultKind, Object, rpc, serve};
+use cotter_rpc::{Cap, ClientConnection, Error, Fault, FaultKind, Object, rpc, serve};
 use tokio::{
 	io::{AsyncRead, AsyncWrite, DuplexStream},
 	sync::Notify,
@@ -43,7 +43,7 @@ impl Echo for EchoService {
 async fn echo_connection() -> (ClientConnection, tokio::task::JoinHandle<Result<(), Fault>>) {
 	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 	let application = <EchoService as Echo>::interface_id();
-	let object = Arc::new(Object::new(1).implements_echo(EchoService));
+	let object = Arc::new(Object::new().implements_echo(EchoService));
 	let server = tokio::spawn(serve(server_io, object, application));
 	let client = ClientConnection::connect(client_io, application).await.expect("connect");
 	(client, server)
@@ -103,7 +103,7 @@ impl Failing for FailingService {
 async fn application_errors_cross_the_wire() {
 	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 	let application = <FailingService as Failing>::interface_id();
-	let object = Arc::new(Object::new(1).implements_failing(FailingService));
+	let object = Arc::new(Object::new().implements_failing(FailingService));
 	let server = tokio::spawn(serve(server_io, object, application));
 
 	let client = ClientConnection::connect(client_io, application).await.expect("connect");
@@ -117,7 +117,7 @@ async fn application_errors_cross_the_wire() {
 async fn handshake_rejects_a_different_fingerprint() {
 	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 	let application = <EchoService as Echo>::interface_id();
-	let object = Arc::new(Object::new(1).implements_echo(EchoService));
+	let object = Arc::new(Object::new().implements_echo(EchoService));
 	let server = tokio::spawn(serve(server_io, object, application));
 
 	let error = ClientConnection::connect(client_io, application ^ 1)
@@ -169,7 +169,7 @@ impl Overlap for OverlapService {
 async fn slow_handlers_do_not_block_later_calls() {
 	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 	let application = <OverlapService as Overlap>::interface_id();
-	let object = Arc::new(Object::new(1).implements_overlap(OverlapService {
+	let object = Arc::new(Object::new().implements_overlap(OverlapService {
 		notify: Arc::new(Notify::new()),
 	}));
 	let server = tokio::spawn(serve(server_io, object, application));
@@ -268,7 +268,7 @@ impl Big for BigService {
 async fn a_failing_server_writer_stops_the_connection() {
 	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
 	let application = <BigService as Big>::interface_id();
-	let object = Arc::new(Object::new(1).implements_big(BigService));
+	let object = Arc::new(Object::new().implements_big(BigService));
 	let fail = Arc::new(AtomicBool::new(false));
 	let server =
 		tokio::spawn(serve(FailingWriter::new(server_io, fail.clone()), object, application));
@@ -326,7 +326,7 @@ async fn a_writer_failure_aborts_in_flight_handlers() {
 	let application = <BlockingService as Blocking>::interface_id();
 	let started = Arc::new(Notify::new());
 	let dropped = Arc::new(Notify::new());
-	let object = Arc::new(Object::new(1).implements_blocking(BlockingService {
+	let object = Arc::new(Object::new().implements_blocking(BlockingService {
 		started: started.clone(),
 		dropped: dropped.clone(),
 	}));
@@ -365,7 +365,7 @@ async fn dropping_a_call_cancels_the_handler() {
 	let application = <BlockingService as Blocking>::interface_id();
 	let started = Arc::new(Notify::new());
 	let dropped = Arc::new(Notify::new());
-	let object = Arc::new(Object::new(1).implements_blocking(BlockingService {
+	let object = Arc::new(Object::new().implements_blocking(BlockingService {
 		started: started.clone(),
 		dropped: dropped.clone(),
 	}));
@@ -426,7 +426,7 @@ async fn a_detached_handler_ignores_cancellation() {
 	let started = Arc::new(Notify::new());
 	let release = Arc::new(Notify::new());
 	let finished = Arc::new(Notify::new());
-	let object = Arc::new(Object::new(1).implements_detached(DetachedService {
+	let object = Arc::new(Object::new().implements_detached(DetachedService {
 		started: started.clone(),
 		release: release.clone(),
 		finished: finished.clone(),
@@ -452,6 +452,182 @@ async fn a_detached_handler_ignores_cancellation() {
 		.expect("a detached handler was cancelled");
 
 	drop(client);
+	let result = tokio::time::timeout(Duration::from_secs(1), server)
+		.await
+		.expect("serve timed out")
+		.expect("server task");
+	assert!(result.is_ok(), "{result:?}");
+}
+
+#[rpc]
+trait Session {
+	async fn read(&self) -> Result<u32, Fault>;
+}
+
+struct SessionService {
+	value: u32,
+	dropped: Arc<Notify>,
+}
+
+impl Session for SessionService {
+	async fn read(&self) -> Result<u32, Fault> {
+		Ok(self.value)
+	}
+}
+
+impl Drop for SessionService {
+	fn drop(&mut self) {
+		self.dropped.notify_one();
+	}
+}
+
+#[rpc]
+trait Opener {
+	async fn open(&self, value: u32) -> Result<Cap<SessionClient>, Fault>;
+}
+
+struct OpenerService {
+	dropped: Arc<Notify>,
+}
+
+impl Opener for OpenerService {
+	async fn open(&self, value: u32) -> Result<Cap<SessionClient>, Fault> {
+		let session = SessionService {
+			value,
+			dropped: self.dropped.clone(),
+		};
+		Ok(Cap::local(Arc::new(Object::new().implements_session(session))))
+	}
+}
+
+#[rpc]
+trait Pair {
+	async fn first(&self) -> Result<Cap<SessionClient>, Fault>;
+	async fn second(&self) -> Result<Cap<SessionClient>, Fault>;
+}
+
+struct PairService {
+	session: Arc<Object>,
+}
+
+impl Pair for PairService {
+	async fn first(&self) -> Result<Cap<SessionClient>, Fault> {
+		Ok(Cap::local(self.session.clone()))
+	}
+
+	async fn second(&self) -> Result<Cap<SessionClient>, Fault> {
+		Ok(Cap::local(self.session.clone()))
+	}
+}
+
+async fn opener_connection()
+-> (ClientConnection, tokio::task::JoinHandle<Result<(), Fault>>, Arc<Notify>) {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <OpenerService as Opener>::interface_id();
+	let dropped = Arc::new(Notify::new());
+	let object = Arc::new(Object::new().implements_opener(OpenerService {
+		dropped: dropped.clone(),
+	}));
+	let server = tokio::spawn(serve(server_io, object, application));
+	let client = ClientConnection::connect(client_io, application).await.expect("connect");
+	(client, server, dropped)
+}
+
+#[tokio::test]
+async fn a_returned_capability_can_be_called_and_released() {
+	let (client, server, dropped) = opener_connection().await;
+
+	let capability = client.open(7).await.expect("open");
+	let proxy = capability.client().expect("a remote capability");
+	assert_eq!(proxy.read().await.expect("read"), 7);
+
+	drop(capability);
+	tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+		.await
+		.expect("the released session was not dropped");
+
+	drop(client);
+	let result = tokio::time::timeout(Duration::from_secs(1), server)
+		.await
+		.expect("serve timed out")
+		.expect("server task");
+	assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_released_capability_is_no_longer_callable() {
+	let (client, server, _dropped) = opener_connection().await;
+
+	let capability = client.open(7).await.expect("open");
+	let proxy = capability.client().expect("a remote capability").clone();
+	drop(capability);
+
+	// The Release is queued before this Call, so the handle is already gone.
+	let error = proxy.read().await.expect_err("a released capability must fail");
+	assert_eq!(error.kind, FaultKind::Protocol);
+	assert!(error.message.contains("unknown target handle"), "{error:?}");
+
+	drop(client);
+	let result = tokio::time::timeout(Duration::from_secs(1), server)
+		.await
+		.expect("serve timed out")
+		.expect("server task");
+	assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn one_object_is_exported_once_and_released_per_reference() {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <PairService as Pair>::interface_id();
+	let session = Arc::new(Object::new().implements_session(SessionService {
+		value: 3,
+		dropped: Arc::new(Notify::new()),
+	}));
+	let object = Arc::new(Object::new().implements_pair(PairService {
+		session,
+	}));
+	let server = tokio::spawn(serve(server_io, object, application));
+	let client = ClientConnection::connect(client_io, application).await.expect("connect");
+
+	let first = client.first().await.expect("first");
+	let second = client.second().await.expect("second");
+	assert_eq!(
+		first.client().expect("remote").target(),
+		second.client().expect("remote").target(),
+		"the same object must reuse one handle",
+	);
+
+	let proxy = first.client().expect("remote").clone();
+	drop(first);
+	assert_eq!(proxy.read().await.expect("one reference remains"), 3);
+	drop(second);
+	let error = proxy.read().await.expect_err("the last release removes the handle");
+	assert_eq!(error.kind, FaultKind::Protocol);
+
+	drop(client);
+	let result = tokio::time::timeout(Duration::from_secs(1), server)
+		.await
+		.expect("serve timed out")
+		.expect("server task");
+	assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn closing_the_connection_drops_the_root_export() {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <SessionService as Session>::interface_id();
+	let dropped = Arc::new(Notify::new());
+	let object = Arc::new(Object::new().implements_session(SessionService {
+		value: 1,
+		dropped: dropped.clone(),
+	}));
+	let server = tokio::spawn(serve(server_io, object, application));
+	let client = ClientConnection::connect(client_io, application).await.expect("connect");
+
+	drop(client);
+	tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+		.await
+		.expect("the root export was not dropped");
 	let result = tokio::time::timeout(Duration::from_secs(1), server)
 		.await
 		.expect("serve timed out")

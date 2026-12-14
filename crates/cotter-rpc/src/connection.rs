@@ -1,12 +1,14 @@
 //! Wire connections: prelude, handshake, root export, and request/response.
 
 use std::{
+	any::{Any, TypeId},
+	cell::RefCell,
 	collections::{HashMap, hash_map::Entry},
 	fmt,
 	ops::Deref,
 	panic::AssertUnwindSafe,
 	sync::{
-		Arc, Mutex,
+		Arc, Mutex, OnceLock, Weak,
 		atomic::{AtomicU64, Ordering},
 	},
 };
@@ -20,8 +22,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+use cotter_codec::{Handles, capnp};
+
 use crate::{
 	BoxFuture, Caller, Fault, Object, Proxy,
+	cap::{CapInner, ReleaseOnDrop, RemoteCap},
 	wire::{self, Call, Envelope, Frame, Hello, Outcome, Reject, Return, Welcome, WireError},
 };
 
@@ -31,6 +36,8 @@ type Requests = Arc<Mutex<HashMap<u64, CancellationToken>>>;
 const MAX_IN_FLIGHT: usize = 64;
 /// Upper bound on envelopes buffered between callers and the writer task.
 const MAX_QUEUED: usize = 64;
+/// The handle the served object is exported under.
+const ROOT_HANDLE: u64 = 1;
 
 #[derive(Debug)]
 enum WriterCommand {
@@ -38,6 +45,8 @@ enum WriterCommand {
 	Frame(Envelope, OwnedSemaphorePermit),
 	/// A best-effort cancellation, sent only when a write slot is free.
 	Cancel(u64, OwnedSemaphorePermit),
+	/// A best-effort release of an imported capability.
+	Release(u64, OwnedSemaphorePermit),
 }
 
 /// The client half of one connection.
@@ -71,6 +80,11 @@ impl ClientConnection {
 		let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
 		let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
 		let queue = Arc::new(Semaphore::new(MAX_QUEUED));
+		let handles = Arc::new(ClientHandles {
+			caller: OnceLock::new(),
+			writer: writer_tx.clone(),
+			queue: queue.clone(),
+		});
 		let writer_task =
 			tokio::spawn(writer_loop(writer, writer_rx, pending.clone(), closed_tx.clone()));
 		let reader_task = tokio::spawn(reader_loop(reader, pending.clone(), closed_tx.clone()));
@@ -78,10 +92,12 @@ impl ClientConnection {
 			writer: writer_tx,
 			permits,
 			queue,
+			handles: handles.clone(),
 			pending: pending.clone(),
 			closed: closed_rx,
 			next_request: AtomicU64::new(0),
 		});
+		let _ = handles.caller.set(Arc::downgrade(&caller));
 		Ok(Self {
 			proxy: Proxy::new(caller, root),
 			pending,
@@ -128,12 +144,19 @@ impl Drop for ClientConnection {
 /// handlers ignore cancellation entirely. A Call that reuses an in-flight request id is a
 /// protocol error: the server sends `Reject` and closes without answering it, aborting in-flight
 /// calls.
+///
+/// The served object is exported at handle `1`. A result that carries a `Cap` exports its object
+/// when the frame is encoded; the peer's `Release` drops one reference and the last one detaches
+/// the object. A `Release` for an unknown handle is ignored, and a `Call` to an unknown handle
+/// returns a `Protocol` fault.
 pub async fn serve<IO>(io: IO, object: Arc<Object>, application: u64) -> Result<(), Fault>
 where
 	IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
 	let (mut reader, mut writer) = split(io);
-	accept_handshake(&mut reader, &mut writer, application, object.handle()).await?;
+	accept_handshake(&mut reader, &mut writer, application, ROOT_HANDLE).await?;
+	let handles = Arc::new(ServerHandles::new());
+	handles.export_root(object);
 	let (response_tx, response_rx) = mpsc::channel(MAX_IN_FLIGHT);
 	let (fault_tx, mut fault_rx) = watch::channel::<Option<Fault>>(None);
 	let writer_task = tokio::spawn(server_writer_loop(writer, response_rx, fault_tx));
@@ -159,11 +182,21 @@ where
 				}
 				continue;
 			}
-			_ => {
-				// Release and other client-to-server control frames are defined but not handled
-				// in this slice.
+			Frame::Release(handle) => {
+				handles.release(handle);
 				continue;
 			}
+			_ => continue,
+		};
+		let Some(target) = handles.object(call.target) else {
+			let response = Envelope {
+				frame: Frame::Return(Return {
+					request: call.request,
+					outcome: Outcome::Err(Fault::protocol(format!("unknown target handle {}", call.target))),
+				}),
+			};
+			let _ = response_tx.send(response).await;
+			continue;
 		};
 		let token = CancellationToken::new();
 		let accepted = {
@@ -190,7 +223,7 @@ where
 			let _ = response_tx.send(rejection).await;
 			break Err(Fault::protocol(reason));
 		}
-		let detached = object.detached(call.interface, call.method);
+		let detached = target.detached(call.interface, call.method);
 		let permit = tokio::select! {
 			biased;
 			_ = fault_rx.changed() => break Err(watched_fault(&fault_rx)),
@@ -202,31 +235,32 @@ where
 		if let Some(fault) = fault_rx.borrow().clone() {
 			break Err(fault);
 		}
-		let object = object.clone();
 		let response_tx = response_tx.clone();
 		let requests = requests.clone();
+		let handles = handles.clone();
 		tasks.spawn(async move {
 			let _permit = permit;
-			let outcome = if call.target != object.handle() {
-				Outcome::Err(Fault::protocol(format!("unknown target handle {}", call.target)))
+			let dispatch = AssertUnwindSafe(target.dispatch(
+				call.interface,
+				call.method,
+				&call.params,
+				handles.as_ref(),
+			))
+			.catch_unwind();
+			let result = if detached {
+				dispatch.await
 			} else {
-				let dispatch = AssertUnwindSafe(object.dispatch(call.interface, call.method, &call.params))
-					.catch_unwind();
-				let result = if detached {
-					dispatch.await
-				} else {
-					// Prefer a finished handler: cancellation only wins while the call is pending.
-					tokio::select! {
-						biased;
-						result = dispatch => result,
-						_ = token.cancelled() => Ok(Err(Fault::cancelled())),
-					}
-				};
-				match result {
-					Ok(Ok(bytes)) => Outcome::Ok(bytes),
-					Ok(Err(fault)) => Outcome::Err(fault),
-					Err(_) => Outcome::Err(Fault::internal("handler panicked")),
+				// Prefer a finished handler: cancellation only wins while the call is pending.
+				tokio::select! {
+					biased;
+					result = dispatch => result,
+					_ = token.cancelled() => Ok(Err(Fault::cancelled())),
 				}
+			};
+			let outcome = match result {
+				Ok(Ok(bytes)) => Outcome::Ok(bytes),
+				Ok(Err(fault)) => Outcome::Err(fault),
+				Err(_) => Outcome::Err(Fault::internal("handler panicked")),
 			};
 			requests.lock().unwrap().remove(&call.request);
 			let response = Envelope {
@@ -253,6 +287,176 @@ where
 		return Err(fault);
 	}
 	result
+}
+
+/// One object exported to the peer under a handle, plus the peer's references to it.
+struct Export {
+	object: Arc<Object>,
+	refs: u32,
+}
+
+/// The server's capability context: exports local objects, grants references, and honours
+/// `Release`. Importing a capability from the peer is bidirectional support and not built yet.
+struct ServerHandles {
+	exports: Mutex<HashMap<u64, Export>>,
+	next: AtomicU64,
+}
+
+impl ServerHandles {
+	fn new() -> Self {
+		Self {
+			exports: Mutex::new(HashMap::new()),
+			next: AtomicU64::new(ROOT_HANDLE + 1),
+		}
+	}
+
+	fn export_root(&self, object: Arc<Object>) {
+		self.exports.lock().unwrap().insert(
+			ROOT_HANDLE,
+			Export {
+				object,
+				refs: 1,
+			},
+		);
+	}
+
+	/// Exports `object`, reusing its handle when it is already exported, and grants one reference.
+	fn export(&self, object: &Arc<Object>) -> u64 {
+		let mut exports = self.exports.lock().unwrap();
+		if let Some((handle, export)) =
+			exports.iter_mut().find(|(_, export)| Arc::ptr_eq(&export.object, object))
+		{
+			export.refs += 1;
+			return *handle;
+		}
+		let handle = self.next.fetch_add(1, Ordering::Relaxed);
+		exports.insert(
+			handle,
+			Export {
+				object: object.clone(),
+				refs: 1,
+			},
+		);
+		handle
+	}
+
+	fn object(&self, handle: u64) -> Option<Arc<Object>> {
+		self.exports.lock().unwrap().get(&handle).map(|export| export.object.clone())
+	}
+
+	/// Drops one reference; the last one detaches the object outside the table lock.
+	fn release(&self, handle: u64) {
+		let removed = {
+			let mut exports = self.exports.lock().unwrap();
+			let Some(export) = exports.get_mut(&handle) else {
+				return;
+			};
+			if export.refs <= 1 {
+				exports.remove(&handle)
+			} else {
+				export.refs -= 1;
+				None
+			}
+		};
+		drop(removed);
+	}
+}
+
+thread_local! {
+	/// Handles granted by the encode running on this thread, one frame per nested encode.
+	///
+	/// Encodes are synchronous and never nested across connections, so a per-thread stack is
+	/// enough to roll back a failed encode.
+	static GRANTED: RefCell<Vec<Vec<u64>>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Handles for ServerHandles {
+	fn put(&self, value: &(dyn Any + Send + Sync)) -> capnp::Result<u64> {
+		let Some(capability) = value.downcast_ref::<CapInner>() else {
+			return Err(capnp::Error::failed("expected a capability".to_owned()));
+		};
+		let handle = match capability {
+			CapInner::Local(object) => self.export(object),
+			CapInner::Remote(_) => {
+				return Err(capnp::Error::failed(
+					"a capability received from the peer cannot be sent back".to_owned(),
+				));
+			}
+		};
+		GRANTED.with(|frames| {
+			if let Some(frame) = frames.borrow_mut().last_mut() {
+				frame.push(handle);
+			}
+		});
+		Ok(handle)
+	}
+
+	fn take(&self, _handle: u64, _expect: TypeId) -> capnp::Result<Box<dyn Any + Send + Sync>> {
+		Err(capnp::Error::failed("capability parameters are not supported yet".to_owned()))
+	}
+
+	fn begin_encode(&self) {
+		GRANTED.with(|frames| frames.borrow_mut().push(Vec::new()));
+	}
+
+	fn commit_encode(&self) {
+		GRANTED.with(|frames| {
+			frames.borrow_mut().pop();
+		});
+	}
+
+	fn rollback_encode(&self) {
+		let granted = GRANTED.with(|frames| frames.borrow_mut().pop()).unwrap_or_default();
+		for handle in granted {
+			self.release(handle);
+		}
+	}
+}
+
+/// The client's capability context: imports handles returned by the peer and releases them when
+/// the last value drops. Exporting a capability from the client is bidirectional support and not
+/// built yet.
+struct ClientHandles {
+	caller: OnceLock<Weak<ConnectionCaller>>,
+	writer: mpsc::UnboundedSender<WriterCommand>,
+	queue: Arc<Semaphore>,
+}
+
+impl Handles for ClientHandles {
+	fn put(&self, _value: &(dyn Any + Send + Sync)) -> capnp::Result<u64> {
+		Err(capnp::Error::failed("the client cannot send capabilities yet".to_owned()))
+	}
+
+	fn take(&self, handle: u64, expect: TypeId) -> capnp::Result<Box<dyn Any + Send + Sync>> {
+		if expect != TypeId::of::<CapInner>() {
+			return Err(capnp::Error::failed("capability handle has the wrong type".to_owned()));
+		}
+		let Some(caller) = self.caller.get().and_then(Weak::upgrade) else {
+			return Err(capnp::Error::failed("the connection closed".to_owned()));
+		};
+		let release = ImportRelease {
+			handle,
+			writer: self.writer.clone(),
+			queue: self.queue.clone(),
+		};
+		let proxy = Proxy::new(caller, handle);
+		Ok(Box::new(CapInner::Remote(Arc::new(RemoteCap::new(proxy, Some(Arc::new(release)))))))
+	}
+}
+
+/// Sends a `Release` for an imported handle when the last value referring to it drops.
+struct ImportRelease {
+	handle: u64,
+	writer: mpsc::UnboundedSender<WriterCommand>,
+	queue: Arc<Semaphore>,
+}
+
+impl ReleaseOnDrop for ImportRelease {
+	fn release(&self) {
+		if let Ok(slot) = self.queue.clone().try_acquire_owned() {
+			let _ = self.writer.send(WriterCommand::Release(self.handle, slot));
+		}
+	}
 }
 
 fn watched_fault(receiver: &watch::Receiver<Option<Fault>>) -> Fault {
@@ -398,12 +602,17 @@ struct ConnectionCaller {
 	writer: mpsc::UnboundedSender<WriterCommand>,
 	permits: Arc<Semaphore>,
 	queue: Arc<Semaphore>,
+	handles: Arc<ClientHandles>,
 	pending: Pending,
 	closed: watch::Receiver<bool>,
 	next_request: AtomicU64,
 }
 
 impl Caller for ConnectionCaller {
+	fn handles(&self) -> &dyn Handles {
+		self.handles.as_ref()
+	}
+
 	fn call(
 		&self,
 		target: u64,
@@ -495,6 +704,12 @@ async fn writer_loop<W: AsyncWrite + Unpin>(
 				},
 				slot,
 			),
+			WriterCommand::Release(handle, slot) => (
+				Envelope {
+					frame: Frame::Release(handle),
+				},
+				slot,
+			),
 		};
 		if let Err(error) = wire::write_frame(&mut writer, &envelope).await {
 			let _ = closed.send(true);
@@ -556,7 +771,7 @@ mod tests {
 		collections::HashMap,
 		io,
 		pin::Pin,
-		sync::{Arc, Mutex, atomic::AtomicU64},
+		sync::{Arc, Mutex, OnceLock, atomic::AtomicU64},
 		task::{Context, Poll},
 		time::Duration,
 	};
@@ -567,9 +782,12 @@ mod tests {
 		time::timeout,
 	};
 
-	use super::{ClientConnection, ConnectionCaller, Pending, WriterCommand, serve};
+	use super::{
+		ClientConnection, ClientHandles, ConnectionCaller, Pending, ServerHandles, WriterCommand, serve,
+	};
 	use crate::{
-		BoxFuture, Caller, Fault, FaultKind, Object, Part,
+		BoxFuture, Caller, Fault, FaultKind, Handles, Object, Part,
+		cap::CapInner,
 		wire::{Call, ENVELOPE_VERSION, Envelope, Frame, Hello, Outcome, Reject, Return, Welcome},
 	};
 
@@ -587,6 +805,7 @@ mod tests {
 			&'a self,
 			_method: u16,
 			_params: &'a [u8],
+			_handles: &'a dyn crate::Handles,
 		) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
 			let started = self.started.clone();
 			let release = self.release.clone();
@@ -609,6 +828,7 @@ mod tests {
 			&'a self,
 			_method: u16,
 			_params: &'a [u8],
+			_handles: &'a dyn crate::Handles,
 		) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
 			Box::pin(async { Ok(Vec::new()) })
 		}
@@ -628,6 +848,7 @@ mod tests {
 			&'a self,
 			_method: u16,
 			_params: &'a [u8],
+			_handles: &'a dyn crate::Handles,
 		) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
 			let started = self.started.clone();
 			let dropped = self.dropped.clone();
@@ -727,7 +948,7 @@ mod tests {
 		let started = Arc::new(Notify::new());
 		let release = Arc::new(Notify::new());
 		let eof = Arc::new(Notify::new());
-		let object = Arc::new(Object::new(1).with(Arc::new(TestPart {
+		let object = Arc::new(Object::new().with(Arc::new(TestPart {
 			started: started.clone(),
 			release: release.clone(),
 		})));
@@ -790,7 +1011,7 @@ mod tests {
 	async fn serve_maps_a_closed_prelude_to_disconnected() {
 		let (client_io, server_io) = duplex(64);
 		drop(client_io);
-		let object = Arc::new(Object::new(1).with(Arc::new(NoopPart)));
+		let object = Arc::new(Object::new().with(Arc::new(NoopPart)));
 
 		let error =
 			serve(server_io, object, 0x1234).await.expect_err("a closed peer must fail the handshake");
@@ -838,7 +1059,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn serve_maps_a_prelude_eof_to_disconnected() {
-		let object = Arc::new(Object::new(1).with(Arc::new(NoopPart)));
+		let object = Arc::new(Object::new().with(Arc::new(NoopPart)));
 		let error = serve(ReadEof, object, 0x1234)
 			.await
 			.expect_err("EOF during the prelude must fail the handshake");
@@ -850,10 +1071,16 @@ mod tests {
 		let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<WriterCommand>();
 		let (_closed, closed_rx) = watch::channel(false);
 		let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+		let queue = Arc::new(Semaphore::new(2));
 		let caller = ConnectionCaller {
-			writer: writer_tx,
+			writer: writer_tx.clone(),
 			permits: Arc::new(Semaphore::new(1)),
-			queue: Arc::new(Semaphore::new(2)),
+			queue: queue.clone(),
+			handles: Arc::new(ClientHandles {
+				caller: OnceLock::new(),
+				writer: writer_tx,
+				queue,
+			}),
 			pending: pending.clone(),
 			closed: closed_rx,
 			next_request: AtomicU64::new(0),
@@ -885,10 +1112,16 @@ mod tests {
 		let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<WriterCommand>();
 		let (_closed, closed_rx) = watch::channel(false);
 		let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+		let queue = Arc::new(Semaphore::new(1));
 		let caller = ConnectionCaller {
-			writer: writer_tx,
+			writer: writer_tx.clone(),
 			permits: Arc::new(Semaphore::new(8)),
-			queue: Arc::new(Semaphore::new(1)),
+			queue: queue.clone(),
+			handles: Arc::new(ClientHandles {
+				caller: OnceLock::new(),
+				writer: writer_tx,
+				queue,
+			}),
 			pending: pending.clone(),
 			closed: closed_rx,
 			next_request: AtomicU64::new(0),
@@ -948,7 +1181,7 @@ mod tests {
 	#[tokio::test]
 	async fn unknown_and_duplicate_cancels_are_ignored() {
 		let (client_io, server_io) = duplex(64 * 1024);
-		let object = Arc::new(Object::new(1).with(Arc::new(HangingPart {
+		let object = Arc::new(Object::new().with(Arc::new(HangingPart {
 			started: Arc::new(Notify::new()),
 			dropped: Arc::new(Notify::new()),
 		})));
@@ -1001,7 +1234,7 @@ mod tests {
 		let (client_io, server_io) = duplex(64 * 1024);
 		let dropped = Arc::new(Notify::new());
 		let started = Arc::new(Notify::new());
-		let object = Arc::new(Object::new(1).with(Arc::new(HangingPart {
+		let object = Arc::new(Object::new().with(Arc::new(HangingPart {
 			started: started.clone(),
 			dropped: dropped.clone(),
 		})));
@@ -1083,10 +1316,93 @@ mod tests {
 		drop(client);
 	}
 
+	#[test]
+	fn a_failed_encode_rolls_back_server_exports() {
+		let handles = ServerHandles::new();
+		let object = Arc::new(Object::new().with(Arc::new(NoopPart)));
+		handles.begin_encode();
+		let handle = handles.put(&CapInner::Local(object)).expect("export");
+		assert!(handles.object(handle).is_some());
+		handles.rollback_encode();
+		assert!(handles.object(handle).is_none(), "the grant was not withdrawn");
+	}
+
+	#[test]
+	fn a_committed_encode_keeps_server_exports() {
+		let handles = ServerHandles::new();
+		let object = Arc::new(Object::new().with(Arc::new(NoopPart)));
+		handles.begin_encode();
+		let handle = handles.put(&CapInner::Local(object)).expect("export");
+		handles.commit_encode();
+		assert!(handles.object(handle).is_some());
+		handles.release(handle);
+		assert!(handles.object(handle).is_none());
+	}
+
+	#[tokio::test]
+	async fn an_unknown_release_is_ignored() {
+		let (client_io, server_io) = duplex(64 * 1024);
+		let object = Arc::new(Object::new().with(Arc::new(NoopPart)));
+		let server = tokio::spawn(serve(server_io, object, 0x1234));
+		let (mut reader, mut writer) = split(client_io);
+		let root = handshake(&mut reader, &mut writer).await;
+
+		super::wire::write_frame(
+			&mut writer,
+			&Envelope {
+				frame: Frame::Release(999),
+			},
+		)
+		.await
+		.expect("unknown release");
+		super::wire::write_frame(&mut writer, &call_envelope(root, 1)).await.expect("call");
+		let (request, outcome) = read_return(&mut reader).await;
+		assert_eq!(request, 1);
+		assert!(matches!(outcome, Outcome::Ok(_)), "{outcome:?}");
+
+		drop(writer);
+		drop(reader);
+		let result =
+			timeout(Duration::from_secs(1), server).await.expect("serve timed out").expect("server task");
+		assert!(result.is_ok(), "{result:?}");
+	}
+
+	#[tokio::test]
+	async fn an_unknown_interface_is_a_per_call_fault() {
+		let (client_io, server_io) = duplex(64 * 1024);
+		let object = Arc::new(Object::new().with(Arc::new(NoopPart)));
+		let server = tokio::spawn(serve(server_io, object, 0x1234));
+		let (mut reader, mut writer) = split(client_io);
+		let root = handshake(&mut reader, &mut writer).await;
+
+		let envelope = Envelope {
+			frame: Frame::Call(Call {
+				request: 1,
+				target: root,
+				interface: 0xdead_beef,
+				method: 0,
+				params: Vec::new(),
+			}),
+		};
+		super::wire::write_frame(&mut writer, &envelope).await.expect("call");
+		let (request, outcome) = read_return(&mut reader).await;
+		assert_eq!(request, 1);
+		match outcome {
+			Outcome::Err(fault) => assert_eq!(fault.kind, FaultKind::UnknownInterface),
+			_ => panic!("expected an unknown interface fault"),
+		}
+
+		drop(writer);
+		drop(reader);
+		let result =
+			timeout(Duration::from_secs(1), server).await.expect("serve timed out").expect("server task");
+		assert!(result.is_ok(), "{result:?}");
+	}
+
 	#[tokio::test]
 	async fn a_wrong_target_handle_is_a_protocol_fault() {
 		let (client_io, server_io) = duplex(64 * 1024);
-		let object = Arc::new(Object::new(1).with(Arc::new(NoopPart)));
+		let object = Arc::new(Object::new().with(Arc::new(NoopPart)));
 		let server = tokio::spawn(serve(server_io, object, 0x1234));
 		let (mut reader, mut writer) = split(client_io);
 		let _root = handshake(&mut reader, &mut writer).await;
@@ -1110,7 +1426,7 @@ mod tests {
 	#[tokio::test]
 	async fn a_cancel_racing_a_return_keeps_the_connection_working() {
 		let (client_io, server_io) = duplex(64 * 1024);
-		let object = Arc::new(Object::new(1).with(Arc::new(NoopPart)));
+		let object = Arc::new(Object::new().with(Arc::new(NoopPart)));
 		let server = tokio::spawn(serve(server_io, object, 0x1234));
 		let (mut reader, mut writer) = split(client_io);
 		let root = handshake(&mut reader, &mut writer).await;

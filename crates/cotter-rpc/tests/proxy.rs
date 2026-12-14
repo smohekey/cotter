@@ -45,7 +45,8 @@ impl Caller for LocalCaller {
 		params: Vec<u8>,
 	) -> BoxFuture<'_, Result<Vec<u8>, Fault>> {
 		let object = self.object.clone();
-		Box::pin(async move { object.dispatch(interface, method, &params).await })
+		let handles = self.handles();
+		Box::pin(async move { object.dispatch(interface, method, &params, handles).await })
 	}
 }
 
@@ -60,7 +61,7 @@ fn local(object: Arc<Object>) -> Proxy {
 
 #[tokio::test]
 async fn calls_route_through_an_object() {
-	let object = Arc::new(Object::new(1).implements_counter(CounterService::new(0)));
+	let object = Arc::new(Object::new().implements_counter(CounterService::new(0)));
 	let client = local(object);
 
 	assert_eq!(client.bump().await.expect("bump"), 1);
@@ -70,15 +71,18 @@ async fn calls_route_through_an_object() {
 
 #[tokio::test]
 async fn unknown_interfaces_and_methods_are_faults() {
-	let object = Object::new(1).implements_counter(CounterService::new(0));
+	let object = Object::new().implements_counter(CounterService::new(0));
 
 	let error = object
-		.dispatch(<CounterService as Counter>::interface_id(), 99, &[])
+		.dispatch(<CounterService as Counter>::interface_id(), 99, &[], &cotter_rpc::NoHandles)
 		.await
 		.expect_err("unknown method");
 	assert_eq!(error.kind, FaultKind::UnknownMethod);
 
-	let error = object.dispatch(0xdead_beef, 0, &[]).await.expect_err("unknown interface");
+	let error = object
+		.dispatch(0xdead_beef, 0, &[], &cotter_rpc::NoHandles)
+		.await
+		.expect_err("unknown interface");
 	assert_eq!(error.kind, FaultKind::UnknownInterface);
 }
 
@@ -108,7 +112,7 @@ impl Child for Both {
 
 #[tokio::test]
 async fn supertrait_parts_are_registered_automatically() {
-	let object = Arc::new(Object::new(2).implements_child(Both));
+	let object = Arc::new(Object::new().implements_child(Both));
 	let interfaces: Vec<u64> = object.interfaces().collect();
 	assert!(interfaces.contains(&<Both as Base>::interface_id()), "{interfaces:?}");
 	assert!(interfaces.contains(&<Both as Child>::interface_id()), "{interfaces:?}");

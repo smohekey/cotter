@@ -2,27 +2,19 @@
 
 use std::sync::Arc;
 
-use crate::{Fault, Part};
+use crate::{Fault, Handles, Part};
 
 /// An object that answers calls for a set of interfaces.
 ///
-/// The handle is the identifier a connection exports this object under. Phase 2 only routes local
-/// calls; the wire core owns handle allocation.
+/// A connection owns the handle it exports this object under; local calls need none.
+#[derive(Default)]
 pub struct Object {
-	handle: u64,
 	parts: Vec<Arc<dyn Part>>,
 }
 
 impl Object {
-	pub fn new(handle: u64) -> Self {
-		Self {
-			handle,
-			parts: Vec::new(),
-		}
-	}
-
-	pub fn handle(&self) -> u64 {
-		self.handle
+	pub fn new() -> Self {
+		Self::default()
 	}
 
 	/// Adds or replaces the part for its interface.
@@ -60,16 +52,18 @@ impl Object {
 	/// Dispatches one call. Returns `UnknownInterface` when no part answers the interface.
 	///
 	/// A connection dispatches calls in concurrent tasks. If the connection fails, those tasks are
-	/// aborted; handlers can be cancelled after side effects.
+	/// aborted; handlers can be cancelled after side effects. `handles` is the capability context
+	/// the part uses to decode parameters and encode results.
 	pub async fn dispatch(
 		&self,
 		interface: u64,
 		method: u16,
 		params: &[u8],
+		handles: &dyn Handles,
 	) -> Result<Vec<u8>, Fault> {
 		let Some(part) = self.parts.iter().find(|part| part.interface() == interface) else {
 			return Err(Fault::unknown_interface(interface));
 		};
-		part.dispatch(method, params).await
+		part.dispatch(method, params, handles).await
 	}
 }

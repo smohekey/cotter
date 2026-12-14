@@ -41,6 +41,10 @@ pub fn derive_error(input: TokenStream) -> TokenStream {
 /// ordinals default to declaration order and may be pinned with `#[cotter(ordinal = N)]`.
 /// `#[detached]` opts a handler out of per-call cancellation.
 ///
+/// Capability parameters are rejected until bidirectional exports land. The check is by name: a
+/// type alias or a struct parameter that contains a `Cap` compiles, and fails at call time because
+/// the client cannot export and the server cannot import capabilities.
+///
 /// Supertraits must be other `#[rpc]` traits, or the markers `Send`, `Sync`, and `Unpin`; other
 /// supertraits are not supported because the macro cannot distinguish them from RPC interfaces.
 /// `#[cfg]` is not supported on the trait or its methods.
@@ -193,7 +197,7 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 
 		let params_value = quote! { #params_ident { #(#arg_idents),* } };
 		let decode_out = quote! {
-			#codec::from_bytes::<#results_ident>(&out)
+			#codec::from_bytes_with::<#results_ident>(&out, self.capability_handles())
 				.map_err(|error| #rpc::decode_error::<#error>(
 					#rpc::Fault::decode_error(error.to_string())
 				))?
@@ -215,7 +219,7 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 		proxy_methods.push(quote! {
 			async #signature {
 				let params = #params_value;
-				let bytes = #codec::to_bytes(&params)
+				let bytes = #codec::to_bytes_with(&params, self.capability_handles())
 					.map_err(|error| #rpc::decode_error::<#error>(
 						#rpc::Fault::decode_error(error.to_string())
 					))?;
@@ -234,12 +238,12 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 		};
 		dispatch_arms.push(quote! {
 			#ordinal => {
-				let params: #params_ident = #codec::from_bytes(params)
+				let params: #params_ident = #codec::from_bytes_with(params, handles)
 					.map_err(|error| #rpc::Fault::decode_error(error.to_string()))?;
 				match self.inner.#method_ident(#(params.#arg_idents),*).await {
 					::std::result::Result::Ok(value) => {
 						#results_value
-						#codec::to_bytes(&results)
+						#codec::to_bytes_with(&results, handles)
 							.map_err(|error| #rpc::Fault::internal(error.to_string()))
 					}
 					::std::result::Result::Err(error) => {
@@ -368,6 +372,7 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 				&'a self,
 				method: u16,
 				params: &'a [u8],
+				handles: &'a dyn #rpc::Handles,
 			) -> #rpc::BoxFuture<'a, ::core::result::Result<::std::vec::Vec<u8>, #rpc::Fault>> {
 				::std::boxed::Box::pin(async move {
 					match method {
@@ -424,8 +429,30 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 			}
 		}
 
-		#[doc(hidden)]
-		pub type #client_alias = #rpc::Proxy;
+		/// The client for one interface.
+		#[derive(::core::clone::Clone)]
+		pub struct #client_alias(#rpc::Proxy);
+
+		impl #client_alias {
+			#[doc(hidden)]
+			pub fn new(proxy: #rpc::Proxy) -> Self {
+				Self(proxy)
+			}
+		}
+
+		impl ::core::ops::Deref for #client_alias {
+			type Target = #rpc::Proxy;
+
+			fn deref(&self) -> &Self::Target {
+				&self.0
+			}
+		}
+
+		impl #rpc::CapInterface for #client_alias {
+			fn cap_interface_id() -> u64 {
+				<#rpc::Proxy as #ident>::interface_id()
+			}
+		}
 	};
 
 	Ok(output)
@@ -495,7 +522,14 @@ fn parse_method(function: &TraitItemFn) -> Result<RpcMethod> {
 		let Pat::Ident(pattern) = &*pat_type.pat else {
 			return Err(Error::new_spanned(&pat_type.pat, "RPC parameters must be plain identifiers"));
 		};
-		args.push((pattern.ident.clone(), (*pat_type.ty).clone()));
+		let ty = &*pat_type.ty;
+		if mentions_cap(ty) {
+			return Err(Error::new_spanned(
+				ty,
+				"capability parameters are not supported yet; return the capability instead",
+			));
+		}
+		args.push((pattern.ident.clone(), ty.clone()));
 	}
 
 	let ReturnType::Type(_, return_type) = &function.sig.output else {
@@ -541,6 +575,31 @@ fn parse_method(function: &TraitItemFn) -> Result<RpcMethod> {
 		error,
 		pinned,
 	})
+}
+
+/// Whether a type mentions `Cap<...>` anywhere, including behind `Option` or a list.
+///
+/// Capability parameters need a bidirectional export table, which 3b does not build yet.
+fn mentions_cap(ty: &Type) -> bool {
+	match ty {
+		Type::Path(path) => path.path.segments.iter().any(|segment| {
+			let is_cap = segment.ident == "Cap"
+				&& matches!(segment.arguments, syn::PathArguments::AngleBracketed(_));
+			is_cap
+				|| match &segment.arguments {
+					syn::PathArguments::AngleBracketed(arguments) => arguments
+						.args
+						.iter()
+						.any(|argument| matches!(argument, GenericArgument::Type(ty) if mentions_cap(ty))),
+					_ => false,
+				}
+		}),
+		Type::Reference(reference) => mentions_cap(&reference.elem),
+		Type::Tuple(tuple) => tuple.elems.iter().any(mentions_cap),
+		Type::Group(group) => mentions_cap(&group.elem),
+		Type::Paren(paren) => mentions_cap(&paren.elem),
+		_ => false,
+	}
 }
 
 fn parse_result(ty: &Type) -> Result<(Type, Type)> {
@@ -947,6 +1006,26 @@ mod tests {
 			Ok(_) => panic!("expected the derive to reject the field attribute"),
 			Err(error) => assert!(error.to_string().contains("declaration order"), "{error}"),
 		}
+	}
+
+	#[test]
+	fn capability_parameters_are_rejected() {
+		let item = parse_str::<ItemTrait>(
+			"trait T { async fn open(&self, session: Cap<SessionClient>) -> Result<(), E>; }",
+		)
+		.expect("parse trait");
+		match expand(item) {
+			Ok(_) => panic!("expected the derive to reject a capability parameter"),
+			Err(error) => assert!(error.to_string().contains("capability parameters"), "{error}"),
+		}
+	}
+
+	#[test]
+	fn capability_results_expand() {
+		let item =
+			parse_str::<ItemTrait>("trait T { async fn open(&self) -> Result<Cap<SessionClient>, E>; }")
+				.expect("parse trait");
+		expand(item).expect("capability results are supported");
 	}
 
 	#[test]

@@ -11,9 +11,9 @@
 //! is a compile-time error rather than a silently different layout.
 
 use capnp::Result;
-use capnp::private::layout::{StructBuilder, StructReader, StructSize};
+use capnp::private::layout::StructSize;
 
-use crate::{Holes, Top};
+use crate::{DecodeStruct, EncodeStruct, Holes, Top};
 
 /// One field in a prototype layout.
 #[derive(Clone, Copy, Debug)]
@@ -43,9 +43,9 @@ pub trait UnionField: Sized + 'static {
 	#[doc(hidden)]
 	fn fingerprint(state: &mut crate::fingerprint::Fingerprinter);
 
-	fn encode_union(&self, builder: &mut StructBuilder<'_>, context: &UnionContext) -> Result<()>;
+	fn encode_union(&self, builder: &mut EncodeStruct<'_>, context: &UnionContext) -> Result<()>;
 
-	fn decode_union(reader: &StructReader<'_>, context: &UnionContext) -> Result<Self>;
+	fn decode_union(reader: &DecodeStruct<'_>, context: &UnionContext) -> Result<Self>;
 }
 
 /// The offsets an inline union field needs from its parent's layout.
