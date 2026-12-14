@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: an inline union needs at least two members
+ --> tests/ui/union_too_few_members.rs:8:10
+  |
+8 | #[derive(Capnp)]
+  |          ^^^^^ evaluation of `_` failed here

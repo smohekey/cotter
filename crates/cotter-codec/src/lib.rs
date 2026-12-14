@@ -14,13 +14,20 @@
 //!
 //! Supported: packed structs of scalars, `bool`, `String`, `Vec<u8>` (as a `Data` blob), lists of
 //! scalars, text, structs and unit enums, nested structs, `Option<pointer>`, and unit enums as
-//! fields. Ordinals are all-or-none: every field carries `#[cotter(ordinal = N)]`, or none does and
-//! declaration order is used.
+//! fields. Inline unions are supported through `#[cotter(union)]`: a payload enum's unit,
+//! single-field, and named-group variants are laid out inside the containing struct, so the union
+//! costs no pointer and its wire bytes match an inline capnp union.
 //!
-//! Not here yet: unions, which is what payload enums and `Option<scalar>` need, and nested lists
-//! (`Vec<Vec<T>>`). `List(UInt8)` is not expressible, because `Vec<u8>` is `Data`. Decoding always
-//! produces owned values. The derived `Introspect` implementation is a placeholder required by
-//! `capnp`'s list machinery; dynamic reflection is not supported.
+//! Ordinals are all-or-none: every field carries `#[cotter(ordinal = N)]`, or none does and
+//! declaration order is used. An inline union field starts a contiguous block of ordinals whose
+//! size is the enum's member count; pinned layouts are checked at compile time. A named variant's
+//! fields may carry their own local ordinals under the same rule, and an inline union needs at
+//! least two variants to be expressible as a capnp union.
+//!
+//! Not here yet: `Option<scalar>` (which wants a union), schema-text constants, `Box<T>` recursion,
+//! and nested lists (`Vec<Vec<T>>`). `List(UInt8)` is not expressible, because `Vec<u8>` is `Data`.
+//! Decoding always produces owned values. The derived `Introspect` implementation is a placeholder
+//! required by `capnp`'s list machinery; dynamic reflection is not supported.
 //!
 //! ```
 //! use cotter_codec::{from_bytes, to_bytes, Capnp};
@@ -39,6 +46,10 @@
 
 pub use capnp;
 pub use cotter_codec_derive::Capnp;
+
+/// Prototype layout for inline unions and groups. Not a stable API.
+#[doc(hidden)]
+pub mod union_layout;
 
 use capnp::{
 	Result,
@@ -82,19 +93,20 @@ impl<const N: usize> LayoutSpec<N> {
 ///
 /// There is at most one hole of each power-of-two size between 1 bit and 32 bits, an invariant that
 /// makes this tiny representation sufficient for any field sequence.
-struct Holes {
+#[derive(Clone, Copy)]
+pub(crate) struct Holes {
 	/// Offset of each hole, in units of the hole's size; zero means no hole.
 	offsets: [u32; 6],
 }
 
 impl Holes {
-	const fn new() -> Self {
+	pub(crate) const fn new() -> Self {
 		Self {
 			offsets: [0; 6],
 		}
 	}
 
-	const fn try_allocate(&mut self, lg: u8) -> Option<u32> {
+	pub(crate) const fn try_allocate(&mut self, lg: u8) -> Option<u32> {
 		if lg >= 6 {
 			return None;
 		}
@@ -115,26 +127,73 @@ impl Holes {
 		}
 	}
 
+	pub(crate) const fn add_holes_at_end(&mut self, lg: u8, offset: u32) {
+		self.add_holes_at_end_with_limit(lg, offset, 6);
+	}
+
 	// `u32::div_ceil` is not const on the supported toolchain.
 	#[allow(clippy::manual_div_ceil)]
-	const fn add_holes_at_end(&mut self, mut lg: u8, mut offset: u32) {
-		while lg < 6 {
+	pub(crate) const fn add_holes_at_end_with_limit(
+		&mut self,
+		mut lg: u8,
+		mut offset: u32,
+		limit: u8,
+	) {
+		while lg < limit {
 			self.offsets[lg as usize] = offset;
 			lg += 1;
 			offset = (offset + 1) / 2;
 		}
 	}
+
+	/// Combines a value at `old_offset` with the holes after it, expanding it by `factors`.
+	pub(crate) const fn try_expand(&mut self, old_lg: u8, old_offset: u32, factors: u8) -> bool {
+		if factors == 0 {
+			return true;
+		}
+		if old_lg >= 6 {
+			return false;
+		}
+		if self.offsets[old_lg as usize] != old_offset + 1 {
+			return false;
+		}
+		if self.try_expand(old_lg + 1, old_offset >> 1, factors - 1) {
+			self.offsets[old_lg as usize] = 0;
+			true
+		} else {
+			false
+		}
+	}
+
+	pub(crate) const fn smallest_at_least(&self, size: u8) -> Option<u8> {
+		let mut lg = size;
+		while lg < 6 {
+			if self.offsets[lg as usize] != 0 {
+				return Some(lg);
+			}
+			lg += 1;
+		}
+		None
+	}
 }
 
 /// One struct's data and pointer sections while fields are being placed.
-struct Top {
+pub(crate) struct Top {
 	data_words: u16,
 	pointer_words: u16,
 	holes: Holes,
 }
 
 impl Top {
-	const fn add_data(&mut self, lg: u8) -> u32 {
+	pub(crate) const fn new() -> Self {
+		Self {
+			data_words: 0,
+			pointer_words: 0,
+			holes: Holes::new(),
+		}
+	}
+
+	pub(crate) const fn add_data(&mut self, lg: u8) -> u32 {
 		match self.holes.try_allocate(lg) {
 			Some(offset) => offset,
 			None => {
@@ -146,20 +205,27 @@ impl Top {
 		}
 	}
 
-	const fn add_pointer(&mut self) -> u32 {
+	pub(crate) const fn add_pointer(&mut self) -> u32 {
 		let offset = self.pointer_words as u32;
 		self.pointer_words += 1;
 		offset
+	}
+
+	pub(crate) const fn try_expand_data(&mut self, old_lg: u8, old_offset: u32, factors: u8) -> bool {
+		self.holes.try_expand(old_lg, old_offset, factors)
+	}
+
+	pub(crate) const fn struct_size(&self) -> StructSize {
+		StructSize {
+			data: self.data_words,
+			pointers: self.pointer_words,
+		}
 	}
 }
 
 /// Lays out fields, in ordinal order, exactly as the Cap'n Proto compiler would.
 pub const fn layout<const N: usize>(fields: [Wire; N]) -> LayoutSpec<N> {
-	let mut top = Top {
-		data_words: 0,
-		pointer_words: 0,
-		holes: Holes::new(),
-	};
+	let mut top = Top::new();
 	let mut offsets = [0u32; N];
 	let mut index = 0;
 	while index < N {

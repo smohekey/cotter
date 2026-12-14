@@ -10,3 +10,6 @@ repository.workspace = true
 [dependencies]
 capnp.workspace = true
 cotter-codec-derive.workspace = true
+
+[dev-dependencies]
+trybuild = "1"

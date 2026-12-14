@@ -27,6 +27,11 @@ fn main() {
 			"crates/cotter-codec/tests/schema/packed.capnp",
 			"crates/cotter-codec/tests/fixture",
 		),
+		(
+			"crates/cotter-codec/tests/schema",
+			"crates/cotter-codec/tests/schema/union.capnp",
+			"crates/cotter-codec/tests/fixture",
+		),
 	];
 
 	for (prefix, file, output) in schemas {

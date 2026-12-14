@@ -1,0 +1,21 @@
+error[E0277]: the trait bound `Payload: cotter_codec::Field` is not satisfied
+  --> tests/ui/payload_without_marker.rs:11:9
+   |
+11 |     value: Payload,
+   |            ^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `cotter_codec::Field` is not implemented for `Payload`
+  --> tests/ui/payload_without_marker.rs:4:1
+   |
+ 4 | enum Payload {
+   | ^^^^^^^^^^^^
+   = help: the following other types implement trait `cotter_codec::Field`:
+             Holder
+             Option<T>
+             String
+             Vec<T>
+             bool
+             f32
+             f64
+             i16
+           and $N others

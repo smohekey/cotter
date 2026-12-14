@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: wire ordinals must form a contiguous block, including inline union members
+ --> tests/ui/union_block_overlap.rs:9:10
+  |
+9 | #[derive(Capnp)]
+  |          ^^^^^ evaluation of `_` failed here

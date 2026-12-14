@@ -42,6 +42,38 @@ struct Spec {
 	ident: Ident,
 	ty: Type,
 	ordinal: u32,
+	union: bool,
+}
+
+struct FieldAttrs {
+	ordinal: Option<u32>,
+	union: bool,
+}
+
+fn field_attr(attributes: &[syn::Attribute]) -> Result<FieldAttrs> {
+	let mut ordinal = None;
+	let mut union = false;
+	for attribute in attributes {
+		if !attribute.path().is_ident("cotter") {
+			continue;
+		}
+		attribute.parse_nested_meta(|meta| {
+			if meta.path.is_ident("ordinal") {
+				let value: LitInt = meta.value()?.parse()?;
+				ordinal = Some(value.base10_parse()?);
+				Ok(())
+			} else if meta.path.is_ident("union") {
+				union = true;
+				Ok(())
+			} else {
+				Err(meta.error("unsupported `cotter` attribute"))
+			}
+		})?;
+	}
+	Ok(FieldAttrs {
+		ordinal,
+		union,
+	})
 }
 
 fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStream2> {
@@ -52,12 +84,12 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 		}
 	};
 
-	let mut explicit = Vec::with_capacity(fields.len());
+	let mut attributes = Vec::with_capacity(fields.len());
 	for field in fields.iter() {
-		explicit.push(ordinal(&field.attrs)?);
+		attributes.push(field_attr(&field.attrs)?);
 	}
-	let pinned = explicit.iter().filter(|ordinal| ordinal.is_some()).count();
-	if pinned != 0 && pinned != explicit.len() {
+	let pinned = attributes.iter().filter(|attribute| attribute.ordinal.is_some()).count();
+	if pinned != 0 && pinned != attributes.len() {
 		return Err(Error::new_spanned(
 			&input.ident,
 			"wire ordinals are all-or-none: give every field a `#[cotter(ordinal = N)]` or none of them",
@@ -69,64 +101,235 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 		specs.push(Spec {
 			ident: field.ident.clone().expect("named fields always have identifiers"),
 			ty: field.ty.clone(),
-			ordinal: explicit[position].unwrap_or(position as u32),
+			ordinal: attributes[position].ordinal.unwrap_or(position as u32),
+			union: attributes[position].union,
 		});
 	}
-	check_ordinals(&specs)?;
-
-	let count = specs.len();
-	let ordered: Vec<&Spec> = {
-		let mut ordered: Vec<&Spec> = specs.iter().collect();
-		ordered.sort_by_key(|spec| spec.ordinal);
-		ordered
-	};
 
 	let name = &input.ident;
 	let reader = format_ident!("__Cotter{}Reader", name);
 	let builder = format_ident!("__Cotter{}Builder", name);
-	let layout_name = format_ident!("__COTTER_LAYOUT_{}", name.to_string().to_uppercase());
+	let upper = name.to_string().to_uppercase();
 
-	let wire = ordered.iter().map(|spec| {
-		let ty = &spec.ty;
-		quote! { <#ty as ::cotter_codec::Field>::WIRE }
-	});
-
-	let encode = specs.iter().map(|spec| {
-		let ident = &spec.ident;
-		let ty = &spec.ty;
-		let ordinal = spec.ordinal as usize;
-		quote! {
-			<#ty as ::cotter_codec::Field>::encode(
-				&self.#ident,
-				builder,
-				#layout_name.offsets[#ordinal],
-			)?;
+	let (setup, encode, decode, struct_size) = if specs.iter().any(|spec| spec.union) {
+		let pinned = attributes.iter().any(|attribute| attribute.ordinal.is_some());
+		let mut order: Vec<usize> = (0..specs.len()).collect();
+		if pinned {
+			let mut seen = BTreeSet::new();
+			for spec in &specs {
+				if !seen.insert(spec.ordinal) {
+					return Err(Error::new_spanned(
+						&spec.ident,
+						"duplicate ordinal: ordinals must be unique",
+					));
+				}
+			}
+			order.sort_by_key(|&index| specs[index].ordinal);
 		}
-	});
-
-	let decode = specs.iter().map(|spec| {
-		let ident = &spec.ident;
-		let ty = &spec.ty;
-		let ordinal = spec.ordinal as usize;
-		quote! {
-			#ident: <#ty as ::cotter_codec::Field>::decode(
-				&reader,
-				#layout_name.offsets[#ordinal],
-			)?
+		let mut positions = vec![0usize; specs.len()];
+		for (position, &declaration) in order.iter().enumerate() {
+			positions[declaration] = position;
 		}
-	});
 
-	let layout = quote! {
-		const #layout_name: ::cotter_codec::LayoutSpec<#count> =
-			::cotter_codec::layout([#(#wire),*]);
+		let mut ordinal_asserts = Vec::new();
+		if pinned {
+			let first_ordinal = specs[order[0]].ordinal;
+			ordinal_asserts.push(quote! {
+				const _: () = assert!(
+					#first_ordinal == 0,
+					"wire ordinals must start at 0",
+				);
+			});
+			for pair in order.windows(2) {
+				let previous = &specs[pair[0]];
+				let next = &specs[pair[1]];
+				let previous_ordinal = previous.ordinal;
+				let next_ordinal = next.ordinal;
+				let span = if previous.union {
+					let ty = &previous.ty;
+					quote! {
+						<#ty as ::cotter_codec::union_layout::UnionField>::ORDINAL_COUNT as u32
+					}
+				} else {
+					quote! { 1u32 }
+				};
+				ordinal_asserts.push(quote! {
+					const _: () = assert!(
+						#next_ordinal == #previous_ordinal + #span,
+						"wire ordinals must form a contiguous block, including inline union members",
+					);
+				});
+			}
+		}
+
+		let ordinal_name = format_ident!("__COTTER_ORDINALS_{}", upper);
+		let ordinal_count = if pinned {
+			let last = &specs[*order.last().expect("a union struct has fields")];
+			let last_ordinal = last.ordinal;
+			let last_span = if last.union {
+				let ty = &last.ty;
+				quote! {
+					<#ty as ::cotter_codec::union_layout::UnionField>::ORDINAL_COUNT as u32
+				}
+			} else {
+				quote! { 1u32 }
+			};
+			quote! { #last_ordinal + #last_span }
+		} else {
+			let parts: Vec<_> = specs
+				.iter()
+				.map(|spec| {
+					if spec.union {
+						let ty = &spec.ty;
+						quote! {
+							<#ty as ::cotter_codec::union_layout::UnionField>::ORDINAL_COUNT as u32
+						}
+					} else {
+						quote! { 1u32 }
+					}
+				})
+				.collect();
+			quote! { #(#parts)+* }
+		};
+
+		let specs_name = format_ident!("__COTTER_SPECS_{}", upper);
+		let spec_items = order.iter().map(|&index| {
+			let spec = &specs[index];
+			let ty = &spec.ty;
+			if spec.union {
+				quote! {
+					::cotter_codec::union_layout::Spec::Union(
+						<#ty as ::cotter_codec::union_layout::UnionField>::SPEC,
+					)
+				}
+			} else {
+				quote! {
+					::cotter_codec::union_layout::Spec::from_wire(
+						<#ty as ::cotter_codec::Field>::WIRE,
+					)
+				}
+			}
+		});
+		let mut setup = quote! {
+			const #specs_name: &[::cotter_codec::union_layout::Spec] = &[#(#spec_items),*];
+			#[allow(dead_code)]
+			const #ordinal_name: u32 = #ordinal_count;
+			#(#ordinal_asserts)*
+		};
+		let mut encode = Vec::with_capacity(specs.len());
+		let mut decode = Vec::with_capacity(specs.len());
+
+		for (index, spec) in specs.iter().enumerate() {
+			let ident = &spec.ident;
+			let ty = &spec.ty;
+			let position = positions[index];
+			if spec.union {
+				setup.extend(quote! {
+					const _: () = assert!(
+						<#ty as ::cotter_codec::union_layout::UnionField>::ORDINAL_COUNT >= 2,
+						"an inline union needs at least two members",
+					);
+				});
+				let context = format_ident!("__COTTER_CONTEXT_{}_{}", upper, index);
+				setup.extend(quote! {
+					const #context: ::cotter_codec::union_layout::UnionContext =
+						::cotter_codec::union_layout::union_context(#specs_name, #position as u16);
+				});
+				encode.push(quote! {
+					<#ty as ::cotter_codec::union_layout::UnionField>::encode_union(
+						&self.#ident,
+						builder,
+						&#context,
+					)?;
+				});
+				decode.push(quote! {
+					#ident: <#ty as ::cotter_codec::union_layout::UnionField>::decode_union(
+						&reader,
+						&#context,
+					)?
+				});
+			} else {
+				let offset = format_ident!("__COTTER_OFFSET_{}_{}", upper, index);
+				setup.extend(quote! {
+					const #offset: u32 = ::cotter_codec::union_layout::offset_of(
+						#specs_name,
+						&[#position as u16],
+					);
+				});
+				encode.push(quote! {
+					<#ty as ::cotter_codec::Field>::encode(&self.#ident, builder, #offset)?;
+				});
+				decode.push(quote! {
+					#ident: <#ty as ::cotter_codec::Field>::decode(&reader, #offset)?
+				});
+			}
+		}
+
+		let struct_size = quote! {
+			::cotter_codec::union_layout::struct_size(#specs_name)
+		};
+		(setup, encode, decode, struct_size)
+	} else {
+		check_ordinals(&specs)?;
+
+		let count = specs.len();
+		let ordered: Vec<&Spec> = {
+			let mut ordered: Vec<&Spec> = specs.iter().collect();
+			ordered.sort_by_key(|spec| spec.ordinal);
+			ordered
+		};
+
+		let layout_name = format_ident!("__COTTER_LAYOUT_{}", upper);
+		let wire = ordered.iter().map(|spec| {
+			let ty = &spec.ty;
+			quote! { <#ty as ::cotter_codec::Field>::WIRE }
+		});
+		let encode: Vec<_> = specs
+			.iter()
+			.map(|spec| {
+				let ident = &spec.ident;
+				let ty = &spec.ty;
+				let ordinal = spec.ordinal as usize;
+				quote! {
+					<#ty as ::cotter_codec::Field>::encode(
+						&self.#ident,
+						builder,
+						#layout_name.offsets[#ordinal],
+					)?;
+				}
+			})
+			.collect();
+		let decode: Vec<_> = specs
+			.iter()
+			.map(|spec| {
+				let ident = &spec.ident;
+				let ty = &spec.ty;
+				let ordinal = spec.ordinal as usize;
+				quote! {
+					#ident: <#ty as ::cotter_codec::Field>::decode(
+						&reader,
+						#layout_name.offsets[#ordinal],
+					)?
+				}
+			})
+			.collect();
+		let ordinal_name = format_ident!("__COTTER_ORDINALS_{}", upper);
+		let setup = quote! {
+			const #layout_name: ::cotter_codec::LayoutSpec<#count> =
+				::cotter_codec::layout([#(#wire),*]);
+			#[allow(dead_code)]
+			const #ordinal_name: u32 = #count as u32;
+		};
+		let struct_size = quote! { #layout_name.struct_size() };
+		(setup, encode, decode, struct_size)
 	};
 
 	let tokens = quote! {
-		#layout
+		#setup
 
 		impl ::cotter_codec::Codec for #name {
 			const STRUCT_SIZE: ::cotter_codec::capnp::private::layout::StructSize =
-				#layout_name.struct_size();
+				#struct_size;
 
 			type Init<'a> = #builder<'a>;
 
@@ -333,6 +536,10 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 }
 
 fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2> {
+	if data.variants.iter().any(|variant| !matches!(variant.fields, Fields::Unit)) {
+		return expand_payload_enum(input, data);
+	}
+
 	let mut explicit = Vec::with_capacity(data.variants.len());
 	for variant in data.variants.iter() {
 		if !matches!(variant.fields, Fields::Unit) {
@@ -363,6 +570,7 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 			ident: variant.ident.clone(),
 			ty: syn::parse_quote!(()),
 			ordinal: explicit[position].unwrap_or(position as u32),
+			union: false,
 		});
 	}
 	check_ordinals(&specs)?;
@@ -398,6 +606,26 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 			quote! { #ordinal => #name::#ident }
 		})
 		.collect();
+
+	let mut union_specs: Vec<&Spec> = specs.iter().collect();
+	union_specs.sort_by_key(|spec| spec.ordinal);
+	let union_spec_items = union_specs.iter().map(|_| {
+		quote! { ::cotter_codec::union_layout::Spec::Void }
+	});
+	let union_disc_arms = union_specs.iter().map(|spec| {
+		let ident = &spec.ident;
+		let ordinal = spec.ordinal as u16;
+		quote! { #name::#ident => #ordinal }
+	});
+	let union_decode_arms: Vec<_> = union_specs
+		.iter()
+		.map(|spec| {
+			let ident = &spec.ident;
+			let ordinal = spec.ordinal as u16;
+			quote! { #ordinal => Ok(#name::#ident) }
+		})
+		.collect();
+	let union_ordinal_count = specs.len() as u16;
 
 	let tokens = quote! {
 		impl ::cotter_codec::Field for #name {
@@ -477,6 +705,318 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 					values.push(value);
 				}
 				Ok(values)
+			}
+		}
+	};
+
+	let union_tokens = quote! {
+		impl ::cotter_codec::union_layout::UnionField for #name {
+			const SPEC: &'static [::cotter_codec::union_layout::Spec] =
+				&[#(#union_spec_items),*];
+			const ORDINAL_COUNT: u16 = #union_ordinal_count;
+
+			fn encode_union(
+				&self,
+				builder: &mut ::cotter_codec::capnp::private::layout::StructBuilder<'_>,
+				context: &::cotter_codec::union_layout::UnionContext,
+			) -> ::cotter_codec::capnp::Result<()> {
+				let value: u16 = match self {
+					#(#union_disc_arms,)*
+				};
+				builder.set_data_field::<u16>(context.discriminant as usize, value);
+				Ok(())
+			}
+
+			fn decode_union(
+				reader: &::cotter_codec::capnp::private::layout::StructReader<'_>,
+				context: &::cotter_codec::union_layout::UnionContext,
+			) -> ::cotter_codec::capnp::Result<Self> {
+				match reader.get_data_field::<u16>(context.discriminant as usize) {
+					#(#union_decode_arms,)*
+					other => Err(::cotter_codec::capnp::Error::failed(
+						::std::format!(
+							"unknown {} value {}",
+							::std::stringify!(#name),
+							other,
+						),
+					)),
+				}
+			}
+		}
+	};
+
+	Ok(quote! { #tokens #union_tokens })
+}
+
+fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2> {
+	if data.variants.len() < 2 {
+		return Err(Error::new_spanned(data.enum_token, "an inline union needs at least two variants"));
+	}
+
+	let mut ordinals = Vec::with_capacity(data.variants.len());
+	for variant in data.variants.iter() {
+		if variant.discriminant.is_some() {
+			return Err(Error::new_spanned(
+				variant,
+				"wire enums take their discriminants from the `#[cotter(ordinal = N)]` attribute",
+			));
+		}
+		match &variant.fields {
+			Fields::Unit => {}
+			Fields::Unnamed(fields) if fields.unnamed.len() <= 1 => {}
+			Fields::Unnamed(fields) => {
+				return Err(Error::new_spanned(
+					fields,
+					"tuple variants need at most one field; use a named variant for more",
+				));
+			}
+			Fields::Named(_) => {}
+		}
+		ordinals.push(ordinal(&variant.attrs)?);
+	}
+
+	let pinned = ordinals.iter().filter(|ordinal| ordinal.is_some()).count();
+	if pinned != 0 && pinned != ordinals.len() {
+		return Err(Error::new_spanned(
+			data.enum_token,
+			"wire ordinals are all-or-none: give every variant a `#[cotter(ordinal = N)]` or none of them",
+		));
+	}
+
+	let mut variants: Vec<(Ident, &Fields, u32)> = data
+		.variants
+		.iter()
+		.enumerate()
+		.map(|(position, variant)| {
+			(variant.ident.clone(), &variant.fields, ordinals[position].unwrap_or(position as u32))
+		})
+		.collect();
+
+	let mut seen = BTreeSet::new();
+	for (ident, _, ordinal) in &variants {
+		if !seen.insert(*ordinal) {
+			return Err(Error::new_spanned(ident, "duplicate ordinal: ordinals must be unique"));
+		}
+	}
+	for expected in 0..variants.len() as u32 {
+		if !seen.contains(&expected) {
+			return Err(Error::new_spanned(
+				data.enum_token,
+				"ordinals must be sequential with no holes, starting at 0",
+			));
+		}
+	}
+	variants.sort_by_key(|(_, _, ordinal)| *ordinal);
+
+	let name = &input.ident;
+	let mut spec_items = Vec::with_capacity(variants.len());
+	let mut disc_arms = Vec::with_capacity(variants.len());
+	let mut encode_arms = Vec::with_capacity(variants.len());
+	let mut decode_arms = Vec::with_capacity(variants.len());
+	let mut next_offset = 0usize;
+
+	for (index, (ident, fields, _)) in variants.iter().enumerate() {
+		let discriminant = index as u16;
+		match fields {
+			Fields::Unit => {
+				spec_items.push(quote! { ::cotter_codec::union_layout::Spec::Void });
+				disc_arms.push(quote! { #name::#ident => #discriminant });
+				encode_arms.push(quote! { #name::#ident => {} });
+				decode_arms.push(quote! { #discriminant => Ok(#name::#ident) });
+				next_offset += 1;
+			}
+			Fields::Unnamed(fields) if fields.unnamed.is_empty() => {
+				spec_items.push(quote! { ::cotter_codec::union_layout::Spec::Void });
+				disc_arms.push(quote! { #name::#ident() => #discriminant });
+				encode_arms.push(quote! { #name::#ident() => {} });
+				decode_arms.push(quote! { #discriminant => Ok(#name::#ident()) });
+				next_offset += 1;
+			}
+			Fields::Unnamed(fields) => {
+				let field_attributes = field_attr(&fields.unnamed[0].attrs)?;
+				if field_attributes.ordinal.is_some() || field_attributes.union {
+					return Err(Error::new_spanned(
+						&fields.unnamed[0],
+						"put `#[cotter(...)]` on the variant, not on its single field",
+					));
+				}
+				let ty = &fields.unnamed[0].ty;
+				let start = next_offset;
+				spec_items.push(quote! {
+					::cotter_codec::union_layout::Spec::from_wire(
+						<#ty as ::cotter_codec::Field>::WIRE,
+					)
+				});
+				disc_arms.push(quote! { #name::#ident(..) => #discriminant });
+				encode_arms.push(quote! {
+					#name::#ident(value) => {
+						<#ty as ::cotter_codec::Field>::encode(
+							value,
+							builder,
+							context.offsets[#start],
+						)?;
+					}
+				});
+				decode_arms.push(quote! {
+					#discriminant => Ok(#name::#ident(
+						<#ty as ::cotter_codec::Field>::decode(
+							&reader,
+							context.offsets[#start],
+						)?,
+					))
+				});
+				next_offset += 1;
+			}
+			Fields::Named(fields) if fields.named.is_empty() => {
+				spec_items.push(quote! { ::cotter_codec::union_layout::Spec::Void });
+				disc_arms.push(quote! { #name::#ident {} => #discriminant });
+				encode_arms.push(quote! { #name::#ident {} => {} });
+				decode_arms.push(quote! { #discriminant => Ok(#name::#ident {}) });
+				next_offset += 1;
+			}
+			Fields::Named(fields) => {
+				let start = next_offset;
+
+				let mut field_attributes = Vec::with_capacity(fields.named.len());
+				for field in fields.named.iter() {
+					field_attributes.push(field_attr(&field.attrs)?);
+				}
+				let field_pinned =
+					field_attributes.iter().filter(|attribute| attribute.ordinal.is_some()).count();
+				if field_pinned != 0 && field_pinned != field_attributes.len() {
+					return Err(Error::new_spanned(
+						fields,
+						"wire ordinals on a named variant's fields are all-or-none",
+					));
+				}
+				if field_attributes.iter().any(|attribute| attribute.union) {
+					return Err(Error::new_spanned(
+						fields,
+						"inline unions cannot be nested inside a named variant",
+					));
+				}
+
+				let mut ordered_fields: Vec<(usize, u32)> = fields
+					.named
+					.iter()
+					.enumerate()
+					.map(|(position, _)| {
+						(position, field_attributes[position].ordinal.unwrap_or(position as u32))
+					})
+					.collect();
+				let mut seen = BTreeSet::new();
+				for (position, ordinal) in &ordered_fields {
+					if !seen.insert(*ordinal) {
+						return Err(Error::new_spanned(
+							&fields.named[*position],
+							"duplicate ordinal on a named variant's fields",
+						));
+					}
+				}
+				for expected in 0..ordered_fields.len() as u32 {
+					if !seen.contains(&expected) {
+						return Err(Error::new_spanned(
+							fields,
+							"ordinals on a named variant's fields must be sequential with no holes",
+						));
+					}
+				}
+				ordered_fields.sort_by_key(|(_, ordinal)| *ordinal);
+
+				let inner_specs = ordered_fields.iter().map(|(position, _)| {
+					let ty = &fields.named[*position].ty;
+					quote! {
+						::cotter_codec::union_layout::Spec::from_wire(
+							<#ty as ::cotter_codec::Field>::WIRE,
+						)
+					}
+				});
+				spec_items.push(quote! {
+					::cotter_codec::union_layout::Spec::Group(&[#(#inner_specs),*])
+				});
+
+				let field_idents: Vec<Ident> = ordered_fields
+					.iter()
+					.map(|(position, _)| {
+						fields.named[*position].ident.clone().expect("named fields always have identifiers")
+					})
+					.collect();
+				let field_encodes = ordered_fields.iter().enumerate().map(|(inner, (position, _))| {
+					let ty = &fields.named[*position].ty;
+					let field_ident = &field_idents[inner];
+					let offset = start + inner;
+					quote! {
+						<#ty as ::cotter_codec::Field>::encode(
+							#field_ident,
+							builder,
+							context.offsets[#offset],
+						)?;
+					}
+				});
+				let field_decodes = ordered_fields.iter().enumerate().map(|(inner, (position, _))| {
+					let ty = &fields.named[*position].ty;
+					let field_ident = &field_idents[inner];
+					let offset = start + inner;
+					quote! {
+						#field_ident: <#ty as ::cotter_codec::Field>::decode(
+							&reader,
+							context.offsets[#offset],
+						)?
+					}
+				});
+
+				disc_arms.push(quote! { #name::#ident { .. } => #discriminant });
+				encode_arms.push(quote! {
+					#name::#ident { #(#field_idents),* } => {
+						#(#field_encodes)*
+					}
+				});
+				decode_arms.push(quote! {
+					#discriminant => Ok(#name::#ident {
+						#(#field_decodes,)*
+					})
+				});
+				next_offset += fields.named.len();
+			}
+		}
+	}
+
+	let ordinal_count = next_offset as u16;
+	let tokens = quote! {
+		impl ::cotter_codec::union_layout::UnionField for #name {
+			const SPEC: &'static [::cotter_codec::union_layout::Spec] =
+				&[#(#spec_items),*];
+			const ORDINAL_COUNT: u16 = #ordinal_count;
+
+			fn encode_union(
+				&self,
+				builder: &mut ::cotter_codec::capnp::private::layout::StructBuilder<'_>,
+				context: &::cotter_codec::union_layout::UnionContext,
+			) -> ::cotter_codec::capnp::Result<()> {
+				let discriminant: u16 = match self {
+					#(#disc_arms,)*
+				};
+				builder.set_data_field::<u16>(context.discriminant as usize, discriminant);
+				match self {
+					#(#encode_arms,)*
+				}
+				Ok(())
+			}
+
+			fn decode_union(
+				reader: &::cotter_codec::capnp::private::layout::StructReader<'_>,
+				context: &::cotter_codec::union_layout::UnionContext,
+			) -> ::cotter_codec::capnp::Result<Self> {
+				match reader.get_data_field::<u16>(context.discriminant as usize) {
+					#(#decode_arms,)*
+					other => Err(::cotter_codec::capnp::Error::failed(
+						::std::format!(
+							"unknown {} discriminant {}",
+							::std::stringify!(#name),
+							other,
+						),
+					)),
+				}
 			}
 		}
 	};
@@ -572,6 +1112,49 @@ mod tests {
 			error("struct Hole { #[cotter(ordinal = 0)] a: u8, #[cotter(ordinal = 2)] b: u8 }");
 		assert!(message.contains("ordinal 1 is missing"), "{message}");
 		assert!(message.contains("`b`"), "{message}");
+	}
+
+	#[test]
+	fn a_union_needs_at_least_two_variants() {
+		let message = error("enum One { A(u8) }");
+		assert!(message.contains("at least two variants"), "{message}");
+	}
+
+	#[test]
+	fn named_variant_field_ordinals_must_be_contiguous() {
+		let message =
+			error("enum Payload { A, B { #[cotter(ordinal = 0)] x: u8, #[cotter(ordinal = 2)] y: u8 } }");
+		assert!(message.contains("sequential"), "{message}");
+	}
+
+	#[test]
+	fn named_variant_field_ordinals_are_all_or_none() {
+		let message = error("enum Payload { A, B { x: u8, #[cotter(ordinal = 1)] y: u8 } }");
+		assert!(message.contains("all-or-none"), "{message}");
+	}
+
+	#[test]
+	fn cotter_attributes_belong_on_the_variant() {
+		let message = error("enum Payload { A(#[cotter(ordinal = 1)] u8), B }");
+		assert!(message.contains("on the variant"), "{message}");
+	}
+
+	#[test]
+	fn named_variant_fields_cannot_be_nested_unions() {
+		let message = error("enum Payload { A, B { #[cotter(union)] x: u8 } }");
+		assert!(message.contains("cannot be nested"), "{message}");
+	}
+
+	#[test]
+	fn payload_enums_use_all_or_none_ordinals() {
+		let message = error("enum Payload { A, #[cotter(ordinal = 1)] B(u8) }");
+		assert!(message.contains("all-or-none"), "{message}");
+	}
+
+	#[test]
+	fn multi_field_tuple_variants_are_rejected() {
+		let message = error("enum Payload { A(u8, u8), B }");
+		assert!(message.contains("at most one field"), "{message}");
 	}
 
 	#[test]
