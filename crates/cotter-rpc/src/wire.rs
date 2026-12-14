@@ -87,6 +87,8 @@ pub enum WireError {
 	UnsupportedFlags(u16),
 	#[error("frame is {0} bytes, limit is {MAX_FRAME}")]
 	FrameTooLarge(usize),
+	#[error("outgoing frame is {0} bytes, limit is {MAX_FRAME}")]
+	OutgoingFrameTooLarge(usize),
 	#[error("frame was truncated")]
 	Truncated,
 	#[error("peer closed during the connection prelude")]
@@ -106,7 +108,11 @@ impl WireError {
 			Self::Io(error) => crate::Fault::disconnected(error.to_string()),
 			Self::Truncated => crate::Fault::decode_error(message),
 			Self::PreludeEof => crate::Fault::disconnected("peer closed during the connection prelude"),
-			_ => crate::Fault::internal(message),
+			Self::BadMagic
+			| Self::UnsupportedVersion(_)
+			| Self::UnsupportedFlags(_)
+			| Self::FrameTooLarge(_) => crate::Fault::protocol(message),
+			Self::Encode(_) | Self::OutgoingFrameTooLarge(_) => crate::Fault::internal(message),
 		}
 	}
 }
@@ -151,9 +157,10 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 	envelope: &Envelope,
 ) -> Result<(), WireError> {
 	let bytes = to_bytes(envelope).map_err(WireError::Encode)?;
-	let length = u32::try_from(bytes.len()).map_err(|_| WireError::FrameTooLarge(bytes.len()))?;
+	let length =
+		u32::try_from(bytes.len()).map_err(|_| WireError::OutgoingFrameTooLarge(bytes.len()))?;
 	if bytes.len() > MAX_FRAME {
-		return Err(WireError::FrameTooLarge(bytes.len()));
+		return Err(WireError::OutgoingFrameTooLarge(bytes.len()));
 	}
 	writer.write_all(&length.to_le_bytes()).await?;
 	writer.write_all(&bytes).await?;
@@ -288,6 +295,17 @@ mod tests {
 		writer.write_all(&[1, 2, 3, 4]).await.expect("partial prelude");
 		drop(writer);
 		assert!(matches!(read_prelude(&mut reader).await, Err(WireError::PreludeEof)));
+	}
+
+	#[test]
+	fn framing_failures_map_to_fault_kinds() {
+		let kind = |error: WireError| error.into_fault().kind;
+		assert_eq!(kind(WireError::BadMagic), crate::FaultKind::Protocol);
+		assert_eq!(kind(WireError::UnsupportedVersion(7)), crate::FaultKind::Protocol);
+		assert_eq!(kind(WireError::UnsupportedFlags(1)), crate::FaultKind::Protocol);
+		assert_eq!(kind(WireError::FrameTooLarge(MAX_FRAME + 1)), crate::FaultKind::Protocol);
+		assert_eq!(kind(WireError::OutgoingFrameTooLarge(MAX_FRAME + 1)), crate::FaultKind::Internal);
+		assert_eq!(kind(WireError::PreludeEof), crate::FaultKind::Disconnected);
 	}
 
 	struct InterruptAfter {

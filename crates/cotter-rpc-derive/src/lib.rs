@@ -150,11 +150,15 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 	let mut interface_entries = Vec::new();
 	let mut error_types: Vec<Type> = Vec::new();
 	let mut seen_errors = BTreeSet::new();
+	let mut detached_ordinals = Vec::new();
 
 	for method in methods.iter() {
 		let method_ident = &method.ident;
 		let method_upper = method_ident.unraw().to_string().to_uppercase();
 		let ordinal = method.ordinal;
+		if method.detached {
+			detached_ordinals.push(ordinal);
+		}
 		let args = &method.args;
 		let arg_idents: Vec<&Ident> = args.iter().map(|(ident, _)| ident).collect();
 		let arg_types: Vec<&Type> = args.iter().map(|(_, ty)| ty).collect();
@@ -351,6 +355,13 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 		{
 			fn interface(&self) -> u64 {
 				<T as #ident>::interface_id()
+			}
+
+			fn detached(&self, method: u16) -> bool {
+				match method {
+					#(#detached_ordinals => true,)*
+					_ => false,
+				}
 			}
 
 			fn dispatch<'a>(

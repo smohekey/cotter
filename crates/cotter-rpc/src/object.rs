@@ -48,6 +48,15 @@ impl Object {
 		self.parts.iter().map(|part| part.interface())
 	}
 
+	/// Whether the method opts out of cancellation. Unknown interfaces are not detached.
+	pub fn detached(&self, interface: u64, method: u16) -> bool {
+		self
+			.parts
+			.iter()
+			.find(|part| part.interface() == interface)
+			.is_some_and(|part| part.detached(method))
+	}
+
 	/// Dispatches one call. Returns `UnknownInterface` when no part answers the interface.
 	///
 	/// A connection dispatches calls in concurrent tasks. If the connection fails, those tasks are

@@ -8,7 +8,9 @@
 //! encoded parameter struct. The wire core carries those calls over a fixed prelude and
 //! length-prefixed capnp envelopes: a `Hello`/`Welcome` handshake negotiates the root interface
 //! fingerprint, the server exports the root object as handle 1, and a request table resolves
-//! `Call`/`Return`. General capability exports, cancellation, and resource limits follow.
+//! `Call`/`Return`. A dropped call sends `Cancel`; non-detached handlers are cancelled and
+//! `#[detached]` handlers continue, discarding their result. General capability exports and full
+//! resource limits follow.
 //!
 //! Generated code resolves the runtime and codec paths from the consuming crate's manifest. A
 //! protocol crate must depend on `cotter` or `cotter-rpc` as a normal dependency; if either

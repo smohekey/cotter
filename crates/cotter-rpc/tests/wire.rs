@@ -123,6 +123,7 @@ async fn handshake_rejects_a_different_fingerprint() {
 	let error = ClientConnection::connect(client_io, application ^ 1)
 		.await
 		.expect_err("mismatch must be rejected");
+	assert_eq!(error.kind, FaultKind::Protocol);
 	assert!(error.to_string().contains("handshake"), "{error}");
 
 	let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
@@ -356,4 +357,104 @@ async fn a_writer_failure_aborts_in_flight_handlers() {
 
 	waiting.abort();
 	drop(client);
+}
+
+#[tokio::test]
+async fn dropping_a_call_cancels_the_handler() {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <BlockingService as Blocking>::interface_id();
+	let started = Arc::new(Notify::new());
+	let dropped = Arc::new(Notify::new());
+	let object = Arc::new(Object::new(1).implements_blocking(BlockingService {
+		started: started.clone(),
+		dropped: dropped.clone(),
+	}));
+	let server = tokio::spawn(serve(server_io, object, application));
+	let client = ClientConnection::connect(client_io, application).await.expect("connect");
+
+	let waiting = tokio::spawn({
+		let proxy = client.proxy().clone();
+		async move { proxy.wait().await }
+	});
+	tokio::time::timeout(Duration::from_secs(1), started.notified())
+		.await
+		.expect("handler did not start");
+	waiting.abort();
+	let _ = waiting.await;
+	tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+		.await
+		.expect("the handler was not cancelled");
+
+	drop(client);
+	let result = tokio::time::timeout(Duration::from_secs(1), server)
+		.await
+		.expect("serve timed out")
+		.expect("server task");
+	assert!(result.is_ok(), "{result:?}");
+}
+
+#[rpc]
+trait Detached {
+	#[detached]
+	async fn persist(&self) -> Result<(), Fault>;
+	async fn probe(&self) -> Result<(), Fault>;
+}
+
+struct DetachedService {
+	started: Arc<Notify>,
+	release: Arc<Notify>,
+	finished: Arc<Notify>,
+}
+
+impl Detached for DetachedService {
+	async fn persist(&self) -> Result<(), Fault> {
+		self.started.notify_one();
+		self.release.notified().await;
+		self.finished.notify_one();
+		Ok(())
+	}
+
+	async fn probe(&self) -> Result<(), Fault> {
+		Ok(())
+	}
+}
+
+#[tokio::test]
+async fn a_detached_handler_ignores_cancellation() {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <DetachedService as Detached>::interface_id();
+	let started = Arc::new(Notify::new());
+	let release = Arc::new(Notify::new());
+	let finished = Arc::new(Notify::new());
+	let object = Arc::new(Object::new(1).implements_detached(DetachedService {
+		started: started.clone(),
+		release: release.clone(),
+		finished: finished.clone(),
+	}));
+	let server = tokio::spawn(serve(server_io, object, application));
+	let client = ClientConnection::connect(client_io, application).await.expect("connect");
+
+	let waiting = tokio::spawn({
+		let proxy = client.proxy().clone();
+		async move { proxy.persist().await }
+	});
+	tokio::time::timeout(Duration::from_secs(1), started.notified())
+		.await
+		.expect("handler did not start");
+	waiting.abort();
+	let _ = waiting.await;
+	// The Cancel is queued before this call, so the server must have read and ignored it for the
+	// detached method before answering the probe.
+	client.probe().await.expect("probe");
+	release.notify_one();
+	tokio::time::timeout(Duration::from_secs(1), finished.notified())
+		.await
+		.expect("a detached handler was cancelled");
+
+	drop(client);
+	let result = tokio::time::timeout(Duration::from_secs(1), server)
+		.await
+		.expect("serve timed out")
+		.expect("server task");
+	assert!(result.is_ok(), "{result:?}");
 }

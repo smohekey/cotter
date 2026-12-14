@@ -1,13 +1,13 @@
 //! Wire connections: prelude, handshake, root export, and request/response.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, hash_map::Entry},
 	fmt,
 	ops::Deref,
 	panic::AssertUnwindSafe,
 	sync::{
 		Arc, Mutex,
-		atomic::{AtomicBool, AtomicU64, Ordering},
+		atomic::{AtomicU64, Ordering},
 	},
 };
 
@@ -15,9 +15,10 @@ use futures_util::FutureExt;
 
 use tokio::{
 	io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf, split},
-	sync::{Semaphore, mpsc, oneshot, watch},
+	sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
 	task::{JoinHandle, JoinSet},
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::{
 	BoxFuture, Caller, Fault, Object, Proxy,
@@ -25,17 +26,34 @@ use crate::{
 };
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Vec<u8>, Fault>>>>>;
+type Requests = Arc<Mutex<HashMap<u64, CancellationToken>>>;
 
 const MAX_IN_FLIGHT: usize = 64;
+/// Upper bound on envelopes buffered between callers and the writer task.
+const MAX_QUEUED: usize = 64;
+
+#[derive(Debug)]
+enum WriterCommand {
+	/// A queued envelope and the write slot it holds until the frame is on the wire.
+	Frame(Envelope, OwnedSemaphorePermit),
+	/// A best-effort cancellation, sent only when a write slot is free.
+	Cancel(u64, OwnedSemaphorePermit),
+}
 
 /// The client half of one connection.
 ///
 /// The connection owns the reader and writer tasks. Dropping it fails outstanding calls with
 /// `Disconnected` and closes the transport.
+///
+/// At most 64 calls can be outstanding at once; a later call waits for an earlier one to finish
+/// before its frame is written, so a peer that stops responding blocks new calls until they are
+/// dropped. Dropping a call frees its place and sends a best-effort `Cancel` once its frame was
+/// queued for the writer. A `Reject` from the peer fails outstanding calls with a fault carrying
+/// its reason and stops the reader.
 pub struct ClientConnection {
 	proxy: Proxy,
 	pending: Pending,
-	closed: Arc<AtomicBool>,
+	closed: watch::Sender<bool>,
 	tasks: Vec<JoinHandle<()>>,
 }
 
@@ -48,21 +66,26 @@ impl ClientConnection {
 		let (mut reader, mut writer) = split(io);
 		let root = handshake(&mut reader, &mut writer, application).await?;
 
-		let (writer_tx, writer_rx) = mpsc::channel(64);
+		let (writer_tx, writer_rx) = mpsc::unbounded_channel();
+		let (closed_tx, closed_rx) = watch::channel(false);
 		let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-		let closed = Arc::new(AtomicBool::new(false));
-		let writer_task = tokio::spawn(writer_loop(writer, writer_rx, pending.clone(), closed.clone()));
-		let reader_task = tokio::spawn(reader_loop(reader, pending.clone(), closed.clone()));
+		let permits = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+		let queue = Arc::new(Semaphore::new(MAX_QUEUED));
+		let writer_task =
+			tokio::spawn(writer_loop(writer, writer_rx, pending.clone(), closed_tx.clone()));
+		let reader_task = tokio::spawn(reader_loop(reader, pending.clone(), closed_tx.clone()));
 		let caller = Arc::new(ConnectionCaller {
 			writer: writer_tx,
+			permits,
+			queue,
 			pending: pending.clone(),
-			closed: closed.clone(),
+			closed: closed_rx,
 			next_request: AtomicU64::new(0),
 		});
 		Ok(Self {
 			proxy: Proxy::new(caller, root),
 			pending,
-			closed,
+			closed: closed_tx,
 			tasks: vec![reader_task, writer_task],
 		})
 	}
@@ -89,7 +112,7 @@ impl Deref for ClientConnection {
 
 impl Drop for ClientConnection {
 	fn drop(&mut self) {
-		self.closed.store(true, Ordering::SeqCst);
+		let _ = self.closed.send(true);
 		fail_pending(&self.pending, Fault::disconnected("the connection closed"));
 		for task in &self.tasks {
 			task.abort();
@@ -100,7 +123,11 @@ impl Drop for ClientConnection {
 /// Serves one connection until the peer closes.
 ///
 /// A reader or writer failure aborts in-flight dispatch tasks. A handler may be cancelled after
-/// side effects; `#[detached]` cancellation semantics arrive with phase 3c.
+/// side effects. A `Cancel` for a Call queued behind the in-flight semaphore is read only after a
+/// permit frees, so the handler may start briefly before cancellation is observed. `#[detached]`
+/// handlers ignore cancellation entirely. A Call that reuses an in-flight request id is a
+/// protocol error: the server sends `Reject` and closes without answering it, aborting in-flight
+/// calls.
 pub async fn serve<IO>(io: IO, object: Arc<Object>, application: u64) -> Result<(), Fault>
 where
 	IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -111,6 +138,7 @@ where
 	let (fault_tx, mut fault_rx) = watch::channel::<Option<Fault>>(None);
 	let writer_task = tokio::spawn(server_writer_loop(writer, response_rx, fault_tx));
 	let semaphore = Arc::new(Semaphore::new(MAX_IN_FLIGHT));
+	let requests: Requests = Arc::new(Mutex::new(HashMap::new()));
 	let mut tasks: JoinSet<()> = JoinSet::new();
 
 	let result = loop {
@@ -123,11 +151,46 @@ where
 				Err(error) => break Err(error.into_fault()),
 			},
 		};
-		let Frame::Call(call) = envelope.frame else {
-			// Release, Cancel, and client-to-server control frames are defined but not handled
-			// in this slice.
-			continue;
+		let call = match envelope.frame {
+			Frame::Call(call) => call,
+			Frame::Cancel(request) => {
+				if let Some(token) = requests.lock().unwrap().get(&request) {
+					token.cancel();
+				}
+				continue;
+			}
+			_ => {
+				// Release and other client-to-server control frames are defined but not handled
+				// in this slice.
+				continue;
+			}
 		};
+		let token = CancellationToken::new();
+		let accepted = {
+			let mut table = requests.lock().unwrap();
+			match table.entry(call.request) {
+				Entry::Occupied(_) => false,
+				Entry::Vacant(entry) => {
+					entry.insert(token.clone());
+					true
+				}
+			}
+		};
+		if !accepted {
+			// The id already belongs to a live call, so answering this frame would be ambiguous.
+			// Tell the peer why, then tear the connection down. Awaiting the bounded response
+			// channel only stalls when the writer is already stuck, so it is safe here.
+			let reason = format!("duplicate request id {}", call.request);
+			let rejection = Envelope {
+				frame: Frame::Reject(Reject {
+					reason: reason.clone(),
+					running: false,
+				}),
+			};
+			let _ = response_tx.send(rejection).await;
+			break Err(Fault::protocol(reason));
+		}
+		let detached = object.detached(call.interface, call.method);
 		let permit = tokio::select! {
 			biased;
 			_ = fault_rx.changed() => break Err(watched_fault(&fault_rx)),
@@ -141,20 +204,31 @@ where
 		}
 		let object = object.clone();
 		let response_tx = response_tx.clone();
+		let requests = requests.clone();
 		tasks.spawn(async move {
 			let _permit = permit;
 			let outcome = if call.target != object.handle() {
-				Outcome::Err(Fault::internal(format!("unknown target handle {}", call.target)))
+				Outcome::Err(Fault::protocol(format!("unknown target handle {}", call.target)))
 			} else {
-				match AssertUnwindSafe(object.dispatch(call.interface, call.method, &call.params))
-					.catch_unwind()
-					.await
-				{
+				let dispatch = AssertUnwindSafe(object.dispatch(call.interface, call.method, &call.params))
+					.catch_unwind();
+				let result = if detached {
+					dispatch.await
+				} else {
+					// Prefer a finished handler: cancellation only wins while the call is pending.
+					tokio::select! {
+						biased;
+						result = dispatch => result,
+						_ = token.cancelled() => Ok(Err(Fault::cancelled())),
+					}
+				};
+				match result {
 					Ok(Ok(bytes)) => Outcome::Ok(bytes),
 					Ok(Err(fault)) => Outcome::Err(fault),
 					Err(_) => Outcome::Err(Fault::internal("handler panicked")),
 				}
 			};
+			requests.lock().unwrap().remove(&call.request);
 			let response = Envelope {
 				frame: Frame::Return(Return {
 					request: call.request,
@@ -225,7 +299,7 @@ where
 			root,
 		}) => {
 			if peer != application {
-				return Err(Fault::internal(format!(
+				return Err(Fault::protocol(format!(
 					"handshake fingerprint mismatch: expected {application:#018x}, got {peer:#018x}"
 				)));
 			}
@@ -234,8 +308,8 @@ where
 		Frame::Reject(Reject {
 			reason,
 			..
-		}) => Err(Fault::internal(format!("handshake rejected: {reason}"))),
-		other => Err(Fault::internal(format!("expected Welcome, got {other:?}"))),
+		}) => Err(Fault::protocol(format!("handshake rejected: {reason}"))),
+		other => Err(Fault::protocol(format!("expected Welcome, got {other:?}"))),
 	}
 }
 
@@ -268,7 +342,7 @@ where
 				}),
 			};
 			wire::write_frame(writer, &reject).await.map_err(WireError::into_fault)?;
-			return Err(Fault::internal("expected Hello"));
+			return Err(Fault::protocol("expected Hello"));
 		}
 	};
 	if envelope_version != wire::ENVELOPE_VERSION || peer != application {
@@ -282,12 +356,12 @@ where
 		};
 		let reject = Envelope {
 			frame: Frame::Reject(Reject {
-				reason,
+				reason: reason.clone(),
 				running: false,
 			}),
 		};
 		wire::write_frame(writer, &reject).await.map_err(WireError::into_fault)?;
-		return Err(Fault::internal("handshake mismatch"));
+		return Err(Fault::protocol(format!("handshake mismatch: {reason}")));
 	}
 	let welcome = Envelope {
 		frame: Frame::Welcome(Welcome {
@@ -302,18 +376,30 @@ where
 struct PendingGuard {
 	request: u64,
 	pending: Pending,
+	writer: mpsc::UnboundedSender<WriterCommand>,
+	queue: Arc<Semaphore>,
+	sent: bool,
 }
 
 impl Drop for PendingGuard {
 	fn drop(&mut self) {
+		if self.sent {
+			// Best effort: a `Drop` cannot wait for the writer to drain. Under a sustained backlog
+			// the slot is unavailable and the peer runs the call to completion instead.
+			if let Ok(slot) = self.queue.clone().try_acquire_owned() {
+				let _ = self.writer.send(WriterCommand::Cancel(self.request, slot));
+			}
+		}
 		self.pending.lock().unwrap().remove(&self.request);
 	}
 }
 
 struct ConnectionCaller {
-	writer: mpsc::Sender<Envelope>,
+	writer: mpsc::UnboundedSender<WriterCommand>,
+	permits: Arc<Semaphore>,
+	queue: Arc<Semaphore>,
 	pending: Pending,
-	closed: Arc<AtomicBool>,
+	closed: watch::Receiver<bool>,
 	next_request: AtomicU64,
 }
 
@@ -325,7 +411,8 @@ impl Caller for ConnectionCaller {
 		method: u16,
 		params: Vec<u8>,
 	) -> BoxFuture<'_, Result<Vec<u8>, Fault>> {
-		if self.closed.load(Ordering::SeqCst) {
+		let mut closed = self.closed.clone();
+		if *closed.borrow() {
 			return Box::pin(async { Err(Fault::disconnected("the connection closed")) });
 		}
 		let request = self.next_request.fetch_add(1, Ordering::Relaxed);
@@ -339,46 +426,89 @@ impl Caller for ConnectionCaller {
 			}),
 		};
 		let writer = self.writer.clone();
+		let permits = self.permits.clone();
+		let queue = self.queue.clone();
 		let pending = self.pending.clone();
-		let closed = self.closed.clone();
 		Box::pin(async move {
+			let permit = tokio::select! {
+				biased;
+				_ = closed.changed() => {
+					return Err(Fault::disconnected("the connection closed"));
+				}
+				permit = permits.acquire_owned() => match permit {
+					Ok(permit) => permit,
+					Err(_) => return Err(Fault::disconnected("the connection closed")),
+				},
+			};
+			if *closed.borrow() {
+				return Err(Fault::disconnected("the connection closed"));
+			}
+			let slot = tokio::select! {
+				biased;
+				_ = closed.changed() => {
+					return Err(Fault::disconnected("the connection closed"));
+				}
+				slot = queue.clone().acquire_owned() => match slot {
+					Ok(slot) => slot,
+					Err(_) => return Err(Fault::disconnected("the connection closed")),
+				},
+			};
+			if *closed.borrow() {
+				return Err(Fault::disconnected("the connection closed"));
+			}
 			let (tx, rx) = oneshot::channel();
 			pending.lock().unwrap().insert(request, tx);
-			let _guard = PendingGuard {
+			let mut guard = PendingGuard {
 				request,
 				pending: pending.clone(),
+				writer: writer.clone(),
+				queue: queue.clone(),
+				sent: false,
 			};
-			if closed.load(Ordering::SeqCst) {
+			if *closed.borrow() {
 				return Err(Fault::disconnected("the connection closed"));
 			}
-			if writer.send(envelope).await.is_err() {
+			if writer.send(WriterCommand::Frame(envelope, slot)).is_err() {
 				return Err(Fault::disconnected("the connection closed"));
 			}
-			rx.await.map_err(|_| Fault::disconnected("the connection closed"))?
+			guard.sent = true;
+			let result = rx.await.map_err(|_| Fault::disconnected("the connection closed"));
+			guard.sent = false;
+			drop(permit);
+			result?
 		})
 	}
 }
 
 async fn writer_loop<W: AsyncWrite + Unpin>(
 	mut writer: W,
-	mut requests: mpsc::Receiver<Envelope>,
+	mut commands: mpsc::UnboundedReceiver<WriterCommand>,
 	pending: Pending,
-	closed: Arc<AtomicBool>,
+	closed: watch::Sender<bool>,
 ) {
-	while let Some(envelope) = requests.recv().await {
-		if wire::write_frame(&mut writer, &envelope).await.is_err() {
-			closed.store(true, Ordering::SeqCst);
-			fail_pending(&pending, Fault::disconnected("the connection closed"));
+	while let Some(command) = commands.recv().await {
+		let (envelope, _slot) = match command {
+			WriterCommand::Frame(envelope, slot) => (envelope, slot),
+			WriterCommand::Cancel(request, slot) => (
+				Envelope {
+					frame: Frame::Cancel(request),
+				},
+				slot,
+			),
+		};
+		if let Err(error) = wire::write_frame(&mut writer, &envelope).await {
+			let _ = closed.send(true);
+			fail_pending(&pending, error.into_fault());
 			break;
 		}
 	}
-	// Dropping the writer half signals EOF to the peer.
+	let _ = closed.send(true);
 }
 
 async fn reader_loop<R: AsyncRead + Unpin>(
 	mut reader: R,
 	pending: Pending,
-	closed: Arc<AtomicBool>,
+	closed: watch::Sender<bool>,
 ) {
 	let fault = loop {
 		let envelope = match wire::read_frame(&mut reader).await {
@@ -386,23 +516,30 @@ async fn reader_loop<R: AsyncRead + Unpin>(
 			Ok(None) => break Fault::disconnected("the connection closed"),
 			Err(error) => break error.into_fault(),
 		};
-		let Frame::Return(Return {
-			request,
-			outcome,
-		}) = envelope.frame
-		else {
-			continue;
-		};
-		let Some(sender) = pending.lock().unwrap().remove(&request) else {
-			continue;
-		};
-		let result = match outcome {
-			Outcome::Ok(bytes) => Ok(bytes),
-			Outcome::Err(fault) => Err(fault),
-		};
-		let _ = sender.send(result);
+		match envelope.frame {
+			Frame::Return(Return {
+				request,
+				outcome,
+			}) => {
+				let Some(sender) = pending.lock().unwrap().remove(&request) else {
+					continue;
+				};
+				let result = match outcome {
+					Outcome::Ok(bytes) => Ok(bytes),
+					Outcome::Err(fault) => Err(fault),
+				};
+				let _ = sender.send(result);
+			}
+			Frame::Reject(Reject {
+				reason,
+				..
+			}) => {
+				break Fault::protocol(format!("the peer rejected the connection: {reason}"));
+			}
+			_ => continue,
+		}
 	};
-	closed.store(true, Ordering::SeqCst);
+	let _ = closed.send(true);
 	fail_pending(&pending, fault);
 }
 
@@ -416,23 +553,24 @@ fn fail_pending(pending: &Pending, fault: Fault) {
 #[cfg(test)]
 mod tests {
 	use std::{
+		collections::HashMap,
 		io,
 		pin::Pin,
-		sync::Arc,
+		sync::{Arc, Mutex, atomic::AtomicU64},
 		task::{Context, Poll},
 		time::Duration,
 	};
 
 	use tokio::{
 		io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf, duplex, split},
-		sync::Notify,
+		sync::{Notify, Semaphore, mpsc, watch},
 		time::timeout,
 	};
 
-	use super::{ClientConnection, serve};
+	use super::{ClientConnection, ConnectionCaller, Pending, WriterCommand, serve};
 	use crate::{
-		BoxFuture, Fault, FaultKind, Object, Part,
-		wire::{Call, ENVELOPE_VERSION, Envelope, Frame, Hello, Outcome, Return, Welcome},
+		BoxFuture, Caller, Fault, FaultKind, Object, Part,
+		wire::{Call, ENVELOPE_VERSION, Envelope, Frame, Hello, Outcome, Reject, Return, Welcome},
 	};
 
 	struct TestPart {
@@ -473,6 +611,41 @@ mod tests {
 			_params: &'a [u8],
 		) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
 			Box::pin(async { Ok(Vec::new()) })
+		}
+	}
+
+	struct HangingPart {
+		started: Arc<Notify>,
+		dropped: Arc<Notify>,
+	}
+
+	impl Part for HangingPart {
+		fn interface(&self) -> u64 {
+			0x1234
+		}
+
+		fn dispatch<'a>(
+			&'a self,
+			_method: u16,
+			_params: &'a [u8],
+		) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
+			let started = self.started.clone();
+			let dropped = self.dropped.clone();
+			Box::pin(async move {
+				let _guard = DropNotify(dropped);
+				started.notify_one();
+				std::future::pending::<()>().await;
+				Ok(Vec::new())
+			})
+		}
+	}
+
+	/// Signals when the future it guards is dropped.
+	struct DropNotify(Arc<Notify>);
+
+	impl Drop for DropNotify {
+		fn drop(&mut self) {
+			self.0.notify_one();
 		}
 	}
 
@@ -670,5 +843,306 @@ mod tests {
 			.await
 			.expect_err("EOF during the prelude must fail the handshake");
 		assert_eq!(error.kind, FaultKind::Disconnected);
+	}
+
+	#[tokio::test]
+	async fn a_dropped_call_enqueues_cancel_after_its_call() {
+		let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<WriterCommand>();
+		let (_closed, closed_rx) = watch::channel(false);
+		let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+		let caller = ConnectionCaller {
+			writer: writer_tx,
+			permits: Arc::new(Semaphore::new(1)),
+			queue: Arc::new(Semaphore::new(2)),
+			pending: pending.clone(),
+			closed: closed_rx,
+			next_request: AtomicU64::new(0),
+		};
+
+		let mut future = caller.call(1, 0x1234, 0, Vec::new());
+		assert!(futures_util::poll!(future.as_mut()).is_pending());
+		drop(future);
+
+		match writer_rx.try_recv().expect("call") {
+			WriterCommand::Frame(
+				Envelope {
+					frame: Frame::Call(call),
+					..
+				},
+				_slot,
+			) => assert_eq!(call.request, 0),
+			other => panic!("expected Call, got {other:?}"),
+		}
+		match writer_rx.try_recv().expect("cancel") {
+			WriterCommand::Cancel(0, _slot) => {}
+			other => panic!("expected Cancel, got {other:?}"),
+		}
+		assert!(pending.lock().unwrap().is_empty());
+	}
+
+	#[tokio::test]
+	async fn a_saturated_writer_queue_drops_cancels_instead_of_growing() {
+		let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<WriterCommand>();
+		let (_closed, closed_rx) = watch::channel(false);
+		let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+		let caller = ConnectionCaller {
+			writer: writer_tx,
+			permits: Arc::new(Semaphore::new(8)),
+			queue: Arc::new(Semaphore::new(1)),
+			pending: pending.clone(),
+			closed: closed_rx,
+			next_request: AtomicU64::new(0),
+		};
+
+		// The only queue slot is held by an unwritten frame, so a dropped call cannot queue a
+		// Cancel; the channel stays at one envelope instead of growing.
+		let mut first = caller.call(1, 0x1234, 0, Vec::new());
+		assert!(futures_util::poll!(first.as_mut()).is_pending());
+		drop(first);
+		let frame = writer_rx.try_recv().expect("frame");
+		assert!(writer_rx.try_recv().is_err(), "a Cancel must not be queued without a slot");
+
+		// The in-flight bound is separate: a second call may start, but it waits for a write slot.
+		let mut second = caller.call(1, 0x1234, 0, Vec::new());
+		assert!(futures_util::poll!(second.as_mut()).is_pending());
+		drop(second);
+		assert!(writer_rx.try_recv().is_err(), "the queue stays bounded");
+
+		// Finishing the write frees the slot; the next written call can then queue its Cancel.
+		drop(frame);
+		let mut third = caller.call(1, 0x1234, 0, Vec::new());
+		assert!(futures_util::poll!(third.as_mut()).is_pending());
+		let frame = writer_rx.try_recv().expect("frame");
+		drop(frame);
+		drop(third);
+		match writer_rx.try_recv().expect("cancel") {
+			WriterCommand::Cancel(2, _slot) => {}
+			other => panic!("expected Cancel, got {other:?}"),
+		}
+	}
+
+	fn call_envelope(root: u64, request: u64) -> Envelope {
+		Envelope {
+			frame: Frame::Call(Call {
+				request,
+				target: root,
+				interface: 0x1234,
+				method: 0,
+				params: Vec::new(),
+			}),
+		}
+	}
+
+	async fn read_return(reader: &mut tokio::io::ReadHalf<DuplexStream>) -> (u64, Outcome) {
+		let envelope = super::wire::read_frame(reader).await.expect("read").expect("frame");
+		let Frame::Return(Return {
+			request,
+			outcome,
+		}) = envelope.frame
+		else {
+			panic!("expected Return");
+		};
+		(request, outcome)
+	}
+
+	#[tokio::test]
+	async fn unknown_and_duplicate_cancels_are_ignored() {
+		let (client_io, server_io) = duplex(64 * 1024);
+		let object = Arc::new(Object::new(1).with(Arc::new(HangingPart {
+			started: Arc::new(Notify::new()),
+			dropped: Arc::new(Notify::new()),
+		})));
+		let server = tokio::spawn(serve(server_io, object, 0x1234));
+		let (mut reader, mut writer) = split(client_io);
+		let root = handshake(&mut reader, &mut writer).await;
+
+		super::wire::write_frame(
+			&mut writer,
+			&Envelope {
+				frame: Frame::Cancel(999),
+			},
+		)
+		.await
+		.expect("unknown cancel");
+		super::wire::write_frame(&mut writer, &call_envelope(root, 1)).await.expect("call");
+		super::wire::write_frame(
+			&mut writer,
+			&Envelope {
+				frame: Frame::Cancel(1),
+			},
+		)
+		.await
+		.expect("cancel");
+		super::wire::write_frame(
+			&mut writer,
+			&Envelope {
+				frame: Frame::Cancel(1),
+			},
+		)
+		.await
+		.expect("duplicate cancel");
+
+		let (request, outcome) = read_return(&mut reader).await;
+		assert_eq!(request, 1);
+		match outcome {
+			Outcome::Err(fault) => assert_eq!(fault.kind, FaultKind::Cancelled),
+			_ => panic!("expected a cancelled outcome"),
+		}
+
+		drop(writer);
+		drop(reader);
+		let result =
+			timeout(Duration::from_secs(1), server).await.expect("serve timed out").expect("server task");
+		assert!(result.is_ok(), "{result:?}");
+	}
+
+	#[tokio::test]
+	async fn a_duplicate_request_id_is_rejected_and_closes_the_connection() {
+		let (client_io, server_io) = duplex(64 * 1024);
+		let dropped = Arc::new(Notify::new());
+		let started = Arc::new(Notify::new());
+		let object = Arc::new(Object::new(1).with(Arc::new(HangingPart {
+			started: started.clone(),
+			dropped: dropped.clone(),
+		})));
+		let server = tokio::spawn(serve(server_io, object, 0x1234));
+		let (mut reader, mut writer) = split(client_io);
+		let root = handshake(&mut reader, &mut writer).await;
+
+		super::wire::write_frame(&mut writer, &call_envelope(root, 1)).await.expect("call");
+		timeout(Duration::from_secs(1), started.notified()).await.expect("the handler did not start");
+		super::wire::write_frame(&mut writer, &call_envelope(root, 1)).await.expect("duplicate call");
+
+		// The id already belongs to a live call, so the server names the violation and closes.
+		let envelope = super::wire::read_frame(&mut reader).await.expect("read").expect("reject frame");
+		match envelope.frame {
+			Frame::Reject(Reject {
+				reason,
+				..
+			}) => assert!(reason.contains("duplicate request id"), "{reason}"),
+			other => panic!("expected Reject, got {other:?}"),
+		}
+		let end = super::wire::read_frame(&mut reader).await.expect("read");
+		assert!(end.is_none(), "expected the connection to close");
+		timeout(Duration::from_secs(1), dropped.notified())
+			.await
+			.expect("the original call was not aborted");
+
+		let error = timeout(Duration::from_secs(1), server)
+			.await
+			.expect("serve timed out")
+			.expect("server task")
+			.expect_err("a duplicate request id must fail the connection");
+		assert_eq!(error.kind, FaultKind::Protocol);
+		assert!(error.message.contains("duplicate request id"), "{error:?}");
+	}
+
+	#[tokio::test]
+	async fn a_mid_stream_reject_fails_pending_calls() {
+		let (client_io, server_io) = duplex(64 * 1024);
+		let (mut server_reader, mut server_writer) = split(server_io);
+		let server = tokio::spawn(async move {
+			super::wire::write_prelude(&mut server_writer).await.expect("prelude");
+			super::wire::read_prelude(&mut server_reader).await.expect("prelude");
+			let envelope =
+				super::wire::read_frame(&mut server_reader).await.expect("read").expect("frame");
+			assert!(matches!(envelope.frame, Frame::Hello(_)));
+			super::wire::write_frame(
+				&mut server_writer,
+				&Envelope {
+					frame: Frame::Welcome(Welcome {
+						application: 0x1234,
+						root: 1,
+					}),
+				},
+			)
+			.await
+			.expect("welcome");
+			let envelope =
+				super::wire::read_frame(&mut server_reader).await.expect("read").expect("frame");
+			assert!(matches!(envelope.frame, Frame::Call(_)));
+			super::wire::write_frame(
+				&mut server_writer,
+				&Envelope {
+					frame: Frame::Reject(Reject {
+						reason: "duplicate request id 1".to_owned(),
+						running: false,
+					}),
+				},
+			)
+			.await
+			.expect("reject");
+		});
+
+		let client = ClientConnection::connect(client_io, 0x1234).await.expect("connect");
+		let error =
+			client.proxy().call(0x1234, 0, Vec::new()).await.expect_err("a Reject must fail the call");
+		assert_eq!(error.kind, FaultKind::Protocol);
+		assert!(error.message.contains("duplicate request id"), "{error:?}");
+		server.await.expect("server task");
+		drop(client);
+	}
+
+	#[tokio::test]
+	async fn a_wrong_target_handle_is_a_protocol_fault() {
+		let (client_io, server_io) = duplex(64 * 1024);
+		let object = Arc::new(Object::new(1).with(Arc::new(NoopPart)));
+		let server = tokio::spawn(serve(server_io, object, 0x1234));
+		let (mut reader, mut writer) = split(client_io);
+		let _root = handshake(&mut reader, &mut writer).await;
+
+		// Handle 1 is the root; targeting any other handle is a protocol violation.
+		super::wire::write_frame(&mut writer, &call_envelope(2, 1)).await.expect("call");
+		let (request, outcome) = read_return(&mut reader).await;
+		assert_eq!(request, 1);
+		match outcome {
+			Outcome::Err(fault) => assert_eq!(fault.kind, FaultKind::Protocol),
+			_ => panic!("expected a protocol fault"),
+		}
+
+		drop(writer);
+		drop(reader);
+		let result =
+			timeout(Duration::from_secs(1), server).await.expect("serve timed out").expect("server task");
+		assert!(result.is_ok(), "{result:?}");
+	}
+
+	#[tokio::test]
+	async fn a_cancel_racing_a_return_keeps_the_connection_working() {
+		let (client_io, server_io) = duplex(64 * 1024);
+		let object = Arc::new(Object::new(1).with(Arc::new(NoopPart)));
+		let server = tokio::spawn(serve(server_io, object, 0x1234));
+		let (mut reader, mut writer) = split(client_io);
+		let root = handshake(&mut reader, &mut writer).await;
+
+		super::wire::write_frame(&mut writer, &call_envelope(root, 1)).await.expect("call");
+		super::wire::write_frame(
+			&mut writer,
+			&Envelope {
+				frame: Frame::Cancel(1),
+			},
+		)
+		.await
+		.expect("cancel");
+		let (_, outcome) = read_return(&mut reader).await;
+		assert!(matches!(
+			outcome,
+			Outcome::Ok(_)
+				| Outcome::Err(Fault {
+					kind: FaultKind::Cancelled,
+					..
+				})
+		));
+
+		super::wire::write_frame(&mut writer, &call_envelope(root, 2)).await.expect("second call");
+		let (request, outcome) = read_return(&mut reader).await;
+		assert_eq!(request, 2);
+		assert!(matches!(outcome, Outcome::Ok(_)));
+
+		drop(writer);
+		drop(reader);
+		let result =
+			timeout(Duration::from_secs(1), server).await.expect("serve timed out").expect("server task");
+		assert!(result.is_ok(), "{result:?}");
 	}
 }

@@ -16,6 +16,7 @@ pub enum FaultKind {
 	Internal,
 	Application,
 	Undecodable,
+	Protocol,
 }
 
 /// An error crossing the RPC boundary.
@@ -70,6 +71,11 @@ impl Fault {
 
 	pub fn internal(message: impl Into<String>) -> Self {
 		Self::kind(FaultKind::Internal, message)
+	}
+
+	/// A protocol violation was detected on the connection.
+	pub fn protocol(message: impl Into<String>) -> Self {
+		Self::kind(FaultKind::Protocol, message)
 	}
 
 	pub fn application(message: impl Into<String>, app: Vec<u8>) -> Self {

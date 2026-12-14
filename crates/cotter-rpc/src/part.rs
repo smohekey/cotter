@@ -9,4 +9,10 @@ pub trait Part: Send + Sync {
 
 	fn dispatch<'a>(&'a self, method: u16, params: &'a [u8])
 	-> BoxFuture<'a, Result<Vec<u8>, Fault>>;
+
+	/// Whether this method opts out of per-call cancellation.
+	fn detached(&self, method: u16) -> bool {
+		let _ = method;
+		false
+	}
 }
