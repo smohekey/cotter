@@ -1,6 +1,6 @@
-# Migrating to cotter 0.2.0
+# Migrating to cotter 0.2.0-alpha.1
 
-`0.2.0` replaces the Cap'n Proto RPC layer (`capnp-rpc`, `cotter-proto`, `cotter-core`,
+`0.2.0-alpha.1` replaces the Cap'n Proto RPC layer (`capnp-rpc`, `cotter-proto`, `cotter-core`,
 `cotter-client`, `cotter-server`) with a Rust-native protocol and application face. This is a
 breaking release; the old runtime crates are removed.
 
@@ -53,8 +53,9 @@ keepalive task that holds the daemon open across one-shot CLI invocations.
 
 - **Daemon entry and logs:** the child is re-executed with `COTTER_DAEMON=<address>` in the
   environment rather than argv; output still appends beside the socket (`daemon_log_path`).
-- **Limits:** `Limits { in_flight, queued, frame, drain, write, handshake, idle }`; `idle` is
-  unbounded by default and opt-in via `ApplicationConfig::idle_timeout` / `Limits`.
+- **Limits:** `Limits { in_flight, queued, queued_bytes, frame, drain, write, handshake, idle }`;
+  `queued_bytes` bounds the total encoded bytes buffered for the writer (at least `frame`), and
+  `idle` is unbounded by default and opt-in via `ApplicationConfig::idle_timeout` / `Limits`.
 - **Errors:** a handshake fingerprint mismatch or rejecting handshake frame becomes
   `FaultKind::IncompatibleDaemon` with structured `IncompatibleDaemon { reason, running, hint }`
   (`Fault::incompatible()`), never auto-repaired. Protocol faults, cancellation, and disconnection

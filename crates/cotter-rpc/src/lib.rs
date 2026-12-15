@@ -46,5 +46,6 @@ pub use proxy::{BoxFuture, CallReply, Caller, Encoder, Proxy};
 /// Runtime paths used by generated code. Not a stable API.
 #[doc(hidden)]
 pub mod __private {
+	pub use crate::wire::{decode_envelope, decode_fault};
 	pub use cotter_codec;
 }

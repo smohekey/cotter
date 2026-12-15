@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+readme = "../../README.md"
 repository.workspace = true
 
 [dependencies]
@@ -12,4 +13,5 @@ capnp.workspace = true
 cotter-codec-derive.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 trybuild = "1"

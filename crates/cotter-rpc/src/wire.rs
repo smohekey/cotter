@@ -165,22 +165,42 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 	write_frame_with(writer, envelope, MAX_FRAME).await
 }
 
+/// Encodes one envelope, refusing frames larger than `limit`.
+///
+/// The connection encodes at queue time so the byte budget can account for the exact frame size;
+/// the writer then writes the already encoded bytes.
+pub fn encode_frame(envelope: &Envelope, limit: usize) -> Result<Vec<u8>, WireError> {
+	let bytes = to_bytes(envelope).map_err(WireError::Encode)?;
+	let length =
+		u32::try_from(bytes.len()).map_err(|_| WireError::OutgoingFrameTooLarge(bytes.len()))?;
+	debug_assert_eq!(length as usize, bytes.len());
+	if bytes.len() > limit {
+		return Err(WireError::OutgoingFrameTooLarge(bytes.len()));
+	}
+	Ok(bytes)
+}
+
+/// Writes one already-encoded envelope with its length prefix.
+pub async fn write_encoded_frame<W: AsyncWrite + Unpin>(
+	writer: &mut W,
+	bytes: &[u8],
+) -> Result<(), WireError> {
+	let length =
+		u32::try_from(bytes.len()).map_err(|_| WireError::OutgoingFrameTooLarge(bytes.len()))?;
+	writer.write_all(&length.to_le_bytes()).await?;
+	writer.write_all(bytes).await?;
+	writer.flush().await?;
+	Ok(())
+}
+
 /// Writes one length-prefixed capnp envelope, refusing frames larger than `limit`.
 pub async fn write_frame_with<W: AsyncWrite + Unpin>(
 	writer: &mut W,
 	envelope: &Envelope,
 	limit: usize,
 ) -> Result<(), WireError> {
-	let bytes = to_bytes(envelope).map_err(WireError::Encode)?;
-	let length =
-		u32::try_from(bytes.len()).map_err(|_| WireError::OutgoingFrameTooLarge(bytes.len()))?;
-	if bytes.len() > limit {
-		return Err(WireError::OutgoingFrameTooLarge(bytes.len()));
-	}
-	writer.write_all(&length.to_le_bytes()).await?;
-	writer.write_all(&bytes).await?;
-	writer.flush().await?;
-	Ok(())
+	let bytes = encode_frame(envelope, limit)?;
+	write_encoded_frame(writer, &bytes).await
 }
 
 /// Reads one length-prefixed capnp envelope with the default frame limit.
@@ -192,6 +212,18 @@ pub async fn read_frame<R: AsyncRead + Unpin>(
 	reader: &mut R,
 ) -> Result<Option<Envelope>, WireError> {
 	read_frame_with(reader, MAX_FRAME).await
+}
+
+/// Decodes one envelope from raw bytes. Exposed for fuzzing and property tests.
+#[doc(hidden)]
+pub fn decode_envelope(bytes: &[u8]) -> Result<Envelope, WireError> {
+	from_bytes(bytes).map_err(WireError::Decode)
+}
+
+/// Decodes one fault from raw bytes. Exposed for fuzzing and property tests.
+#[doc(hidden)]
+pub fn decode_fault(bytes: &[u8]) -> Result<crate::Fault, WireError> {
+	from_bytes(bytes).map_err(WireError::Decode)
 }
 
 /// Reads one envelope, refusing frames larger than `limit`.

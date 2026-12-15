@@ -8,11 +8,12 @@ request. The facade's changelog is usually the one a reader wants:
 
 Per crate:
 
+- [`crates/cotter-codec/CHANGELOG.md`](crates/cotter-codec/CHANGELOG.md)
+- [`crates/cotter-codec-derive/CHANGELOG.md`](crates/cotter-codec-derive/CHANGELOG.md)
+- [`crates/cotter-rpc/CHANGELOG.md`](crates/cotter-rpc/CHANGELOG.md)
+- [`crates/cotter-rpc-derive/CHANGELOG.md`](crates/cotter-rpc-derive/CHANGELOG.md)
+- [`crates/cotter-derive/CHANGELOG.md`](crates/cotter-derive/CHANGELOG.md)
 - [`crates/cotter-transport/CHANGELOG.md`](crates/cotter-transport/CHANGELOG.md)
 - [`crates/cotter-transport-unix/CHANGELOG.md`](crates/cotter-transport-unix/CHANGELOG.md)
 - [`crates/cotter-transport-named-pipe/CHANGELOG.md`](crates/cotter-transport-named-pipe/CHANGELOG.md)
 - [`crates/cotter-transport-local/CHANGELOG.md`](crates/cotter-transport-local/CHANGELOG.md)
-
-The RPC v2 crates (`cotter-codec`, `cotter-codec-derive`, `cotter-rpc`, `cotter-rpc-derive`,
-and `cotter-derive`) are new in the 0.2.0 line; their changelogs start with the release that
-publishes them.

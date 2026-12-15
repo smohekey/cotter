@@ -1,0 +1,26 @@
+[package]
+name = "cotter-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+cotter-rpc = { path = "../crates/cotter-rpc" }
+
+[[bin]]
+name = "decode_envelope"
+path = "fuzz_targets/decode_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_fault"
+path = "fuzz_targets/decode_fault.rs"
+test = false
+doc = false
+bench = false

@@ -15,3 +15,7 @@ cotter-transport-unix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 cotter-transport-named-pipe.workspace = true
+
+[dev-dependencies]
+futures-util = { workspace = true, features = ["io"] }
+tokio.workspace = true

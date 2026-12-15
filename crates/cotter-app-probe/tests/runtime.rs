@@ -362,6 +362,59 @@ fn the_listener_closes_before_the_shutdown_hook_finishes() {
 }
 
 #[test]
+fn a_panicking_start_hook_exits_nonzero_with_its_log() {
+	let address = address("pstart");
+	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_PANIC", "start")]);
+	let status = child.wait().expect("wait");
+	assert!(!status.success(), "a panicking start must fail the daemon process");
+	let log = read_log(&address);
+	assert!(log.contains("cotter-probe: start panicked"), "{log:?}");
+}
+
+#[test]
+fn a_panicking_connected_hook_does_not_wedge_the_daemon() {
+	let address = address("pconn");
+	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_PANIC", "connected")]);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+	let config = config(&address).spawn_policy(SpawnPolicy::Never);
+	let app = Application::<ProbeApp>::with_config(config);
+	assert!(block_on(app.value()).is_err(), "the panicked connection task should fail the call");
+	let status = child.wait().expect("wait");
+	assert!(status.success(), "the daemon should exit cleanly after the task panic: {status:?}");
+	let log = read_log(&address);
+	assert!(log.contains("cotter-probe: connected panicked"), "{log:?}");
+}
+
+#[test]
+fn a_panicking_disconnected_hook_does_not_wedge_the_daemon() {
+	let address = address("pdisc");
+	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_PANIC", "disconnected")]);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+	let config = config(&address).spawn_policy(SpawnPolicy::Never);
+	let app = Application::<ProbeApp>::with_config(config);
+	assert_eq!(block_on(app.value()).expect("value"), 0);
+	drop(app);
+	let status = child.wait().expect("wait");
+	assert!(status.success(), "the daemon should exit cleanly after the task panic: {status:?}");
+	let log = read_log(&address);
+	assert!(log.contains("cotter-probe: disconnected panicked"), "{log:?}");
+}
+
+#[test]
+fn a_panicking_shutdown_hook_exits_nonzero() {
+	let address = address("pstop");
+	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_PANIC", "shutdown")]);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+	let config = config(&address).spawn_policy(SpawnPolicy::Never);
+	let app = Application::<ProbeApp>::with_config(config);
+	let _ = block_on(app.shutdown());
+	let status = child.wait().expect("wait");
+	assert!(!status.success(), "a panicking shutdown hook must fail the daemon process");
+	let log = read_log(&address);
+	assert!(log.contains("cotter-probe: shutdown panicked"), "{log:?}");
+}
+
+#[test]
 fn spawn_policy_never_does_not_start_a_daemon() {
 	let address = address("never");
 	let config = config(&address).spawn_policy(SpawnPolicy::Never);

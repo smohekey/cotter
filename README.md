@@ -27,7 +27,7 @@ format.
 
 ```toml
 [dependencies]
-cotter = "0.2"
+cotter = "0.2.0-alpha.1"
 ```
 
 The facade is the only dependency an application needs. Applications that define their
@@ -144,7 +144,7 @@ implementations.
 
 ## Status
 
-`0.2.0` is the RPC v2 rewrite. Cap'n Proto is still the layout and serialization format, but
+`0.2.0-alpha.1` is the RPC v2 rewrite. Cap'n Proto is still the layout and serialization format, but
 cotter no longer uses `capnp-rpc`: the protocol state machine, structural RPC layer, and
 application runtime are written in Rust. Applications declare their protocol as ordinary traits
 and never author a `.capnp` schema or run the Cap'n Proto compiler.
@@ -173,6 +173,10 @@ platform `cfg`s.
 | `cotter-transport-named-pipe` | `crates/cotter-transport-named-pipe` | Windows named pipes: name claimed on first accept, one instance per client. |
 | `cotter-transport-local` | `crates/cotter-transport-local` | Re-exports the platform transport and default address helpers. |
 | `cotter-app-probe` | `crates/cotter-app-probe` | Process-level runtime tests (`publish = false`). |
+
+`fuzz/` is a separate, workspace-excluded cargo-fuzz project with `decode_envelope` and
+`decode_fault` targets; normal CI uses the `proptest` suites in `cotter-codec` and `cotter-rpc`.
+The shared local-transport conformance suite runs against Unix sockets and Windows named pipes.
 
 The examples are the end-to-end applications:
 
@@ -211,9 +215,10 @@ needed to build the workspace.
   pass callbacks; a capability received from the peer cannot be encoded back
   (`ReExportUnsupported`). Client methods are async and return owned values.
 - **One duplex endpoint.** `serve` and `ClientConnection` share an `Endpoint` that owns the
-  ordered writer queue with write slots, the outgoing request table, incoming cancellation tokens,
-  the export table, and the connection state watch. Reader and writer failures tear down pending
-  calls consistently; clean closes drain handlers up to a deadline.
+  ordered writer queue bounded by both envelope count and queued frame bytes, the outgoing request
+  table, incoming cancellation tokens, the export table, and the connection state watch. Reader and
+  writer failures tear down pending calls consistently; clean closes drain handlers up to a
+  deadline.
 - **Structural traits and fingerprints.** `#[rpc]` traits generate wire structs, async clients,
   object-safe dispatch parts, and runtime fingerprints covering method ordinals, parameter/result
   shapes, list element sizes, union discriminants, capability interface identity, and the

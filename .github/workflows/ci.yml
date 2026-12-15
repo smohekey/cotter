@@ -76,15 +76,16 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
-      # Only meaningful once the facade exists on crates.io; skip until then rather than fail.
+      # The 0.2 RPC rewrite is intentionally breaking; pause the crates.io baseline check until a
+      # 0.2 release exists, then re-enable it automatically against that baseline.
       - name: baseline exists?
         id: baseline
         run: |
-          if curl -fsS https://crates.io/api/v1/crates/cotter >/dev/null; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+          version=$(curl -fsS https://crates.io/api/v1/crates/cotter | sed -n 's/.*"max_version":"\([^"]*\)".*/\1/p' | head -n1)
+          case "$version" in
+            0.2.*|0.3.*|1.*) echo "exists=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "exists=false" >> "$GITHUB_OUTPUT" ;;
+          esac
       - uses: obi1kenobi/cargo-semver-checks-action@v2
         if: steps.baseline.outputs.exists == 'true'
         with:

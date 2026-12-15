@@ -821,6 +821,29 @@ async fn zero_limits_are_rejected() {
 		.expect_err("zero in-flight calls must be rejected");
 	assert_eq!(error.kind, FaultKind::Internal);
 	assert!(error.message.contains("limits"), "{error:?}");
+
+	let (client_io, _server_io) = tokio::io::duplex(64);
+	let limits = Limits {
+		queued_bytes: 0,
+		..Limits::default()
+	};
+	let error = ClientConnection::connect_with(client_io, 0, limits)
+		.await
+		.expect_err("zero queued bytes must be rejected");
+	assert_eq!(error.kind, FaultKind::Internal);
+	assert!(error.message.contains("queued_bytes"), "{error:?}");
+
+	let (client_io, _server_io) = tokio::io::duplex(64);
+	let limits = Limits {
+		frame: 1024,
+		queued_bytes: 512,
+		..Limits::default()
+	};
+	let error = ClientConnection::connect_with(client_io, 0, limits)
+		.await
+		.expect_err("a byte budget below the frame limit must be rejected");
+	assert_eq!(error.kind, FaultKind::Internal);
+	assert!(error.message.contains("at least frame"), "{error:?}");
 }
 
 #[tokio::test]

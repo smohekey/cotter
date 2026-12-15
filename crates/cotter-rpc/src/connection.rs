@@ -51,10 +51,11 @@ enum Role {
 	Server,
 }
 
-/// One queued envelope and the write slot it holds until the frame is on the wire.
+/// One queued encoded frame and the count/byte slots it holds until it is on the wire.
 struct Outgoing {
-	envelope: Envelope,
+	bytes: Vec<u8>,
 	_slot: OwnedSemaphorePermit,
+	_bytes: OwnedSemaphorePermit,
 }
 
 /// One object exported to the peer under a handle, plus the peer's references to it.
@@ -75,6 +76,13 @@ thread_local! {
 
 	/// The refusal of the encode that just rolled back, read by the caller's error mapping.
 	static LAST_REFUSAL: Cell<bool> = const { Cell::new(false) };
+
+	/// Grants captured for an encode whose frame has not been queued yet.
+	///
+	/// A call encodes its parameters before it can size the frame and wait for queue budget. The
+	/// grants stay here until the frame is sent or the call future is dropped; on drop they are
+	/// released so an abandoned call never leaves stray exports behind.
+	static DEFERRED_GRANTS: RefCell<Option<Vec<u64>>> = const { RefCell::new(None) };
 }
 
 /// One end of a connection: both halves of the protocol, for either role.
@@ -87,6 +95,7 @@ struct Endpoint {
 	/// Taken out to let the writer drain and exit.
 	writer: Mutex<Option<mpsc::UnboundedSender<Outgoing>>>,
 	queue: Arc<Semaphore>,
+	queue_bytes: Arc<Semaphore>,
 	permits: Arc<Semaphore>,
 	pending: Pending,
 	requests: Requests,
@@ -109,6 +118,7 @@ impl Endpoint {
 			fault: Mutex::new(None),
 			writer: Mutex::new(Some(writer)),
 			queue: Arc::new(Semaphore::new(limits.queued)),
+			queue_bytes: Arc::new(Semaphore::new(limits.queued_bytes)),
 			permits: Arc::new(Semaphore::new(limits.in_flight)),
 			pending: Arc::new(Mutex::new(HashMap::new())),
 			requests: Arc::new(Mutex::new(HashMap::new())),
@@ -146,8 +156,58 @@ impl Endpoint {
 		self.fault.lock().unwrap().clone()
 	}
 
-	/// Queues one envelope once a write slot is free, failing if the connection closes first.
+	fn fail(&self, fault: Fault) {
+		self.record_fault(fault.clone());
+		self.stop();
+	}
+
+	fn encode(&self, envelope: &Envelope) -> Result<Vec<u8>, Fault> {
+		match wire::encode_frame(envelope, self.limits.frame) {
+			Ok(bytes) => {
+				if bytes.len() > self.limits.queued_bytes {
+					let fault = Fault::internal(format!(
+						"outgoing frame is {} bytes, queue budget is {}",
+						bytes.len(),
+						self.limits.queued_bytes
+					));
+					self.fail(fault.clone());
+					Err(fault)
+				} else {
+					Ok(bytes)
+				}
+			}
+			Err(error) => {
+				let fault = error.into_fault();
+				self.fail(fault.clone());
+				Err(fault)
+			}
+		}
+	}
+
+	fn byte_permits(bytes: usize) -> Result<u32, Fault> {
+		u32::try_from(bytes)
+			.map_err(|_| Fault::internal("outgoing frame exceeds the queue byte budget"))
+	}
+
+	async fn acquire_bytes(
+		&self,
+		state: &mut watch::Receiver<Option<Fault>>,
+		bytes: usize,
+	) -> Result<OwnedSemaphorePermit, Fault> {
+		let permits = Self::byte_permits(bytes)?;
+		tokio::select! {
+			biased;
+			_ = state.changed() => Err(Fault::disconnected("the connection closed")),
+			permit = self.queue_bytes.clone().acquire_many_owned(permits) => match permit {
+				Ok(permit) => Ok(permit),
+				Err(_) => Err(Fault::disconnected("the connection closed")),
+			},
+		}
+	}
+
+	/// Queues one envelope once its count and byte slots are free.
 	async fn write(&self, envelope: Envelope) -> Result<(), Fault> {
+		let bytes = self.encode(&envelope)?;
 		let mut state = self.state.subscribe();
 		if state.borrow().is_some() {
 			return Err(Fault::disconnected("the connection closed"));
@@ -165,19 +225,40 @@ impl Endpoint {
 		if state.borrow().is_some() {
 			return Err(Fault::disconnected("the connection closed"));
 		}
+		let byte_slot = self.acquire_bytes(&mut state, bytes.len()).await?;
+		if state.borrow().is_some() {
+			return Err(Fault::disconnected("the connection closed"));
+		}
 		self.send(Outgoing {
-			envelope,
+			bytes,
 			_slot: slot,
+			_bytes: byte_slot,
 		})
 	}
 
-	/// Queues one envelope only if a write slot is free; used from `Drop`.
+	/// Queues one envelope only if a write slot and byte budget are free; used from `Drop`.
 	fn try_write(&self, envelope: Envelope) {
+		let bytes = match wire::encode_frame(&envelope, self.limits.frame) {
+			Ok(bytes) => bytes,
+			Err(error) => {
+				self.fail(error.into_fault());
+				return;
+			}
+		};
+		if bytes.len() > self.limits.queued_bytes {
+			return;
+		}
+		let Ok(permits) = Self::byte_permits(bytes.len()) else {
+			return;
+		};
 		if let Ok(slot) = self.queue.clone().try_acquire_owned() {
-			let _ = self.send(Outgoing {
-				envelope,
-				_slot: slot,
-			});
+			if let Ok(byte_slot) = self.queue_bytes.clone().try_acquire_many_owned(permits) {
+				let _ = self.send(Outgoing {
+					bytes,
+					_slot: slot,
+					_bytes: byte_slot,
+				});
+			}
 		}
 	}
 
@@ -537,11 +618,14 @@ impl Handles for Endpoint {
 	}
 
 	fn commit_encode(&self) {
-		GRANTED.with(|frames| {
-			frames.borrow_mut().pop();
-		});
+		let granted = GRANTED.with(|frames| frames.borrow_mut().pop()).unwrap_or_default();
 		REFUSALS.with(|frames| {
 			frames.borrow_mut().pop();
+		});
+		DEFERRED_GRANTS.with(|slot| {
+			if let Some(deferred) = slot.borrow_mut().as_mut() {
+				deferred.extend(granted);
+			}
 		});
 	}
 
@@ -622,9 +706,17 @@ impl Caller for Endpoint {
 			}
 			// Encode after backpressure and immediately before the send, so an abandoned call never
 			// grants capability references that nobody will release.
-			let bytes = match params(self) {
+			DEFERRED_GRANTS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+			let encoded = params(self);
+			let granted = DEFERRED_GRANTS.with(|slot| slot.borrow_mut().take()).unwrap_or_default();
+			let bytes = match encoded {
 				Ok(bytes) => bytes,
 				Err(error) => return Err(crate::encode_fault(self, error)),
+			};
+			let mut grants = GrantGuard {
+				endpoint: self,
+				handles: granted,
+				committed: false,
 			};
 			let envelope = Envelope {
 				frame: Frame::Call(Call {
@@ -635,6 +727,11 @@ impl Caller for Endpoint {
 					params: bytes,
 				}),
 			};
+			let frame = self.encode(&envelope)?;
+			let byte_slot = self.acquire_bytes(&mut state, frame.len()).await?;
+			if state.borrow().is_some() {
+				return Err(Fault::disconnected("the connection closed"));
+			}
 			let (tx, rx) = oneshot::channel();
 			self.pending.lock().unwrap().insert(request, tx);
 			let mut guard = PendingGuard {
@@ -643,9 +740,11 @@ impl Caller for Endpoint {
 				sent: false,
 			};
 			self.send(Outgoing {
-				envelope,
+				bytes: frame,
 				_slot: slot,
+				_bytes: byte_slot,
 			})?;
+			grants.commit();
 			guard.sent = true;
 			// A teardown can land after the last state check but before the frame is sent; the
 			// watch wakes this await so the call fails instead of waiting on an entry that
@@ -659,6 +758,29 @@ impl Caller for Endpoint {
 			drop(permit);
 			Ok(CallReply::new(result??, handles))
 		})
+	}
+}
+
+/// Releases capability exports granted while encoding a call if the frame is never sent.
+struct GrantGuard<'a> {
+	endpoint: &'a Endpoint,
+	handles: Vec<u64>,
+	committed: bool,
+}
+
+impl GrantGuard<'_> {
+	fn commit(&mut self) {
+		self.committed = true;
+	}
+}
+
+impl Drop for GrantGuard<'_> {
+	fn drop(&mut self) {
+		if !self.committed {
+			for handle in self.handles.drain(..) {
+				self.endpoint.release(handle);
+			}
+		}
 	}
 }
 
@@ -956,17 +1078,17 @@ async fn writer_loop<W: AsyncWrite + Unpin>(
 	mut writer: W,
 	mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
 	endpoint: Weak<Endpoint>,
-	frame: usize,
+	_frame: usize,
 	write: Option<Duration>,
 ) {
 	while let Some(item) = outgoing.recv().await {
 		let written = match write {
 			Some(write) => {
-				tokio::time::timeout(write, wire::write_frame_with(&mut writer, &item.envelope, frame))
+				tokio::time::timeout(write, wire::write_encoded_frame(&mut writer, &item.bytes))
 					.await
 					.unwrap_or(Err(WireError::TimedOut))
 			}
-			None => wire::write_frame_with(&mut writer, &item.envelope, frame).await,
+			None => wire::write_encoded_frame(&mut writer, &item.bytes).await,
 		};
 		if let Err(error) = written {
 			let fault = error.into_fault();
@@ -1404,11 +1526,11 @@ mod tests {
 		assert!(futures_util::poll!(future.as_mut()).is_pending());
 		drop(future);
 
-		match writer_rx.try_recv().expect("call").envelope.frame {
+		match outgoing_frame(writer_rx.try_recv().expect("call")).frame {
 			Frame::Call(call) => assert_eq!(call.request, 0),
 			other => panic!("expected Call, got {other:?}"),
 		}
-		match writer_rx.try_recv().expect("cancel").envelope.frame {
+		match outgoing_frame(writer_rx.try_recv().expect("cancel")).frame {
 			Frame::Cancel(0) => {}
 			other => panic!("expected Cancel, got {other:?}"),
 		}
@@ -1449,10 +1571,107 @@ mod tests {
 		let frame = writer_rx.try_recv().expect("frame");
 		drop(frame);
 		drop(third);
-		match writer_rx.try_recv().expect("cancel").envelope.frame {
+		match outgoing_frame(writer_rx.try_recv().expect("cancel")).frame {
 			Frame::Cancel(2) => {}
 			other => panic!("expected Cancel, got {other:?}"),
 		}
+	}
+
+	fn outgoing_frame(item: Outgoing) -> Envelope {
+		cotter_codec::from_bytes(&item.bytes).expect("encoded envelope")
+	}
+
+	fn empty_call_frame_size() -> usize {
+		let envelope = Envelope {
+			frame: Frame::Call(Call {
+				request: 0,
+				target: 1,
+				interface: 0x1234,
+				method: 0,
+				params: Vec::new(),
+			}),
+		};
+		super::wire::encode_frame(&envelope, usize::MAX).expect("encode").len()
+	}
+
+	#[tokio::test]
+	async fn a_full_byte_budget_blocks_calls_until_bytes_release() {
+		let frame_size = empty_call_frame_size();
+		let limits = Limits {
+			in_flight: 8,
+			queued: 8,
+			frame: frame_size,
+			queued_bytes: frame_size,
+			..Limits::default()
+		};
+		let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Outgoing>();
+		let endpoint = Endpoint::new(Role::Client, writer_tx, limits);
+
+		let mut first = Caller::call(endpoint.as_ref(), 1, 0x1234, 0, empty_encoder());
+		assert!(futures_util::poll!(first.as_mut()).is_pending());
+		let first_item = writer_rx.try_recv().expect("first frame");
+
+		let mut second = Caller::call(endpoint.as_ref(), 1, 0x1234, 0, empty_encoder());
+		assert!(futures_util::poll!(second.as_mut()).is_pending());
+		tokio::task::yield_now().await;
+		assert!(futures_util::poll!(second.as_mut()).is_pending());
+		assert!(writer_rx.try_recv().is_err(), "the byte budget is full");
+
+		drop(first_item);
+		let second_item = loop {
+			if let Ok(item) = writer_rx.try_recv() {
+				break item;
+			}
+			assert!(futures_util::poll!(second.as_mut()).is_pending());
+			tokio::task::yield_now().await;
+		};
+		match outgoing_frame(second_item).frame {
+			Frame::Call(call) => assert_eq!(call.request, 1),
+			other => panic!("expected Call, got {other:?}"),
+		}
+		drop(second);
+		drop(first);
+	}
+
+	#[tokio::test]
+	async fn a_call_dropped_while_waiting_for_byte_budget_withdraws_its_exports() {
+		let frame_size = empty_call_frame_size();
+		let limits = Limits {
+			in_flight: 8,
+			queued: 8,
+			frame: frame_size,
+			queued_bytes: frame_size,
+			..Limits::default()
+		};
+		let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Outgoing>();
+		let endpoint = Endpoint::new(Role::Client, writer_tx, limits);
+		let mut first = Caller::call(endpoint.as_ref(), 1, 0x1234, 0, empty_encoder());
+		assert!(futures_util::poll!(first.as_mut()).is_pending());
+		let first_item = writer_rx.try_recv().expect("first frame");
+
+		let object = Arc::new(Object::new().with(Arc::new(NoopPart)));
+		let mut second = Caller::call(
+			endpoint.as_ref(),
+			1,
+			0x1234,
+			0,
+			Box::new(move |handles: &dyn crate::Handles| {
+				handles.begin_encode();
+				let result = handles.put(&CapInner::Local(object.clone())).map(|_| Vec::new());
+				if result.is_ok() {
+					handles.commit_encode();
+				} else {
+					handles.rollback_encode();
+				}
+				result
+			}),
+		);
+		assert!(futures_util::poll!(second.as_mut()).is_pending());
+		assert!(endpoint.object(2).is_some(), "the grant is held while waiting for budget");
+		drop(second);
+		assert!(endpoint.object(2).is_none(), "abandoning the call must withdraw the grant");
+		drop(first_item);
+		drop(first);
 	}
 
 	fn empty_encoder() -> crate::Encoder<'static> {
@@ -1780,7 +1999,7 @@ mod tests {
 			.expect("a post-handshake frame must be a protocol error");
 		assert_eq!(fault.kind, FaultKind::Protocol);
 		assert!(fault.message.contains("unexpected"), "{fault:?}");
-		match writer_rx.try_recv().expect("reject").envelope.frame {
+		match outgoing_frame(writer_rx.try_recv().expect("reject")).frame {
 			Frame::Reject(Reject {
 				reason,
 				running,

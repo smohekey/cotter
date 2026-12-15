@@ -13,6 +13,12 @@ use cotter::{
 	rpc::{Cap, Fault, Object, rpc},
 };
 
+fn panic_if_requested(hook: &str) {
+	if std::env::var("COTTER_PROBE_PANIC").as_deref() == Ok(hook) {
+		panic!("cotter-probe: {hook} panicked");
+	}
+}
+
 #[derive(Debug, PartialEq, Eq, cotter::rpc::Error)]
 pub enum AppError {
 	Refused(String),
@@ -86,6 +92,7 @@ impl ApplicationLifecycle for ProbeApp {
 	type Error = AppError;
 
 	async fn start(ctx: &StartContext) -> Result<Self, Self::Error> {
+		panic_if_requested("start");
 		println!(
 			"cotter-app-probe started pid={} daemon_env={}",
 			std::process::id(),
@@ -99,6 +106,7 @@ impl ApplicationLifecycle for ProbeApp {
 
 	async fn shutdown(&self) {
 		println!("cotter-app-probe shutdown cancelled={}", self.context.is_cancelled());
+		panic_if_requested("shutdown");
 		if let Ok(delay) = std::env::var("COTTER_PROBE_SHUTDOWN_MS") {
 			if let Ok(millis) = delay.parse::<u64>() {
 				tokio::time::sleep(Duration::from_millis(millis)).await;
@@ -108,9 +116,11 @@ impl ApplicationLifecycle for ProbeApp {
 
 	async fn connected(&self, ctx: &ConnectionContext) {
 		println!("cotter-app-probe connected {}", ctx.id());
+		panic_if_requested("connected");
 	}
 
 	async fn disconnected(&self, ctx: &ConnectionContext) {
 		println!("cotter-app-probe disconnected {}", ctx.id());
+		panic_if_requested("disconnected");
 	}
 }
