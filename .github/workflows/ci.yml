@@ -17,6 +17,10 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: rustfmt, clippy
+          # Cargo 1.100 warns about unused workspace dependencies in trybuild's generated
+          # temporary manifest; keep build warnings visible in tests without failing on that
+          # tooling artifact. Clippy and docs still deny warnings explicitly.
+          build-warnings: warn
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       # The Windows job is what actually runs the named-pipe transport: the examples and runtime
