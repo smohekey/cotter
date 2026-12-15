@@ -1,103 +1,136 @@
-//! A Rust framework for terminal applications that split into a long-lived local server and
-//! attachable clients.
+//! A Rust framework for terminal applications split into a long-lived local daemon and
+//! attachable CLI or TUI clients.
 //!
-//! A `cotter` application is a single codebase exposed in two roles. The server holds the state
-//! that matters — a board, a queue, a running job, a document — and owns the local socket or pipe
-//! clients reach it through. The clients are the CLI invocations and TUI sessions a user types
-//! into: they attach, exchange calls through the application's own capability, and may detach and
-//! reattach without ending what the server is holding.
+//! A cotter application is one codebase that runs in two roles. The daemon holds the state that
+//! matters — a counter, a board, a running job — and owns the local socket or named pipe clients
+//! reach it through. Each client invocation is a normal process that calls the application's root
+//! interface through [`Application`]; the daemon is started on demand and the same application
+//! code serves it.
 //!
-//! The name is the cotter pin: the small retaining pin that keeps a wheel on its axle, easy to
-//! overlook and the reason the attached part stays attached. The awkward failures in a local
-//! client/server application are rarely protocol errors — they are sockets left behind by a crashed
-//! server, a TUI that dies and takes a session with it, and a daemon nobody can find. Retention is
-//! the part of the problem worth naming after.
+//! The RPC layer is written in Rust, not in a `.capnp` schema. An application declares ordinary
+//! traits with `#[rpc]`, implements them on its state type, and cotter generates the wire
+//! structs, fingerprints, clients, and dispatch parts. Cap'n Proto is only the serialization
+//! format.
 //!
 //! # Installing
 //!
 //! ```toml
 //! [dependencies]
-//! cotter = { version = "0.1.0-alpha.1", features = ["client", "server"] }
+//! cotter = "0.2"
 //! ```
 //!
-//! Enable only the half an application runs; a crate that only defines a schema needs neither,
-//! and generated bindings additionally depend on `capnp` itself.
+//! The facade is the only dependency an application needs. Applications that define their
+//! protocol in a separate library crate depend on `cotter` there too, so the generated code and
+//! the runtime agree on one set of crates.
 //!
-//! # Features
+//! # Shape
 //!
-//! Nothing is enabled by default; pick the halves an application actually runs.
-//!
-//! - `client` — `client::Client`, the callback API that owns the connection thread.
-//! - `server` — `server::Server`, the session registry, and the dispatch helpers.
-//! - `client` + `server` — the canonical case: one executable that serves when started as a daemon
-//!   and acts as a client otherwise. `Client::connect_or_start` starts that daemon on demand, so a
-//!   user never runs a `serve` command. `examples/counter` is built this way.
-//!
-//! The vocabulary — `SessionId`, `Address`, and `proto` — is always available, so a crate that
-//! only defines a schema can depend on `cotter` without either half.
-//!
-//! # One executable
-//!
-//! The server is not something a user starts. The first client invocation finds nothing listening,
-//! re-executes its own binary with [`DAEMON_FLAG`], detached from the terminal, and waits for it to
-//! answer; later invocations find that daemon and use it. The binary's `main` therefore has two
-//! short branches, and neither is a subcommand anyone types:
+//! An application has a root `#[rpc]` trait, a service type that implements it, and an
+//! `ApplicationLifecycle` implementation bridged by `#[cotter::application]`:
 //!
 //! ```text
-//! fn main() -> Result<(), Box<dyn std::error::Error>> {
-//!     if cotter::daemon_requested() {
-//!         let address = cotter::local::daemon_address()
-//!             .ok_or("the daemon flag was not followed by an address")??;
-//!         return serve(&address);
-//!     }
+//! use cotter::{Application, ApplicationLifecycle, StartContext, block_on};
+//! use cotter::rpc::{Fault, rpc};
 //!
-//!     let address = cotter::local::default_address("my-app")?;
-//!     let auto = cotter::client::AutoStart::current_executable()?;
-//!     let (client, _origin) = cotter::client::Client::connect_or_start(&address, &auto)?;
-//!     // ... the CLI or TUI proper, using `client`.
-//!     Ok(())
+//! #[derive(Debug, cotter::rpc::Error)]
+//! enum GreetError {
+//!     Empty,
+//!     #[cotter(protocol)]
+//!     Protocol(Fault),
+//! }
+//!
+//! #[rpc]
+//! trait Greet {
+//!     async fn greet(&self, name: String) -> Result<String, GreetError>;
+//! }
+//!
+//! struct GreetApp;
+//!
+//! impl Greet for GreetApp {
+//!     async fn greet(&self, name: String) -> Result<String, GreetError> {
+//!         if name.is_empty() {
+//!             return Err(GreetError::Empty);
+//!         }
+//!         Ok(format!("Hello, {name}!"))
+//!     }
+//! }
+//!
+//! #[cotter::application(rpc = crate::Greet)]
+//! impl ApplicationLifecycle for GreetApp {
+//!     type Error = GreetError;
+//!
+//!     async fn start(_ctx: &StartContext) -> Result<Self, GreetError> {
+//!         Ok(GreetApp)
+//!     }
+//! }
+//!
+//! fn main() {
+//!     // The ordering rule: create the application before parsing arguments. In the daemon
+//!     // child started by another invocation this serves and never returns.
+//!     let app = Application::<GreetApp>::new();
+//!     let name = std::env::args().nth(1).unwrap_or_else(|| "world".to_owned());
+//!     println!("{}", block_on(app.greet(name)).unwrap());
 //! }
 //! ```
 //!
-//! A daemon started this way writes its output beside its socket — see
-//! `client::daemon_log_path` — because there is no terminal left to read it from. By default it
-//! runs until it is asked to stop; `server::Server::exit_when_empty` is what makes it leave once
-//! its sessions are gone, which is usually what a client-started daemon wants.
+//! [`Application`] performs no I/O when created. Its first method call dials the daemon, starts
+//! one by re-executing the current binary if nothing is listening, and completes the handshake.
+//! Clones share the same lazy link; a link that dies fails in-flight calls with a disconnected
+//! error and is re-established before the next call.
 //!
-//! # Example
+//! # Capabilities
 //!
-//! cotter supplies the two halves and the endpoint between them; the application supplies one
-//! schema and one capability. `examples/counter` is the compiling version of this sketch.
+//! RPC methods return `Result<T, E>` where `E: cotter::rpc::Error`. Parameters and results are
+//! ordinary Rust values; a capability is a [`Cap<T>`](rpc::Cap) field carrying a handle for
+//! another object exported by the peer. A root method can return a session capability, and the
+//! client can call it through the same connection:
 //!
-//! ```text
-//! // Server: cotter owns the socket, the session registry and shutdown.
-//! let listener = cotter::local::bind(&address)?;
-//! cotter::server::Server::new(|sessions| MyApp::capability(sessions))
-//!     .serve_with_signals(listener)?;
+//! - Encoding a local capability exports it and grants the peer a reference; dropping the last
+//!   reference sends a best-effort `Release`, and the server drops the object.
+//! - A capability received from the peer can be called, but encoding it back is refused with
+//!   `ReExportUnsupported`; there is no promise pipelining in this version.
+//! - Dropping a call cancels its handler unless the method is marked `#[detached]`.
 //!
-//! // Client: one callback per unit of work; capabilities never leave cotter's thread.
-//! let client = cotter::client::Client::connect(&address)?;
-//! let value = client.call(|backplane| async move {
-//!     let app: app_capnp::Client = backplane.app().await?;
-//!     let mut request = app.bump_request();
-//!     request.get().set_by(1);
-//!     Ok::<_, cotter::capnp::Error>(request.send().promise.await?.get()?.get_value())
-//! })??;
-//! ```
+//! Applications that want sessions implement them on top of capabilities: an id map, attachment
+//! objects with generation guards, an application-defined takeover policy, a sweep, and a
+//! tracked keepalive task. Sessions are a pattern, not a framework concept.
 //!
-//! # Composition
+//! # One executable
 //!
-//! cotter never sees an application's protocol. The application defines its own `.capnp` schema,
-//! builds its root capability from `server::Sessions`, and its clients recover that capability
-//! through `client::AppCapability` cast to their own generated type. `capnp` and `capnp_rpc`
-//! are re-exported so an application's `impl` blocks use exactly the versions cotter was built
-//! against.
+//! [`Application::new`] must be the first thing `main` does, before argument parsing. When another
+//! invocation starts the daemon, it re-executes the same binary with the
+//! [`DAEMON_ENV_VAR`] environment variable carrying the address; the daemon runs on its own
+//! thread and runtime, serves until its work is done, and exits the process. Later invocations
+//! find it already running. The daemon's output goes to [`daemon_log_path`], beside the socket.
+//!
+//! The daemon marker is inherited by subprocesses the application spawns. If an application
+//! launches another cotter client from a handler, remove `COTTER_DAEMON` from that child with
+//! `Command::env_remove(cotter::DAEMON_ENV_VAR)`.
+//!
+//! Work is open client connections plus tasks spawned through [`StartContext::spawn`]. The
+//! daemon exits when that set becomes empty after at least one connection has been served, and
+//! exits an unserved daemon after a short startup grace. An application that should retain state
+//! between invocations holds a tracked task open until [`StartContext::shutdown`] or a signal
+//! asks the daemon to stop.
+//!
+//! # Errors and limits
+//!
+//! Framework failures and application errors cross the wire as a `Fault`: a custom error type
+//! carries one `#[cotter(protocol)]` variant holding `cotter::rpc::Fault`. Fault kinds cover
+//! cancellation, disconnection, unknown interface or method, decode/encode failures, internal
+//! failures, protocol violations, re-export refusal, and incompatible daemons. Per-connection
+//! budgets and deadlines are grouped in `cotter::rpc::Limits`; [`ApplicationConfig`] overrides
+//! the address, executable, spawn policy, start timeout, limits, and opt-in idle timeout.
+//!
+//! # Transports
+//!
+//! [`local`] picks Unix domain sockets or Windows named pipes for the current target. The
+//! transport traits live in `cotter-transport` over `futures::io`, so the runtime stays above
+//! them; `cotter-transport-unix` and `cotter-transport-named-pipe` hold the platform
+//! implementations.
 
-pub use capnp;
-#[cfg(any(feature = "client", feature = "server"))]
-pub use capnp_rpc;
-pub use cotter_core::{DAEMON_FLAG, SessionId, daemon_requested};
 pub use cotter_derive::application;
+pub use cotter_rpc::capnp;
 pub use cotter_transport::{Address, AddressError, Connector, Listener, PipeName, UnixSocketPath};
 
 mod app;
@@ -120,45 +153,20 @@ pub use cotter_rpc::rpc;
 /// Runtime paths used by generated code. Not a stable API.
 #[doc(hidden)]
 pub mod __private {
-	pub use cotter_codec;
-}
-
-/// cotter's wire surface: session lifecycle, and nothing about an application's messages.
-pub use cotter_proto::cotter_capnp as proto;
-
-/// The connected handle half of the framework.
-#[cfg(feature = "client")]
-pub mod client {
-	pub use cotter_client::{AppCapability, AutoStart, Client, ClientError, Origin, daemon_log_path};
-}
-
-/// The daemon half of the framework.
-#[cfg(feature = "server")]
-pub mod server {
-	pub use cotter_server::{
-		Cancellation, CancellationSource, ExclusiveError, RunningServer, Server, Sessions,
-		spawn_detached,
-	};
+	pub use cotter_rpc::__private::cotter_codec;
 }
 
 /// The local transport for the current target: Unix sockets, or named pipes on Windows.
 pub mod local {
 	pub use cotter_transport_local::{
-		Listener as LocalListener, bind, connect, daemon_address, default_address, parse_address,
+		Listener as LocalListener, bind, connect, default_address, parse_address,
 	};
 }
 
 /// The imports a typical application needs.
 pub mod prelude {
-	pub use crate::{Address, SessionId};
-
 	pub use crate::{
-		Application, ApplicationConfig, ApplicationLifecycle, ApplicationRpc, ConnectionContext,
-		ConnectionId, SpawnPolicy, StartContext, block_on, rpc,
+		Address, Application, ApplicationConfig, ApplicationLifecycle, ApplicationRpc,
+		ConnectionContext, ConnectionId, SpawnPolicy, StartContext, block_on, rpc,
 	};
-
-	#[cfg(feature = "client")]
-	pub use crate::client::{AppCapability, Client};
-	#[cfg(feature = "server")]
-	pub use crate::server::{Server, Sessions};
 }

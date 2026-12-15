@@ -30,8 +30,7 @@ pub fn default_address(app: &str) -> io::Result<Address> {
 	}
 }
 
-/// Parses an address as it was written on the command line, usually by a client that started a
-/// daemon and told it which endpoint to serve.
+/// Parses an address as written in configuration, such as the daemon entry environment variable.
 pub fn parse_address(text: &str) -> io::Result<Address> {
 	#[cfg(unix)]
 	{
@@ -46,37 +45,4 @@ pub fn parse_address(text: &str) -> io::Result<Address> {
 			.map(Address::from)
 			.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 	}
-}
-
-/// The address a client passed when it started this process as a daemon, if it started it at all.
-///
-/// This is the receiving half of [`AutoStart`](https://docs.rs/cotter-client): an application that
-/// ships one executable checks [`daemon_requested`](https://docs.rs/cotter-core) in `main`, and
-/// serves the address this returns. The flag and its argument are cotter's contract, so no
-/// application invents a hidden subcommand of its own.
-///
-/// `Some(Err(..))` means the flag was present but the address after it was missing or unusable.
-pub fn daemon_address() -> Option<io::Result<Address>> {
-	let mut arguments = std::env::args_os().skip(1);
-	while let Some(argument) = arguments.next() {
-		if argument == cotter_core::DAEMON_FLAG {
-			return Some(
-				arguments
-					.next()
-					.ok_or_else(|| {
-						io::Error::new(
-							io::ErrorKind::InvalidInput,
-							"the daemon flag was not followed by an address",
-						)
-					})
-					.and_then(|raw| {
-						raw.into_string().map_err(|_| {
-							io::Error::new(io::ErrorKind::InvalidInput, "the daemon address is not valid UTF-8")
-						})
-					})
-					.and_then(|text| parse_address(&text)),
-			);
-		}
-	}
-	None
 }

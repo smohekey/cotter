@@ -1,63 +1,244 @@
-//! A worked example of a `cotter` consumer.
+//! The `counter` example: an application-owned session pattern on cotter capabilities.
 //!
-//! It has its own schema (`counter.capnp`), its own capability, and its own state; cotter supplies
-//! the socket, the session registry, the dispatch helpers, and the graceful shutdown. The only
-//! places the two meet are [`cotter::server::Sessions`] on the server side and
-//! [`cotter::client::AppCapability`] on the client side.
+//! cotter has no session concept of its own. This application builds one from ordinary
+//! capabilities: a root `create` mints a session capability, `attach` returns an existing one,
+//! an id map holds the counters and attachment generations, takeover is release-then-attach,
+//! dropping the capability (or calling `detach`) ends the attachment, and a tracked keepalive
+//! task holds the daemon open between one-shot CLI invocations.
+//!
+//! The `counter` binary honors an optional `COTTER_COUNTER_ADDRESS` environment variable so the
+//! demo can be pointed at an isolated endpoint (the CLI tests use it); otherwise it uses the
+//! default address derived from the package name.
 
-use std::{error::Error, time::Duration};
+use std::{
+	collections::HashMap,
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicU64, Ordering},
+	},
+	time::{Duration, Instant},
+};
 
-use cotter::Address;
-use cotter::client::{AppCapability, Client};
-use cotter::server::Server;
+use cotter::rpc::{Cap, Fault, Object, rpc};
+use cotter::{ApplicationLifecycle, StartContext};
 
-pub mod counter_capnp;
+/// The optional environment variable that overrides the counter example's address.
+pub const ADDRESS_ENV: &str = "COTTER_COUNTER_ADDRESS";
 
-mod app;
-
-pub use self::app::CounterApp;
-
-/// Runs a server on `address` until the process is asked to terminate, or until it has no sessions
-/// left.
-pub fn serve(address: &Address) -> Result<(), Box<dyn Error>> {
-	let listener = cotter::local::bind(address)?;
-	Server::new(CounterApp::capability)
-		// A demo daemon should not outlive its usefulness: sessions are forgotten after ten idle
-		// minutes, and the process exits once there are none left.
-		.idle_timeout(Duration::from_secs(600))
-		.exit_when_empty()
-		.serve_with_signals(listener)?;
-	Ok(())
+#[derive(Debug, PartialEq, Eq, cotter::rpc::Error)]
+pub enum CounterError {
+	UnknownSession(u64),
+	Busy(u64),
+	Stale(u64),
+	Detached(u64),
+	#[cotter(protocol)]
+	Protocol(Fault),
 }
 
-/// Attaches to a fresh session and returns its id.
-pub fn attach(client: &Client) -> Result<u64, Box<dyn Error>> {
-	Ok(client.call(|backplane| async move {
-		let mut request = backplane.attach_request();
-		request.get().set_id(0);
-		let response = request.send().promise.await?;
-		let session = response.get()?.get_session()?;
-		Ok::<_, capnp::Error>(session.id_request().send().promise.await?.get()?.get_id())
-	})??)
+#[rpc]
+pub trait CounterRoot {
+	/// Creates a new session with a fresh counter and returns its session capability.
+	async fn create(&self) -> Result<Cap<SessionClient>, CounterError>;
+
+	/// Attaches to an existing session. `takeover` displaces the current attachment, while
+	/// `false` refuses when one is already attached.
+	async fn attach(&self, session: u64, takeover: bool) -> Result<Cap<SessionClient>, CounterError>;
+
+	/// Removes detached sessions idle for at least `idle_millis`; returns the number removed.
+	async fn sweep(&self, idle_millis: u64) -> Result<u64, CounterError>;
+
+	/// Lists the known session ids in ascending order.
+	async fn list(&self) -> Result<Vec<u64>, CounterError>;
+
+	/// Asks the daemon to stop after draining this call.
+	async fn stop(&self) -> Result<(), CounterError>;
 }
 
-/// Adds `by` to the counter the application keeps for `session`, returning the new value.
-pub fn bump(client: &Client, session: u64, by: u32) -> Result<u64, Box<dyn Error>> {
-	Ok(client.call(move |backplane| async move {
-		let app: counter_capnp::app::Client = backplane.app().await?;
-		let mut request = app.bump_request();
-		request.get().set_session_id(session);
-		request.get().set_by(by);
-		Ok::<_, capnp::Error>(request.send().promise.await?.get()?.get_value())
-	})??)
+#[rpc]
+pub trait Session {
+	async fn id(&self) -> Result<u64, CounterError>;
+	async fn bump(&self, by: u64) -> Result<u64, CounterError>;
+	async fn value(&self) -> Result<u64, CounterError>;
+	async fn detach(&self) -> Result<(), CounterError>;
 }
 
-/// Reads the counter for `session`.
-pub fn value(client: &Client, session: u64) -> Result<u64, Box<dyn Error>> {
-	Ok(client.call(move |backplane| async move {
-		let app: counter_capnp::app::Client = backplane.app().await?;
-		let mut request = app.value_request();
-		request.get().set_session_id(session);
-		Ok::<_, capnp::Error>(request.send().promise.await?.get()?.get_value())
-	})??)
+struct SessionState {
+	counter: u64,
+	generation: u64,
+	attached: bool,
+	detached_at: Option<Instant>,
+}
+
+struct CounterState {
+	sessions: Mutex<HashMap<u64, SessionState>>,
+	next_id: AtomicU64,
+}
+
+impl CounterState {
+	fn new() -> Self {
+		Self {
+			sessions: Mutex::new(HashMap::new()),
+			next_id: AtomicU64::new(0),
+		}
+	}
+}
+
+pub struct CounterApp {
+	state: Arc<CounterState>,
+	context: StartContext,
+}
+
+struct SessionHandle {
+	state: Arc<CounterState>,
+	id: u64,
+	generation: u64,
+}
+
+impl SessionHandle {
+	fn with_current<T>(
+		&self,
+		action: impl FnOnce(&mut SessionState) -> Result<T, CounterError>,
+	) -> Result<T, CounterError> {
+		let mut sessions = self.state.sessions.lock().unwrap();
+		let Some(state) = sessions.get_mut(&self.id) else {
+			return Err(CounterError::UnknownSession(self.id));
+		};
+		if state.generation != self.generation {
+			return Err(CounterError::Stale(self.id));
+		}
+		if !state.attached {
+			return Err(CounterError::Detached(self.id));
+		}
+		action(state)
+	}
+}
+
+impl Session for SessionHandle {
+	async fn id(&self) -> Result<u64, CounterError> {
+		Ok(self.id)
+	}
+
+	async fn bump(&self, by: u64) -> Result<u64, CounterError> {
+		self.with_current(|state| {
+			state.counter = state.counter.saturating_add(by);
+			Ok(state.counter)
+		})
+	}
+
+	async fn value(&self) -> Result<u64, CounterError> {
+		self.with_current(|state| Ok(state.counter))
+	}
+
+	async fn detach(&self) -> Result<(), CounterError> {
+		let mut sessions = self.state.sessions.lock().unwrap();
+		let Some(state) = sessions.get_mut(&self.id) else {
+			return Err(CounterError::UnknownSession(self.id));
+		};
+		if state.generation != self.generation {
+			return Err(CounterError::Stale(self.id));
+		}
+		if state.attached {
+			state.attached = false;
+			state.detached_at = Some(Instant::now());
+		}
+		Ok(())
+	}
+}
+
+impl Drop for SessionHandle {
+	fn drop(&mut self) {
+		let Ok(mut sessions) = self.state.sessions.lock() else {
+			return;
+		};
+		let Some(state) = sessions.get_mut(&self.id) else {
+			return;
+		};
+		if state.generation == self.generation && state.attached {
+			state.attached = false;
+			state.detached_at = Some(Instant::now());
+		}
+	}
+}
+
+impl CounterApp {
+	fn session_capability(&self, id: u64, generation: u64) -> Cap<SessionClient> {
+		let handle = SessionHandle {
+			state: self.state.clone(),
+			id,
+			generation,
+		};
+		Cap::local(Arc::new(Object::new().implements_session(handle)))
+	}
+}
+
+impl CounterRoot for CounterApp {
+	async fn create(&self) -> Result<Cap<SessionClient>, CounterError> {
+		let id = self.state.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+		let mut sessions = self.state.sessions.lock().unwrap();
+		sessions.insert(
+			id,
+			SessionState {
+				counter: 0,
+				generation: 1,
+				attached: true,
+				detached_at: None,
+			},
+		);
+		Ok(self.session_capability(id, 1))
+	}
+
+	async fn attach(&self, session: u64, takeover: bool) -> Result<Cap<SessionClient>, CounterError> {
+		let generation = {
+			let mut sessions = self.state.sessions.lock().unwrap();
+			let Some(state) = sessions.get_mut(&session) else {
+				return Err(CounterError::UnknownSession(session));
+			};
+			if state.attached && !takeover {
+				return Err(CounterError::Busy(session));
+			}
+			state.generation += 1;
+			state.attached = true;
+			state.detached_at = None;
+			state.generation
+		};
+		Ok(self.session_capability(session, generation))
+	}
+
+	async fn sweep(&self, idle_millis: u64) -> Result<u64, CounterError> {
+		let idle = Duration::from_millis(idle_millis);
+		let mut sessions = self.state.sessions.lock().unwrap();
+		let before = sessions.len();
+		sessions
+			.retain(|_, state| !state.detached_at.is_some_and(|detached| detached.elapsed() >= idle));
+		Ok((before - sessions.len()) as u64)
+	}
+
+	async fn list(&self) -> Result<Vec<u64>, CounterError> {
+		let sessions = self.state.sessions.lock().unwrap();
+		let mut ids: Vec<u64> = sessions.keys().copied().collect();
+		ids.sort_unstable();
+		Ok(ids)
+	}
+
+	async fn stop(&self) -> Result<(), CounterError> {
+		self.context.shutdown();
+		Ok(())
+	}
+}
+
+#[cotter::application(rpc = crate::CounterRoot)]
+impl ApplicationLifecycle for CounterApp {
+	type Error = CounterError;
+
+	async fn start(ctx: &StartContext) -> Result<Self, Self::Error> {
+		// Tracked work keeps the daemon (and the counters) alive between one-shot invocations.
+		let cancellation = ctx.cancellation_token().clone();
+		ctx.spawn(async move {
+			cancellation.cancelled().await;
+		});
+		Ok(Self {
+			state: Arc::new(CounterState::new()),
+			context: ctx.clone(),
+		})
+	}
 }

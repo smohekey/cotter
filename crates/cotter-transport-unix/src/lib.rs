@@ -5,8 +5,8 @@
 //! Binds a listener under the address's single-instance lock, dials a listener, and cleans up
 //! after a previous server that died without unlinking its socket.
 //!
-//! Connections are handed over as `futures_io` streams, which is what the transport trait and
-//! `capnp-rpc` consume, so nothing above this crate names a tokio IO type.
+//! Connections are handed over as `futures_io` streams, which is what the transport trait
+//! consumes, so nothing above this crate names a tokio IO type.
 
 use std::{
 	fs::File,

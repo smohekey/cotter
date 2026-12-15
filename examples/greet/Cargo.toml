@@ -1,0 +1,16 @@
+[package]
+name = "cotter-example-greet"
+description = "Minimal one-shot cotter application: one root trait, one binary, no daemon left behind"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "greet"
+path = "src/main.rs"
+
+[dependencies]
+cotter.workspace = true
