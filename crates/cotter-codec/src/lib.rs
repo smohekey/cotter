@@ -38,7 +38,7 @@
 //! scope: the context can withdraw what it granted when a message fails to encode.
 //!
 //! Not here yet: nested lists (`Vec<Vec<T>>`), because `capnp`'s public `ListReader` does not expose
-//! pointer-list elements; and schema-text constants, which are emitted with the trait derive.
+//! pointer-list elements; and schema-text constants, which are deferred beyond 0.2.0.
 //! `List(UInt8)` is not expressible, because `Vec<u8>` is `Data`. Decoding always produces owned
 //! values. The derived `Introspect` implementation is a placeholder required by `capnp`'s list
 //! machinery; dynamic reflection is not supported.

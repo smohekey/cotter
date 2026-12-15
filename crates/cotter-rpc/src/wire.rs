@@ -14,7 +14,7 @@ pub const MAGIC: &[u8; 8] = b"COTTERP2";
 pub const ENVELOPE_VERSION: u16 = 1;
 /// No flags are defined yet.
 pub const FLAGS: u16 = 0;
-/// A hard safety cap on one frame. Full resource limits arrive with the wire hardening.
+/// The default maximum size of one encoded frame, also used by [`crate::Limits`].
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
 #[derive(Capnp, Clone, Debug, PartialEq)]
