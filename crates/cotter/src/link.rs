@@ -134,7 +134,14 @@ impl<A: ApplicationRpc> LazyLink<A> {
 			)
 			.stderr(log_file);
 		detach(&mut command);
-		let child = command.spawn().map_err(|error| {
+		// On Windows, inherited standard handles can still have the inherit flag set. A detached
+		// daemon holding the caller's stdout/stderr pipe keeps that pipe open for its whole
+		// lifetime, hanging any parent that reads the pipe to EOF (such as `Command::output`).
+		let spawned = {
+			let _guard = stdio_inheritance::suspend();
+			command.spawn()
+		};
+		let child = spawned.map_err(|error| {
 			Fault::disconnected(format!("could not start the daemon {executable:?}: {error}"))
 		})?;
 		let mut child = SpawnedChild::new(child);
@@ -307,6 +314,72 @@ fn reap(mut child: Child) {
 	std::thread::spawn(move || {
 		let _ = child.wait();
 	});
+}
+
+#[cfg(not(windows))]
+mod stdio_inheritance {
+	pub(super) struct Guard;
+
+	pub(super) fn suspend() -> Guard {
+		Guard
+	}
+}
+
+#[cfg(windows)]
+mod stdio_inheritance {
+	use std::ffi::c_void;
+
+	const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+	const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5;
+	const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4;
+	const HANDLE_FLAG_INHERIT: u32 = 0x1;
+
+	#[link(name = "kernel32")]
+	unsafe extern "system" {
+		fn GetStdHandle(nstdhandle: u32) -> *mut c_void;
+		fn GetHandleInformation(hobject: *mut c_void, lpdwflags: *mut u32) -> i32;
+		fn SetHandleInformation(hobject: *mut c_void, dwmask: u32, dwflags: u32) -> i32;
+	}
+
+	/// Temporarily clears the inherit flag on the current standard handles.
+	pub(super) struct Guard {
+		handles: Vec<*mut c_void>,
+	}
+
+	pub(super) fn suspend() -> Guard {
+		let mut handles = Vec::new();
+		for id in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+			// SAFETY: The handle values come from the current process's standard handles, are
+			// checked for null/invalid, and the flag is restored when this guard is dropped.
+			unsafe {
+				let handle = GetStdHandle(id);
+				if handle.is_null() || handle as isize == -1 {
+					continue;
+				}
+				let mut flags = 0u32;
+				if GetHandleInformation(handle, &mut flags) != 0
+					&& flags & HANDLE_FLAG_INHERIT != 0
+					&& SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) != 0
+				{
+					handles.push(handle);
+				}
+			}
+		}
+		Guard {
+			handles,
+		}
+	}
+
+	impl Drop for Guard {
+		fn drop(&mut self) {
+			for handle in self.handles.drain(..) {
+				// SAFETY: `handle` was a valid standard handle whose inherit flag we cleared.
+				unsafe {
+					let _ = SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+				}
+			}
+		}
+	}
 }
 
 #[cfg(unix)]
