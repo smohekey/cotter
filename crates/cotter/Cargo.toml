@@ -1,6 +1,6 @@
 [package]
 name = "cotter"
-description = "Framework for terminal applications split into a long-lived local server and attachable CLI or TUI clients"
+description = "Framework for terminal applications split into a long-lived local daemon and attachable CLI or TUI clients"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,25 +8,16 @@ license.workspace = true
 readme = "../../README.md"
 repository.workspace = true
 
-# docs.rs builds with default features, and this crate has none: build both halves so the rendered
-# docs contain the API the crate exists to provide.
-[package.metadata.docs.rs]
-all-features = true
-
-[features]
-default = []
-# The connected handle: dial, call through the application's capability, attach and reattach.
-client = ["dep:cotter-client", "dep:cotter-transport-local", "dep:capnp-rpc"]
-# The daemon half: listener, session registry, dispatch helpers, graceful shutdown.
-server = ["dep:cotter-server", "dep:cotter-transport-local", "dep:capnp-rpc"]
-
 [dependencies]
-capnp.workspace = true
-capnp-rpc = { workspace = true, optional = true }
-cotter-core.workspace = true
-cotter-proto.workspace = true
+cotter-derive.workspace = true
+cotter-rpc.workspace = true
 cotter-transport.workspace = true
+cotter-transport-local.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
 
-cotter-client = { workspace = true, optional = true }
-cotter-server = { workspace = true, optional = true }
-cotter-transport-local = { workspace = true, optional = true }
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }

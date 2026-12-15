@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: wire ordinals must form a contiguous block: `b` has ordinal 2, but `a` (ordinal 0) does not end directly before it
+ --> tests/ui/struct_hole.rs:3:10
+  |
+3 | #[derive(Capnp)]
+  |          ^^^^^ evaluation of `_` failed here

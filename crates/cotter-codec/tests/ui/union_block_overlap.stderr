@@ -1,0 +1,5 @@
+error[E0080]: evaluation panicked: wire ordinals must form a contiguous block: `after` has ordinal 2, but `flag` (ordinal 1) does not end directly before it
+ --> tests/ui/union_block_overlap.rs:9:10
+  |
+9 | #[derive(Capnp)]
+  |          ^^^^^ evaluation of `_` failed here

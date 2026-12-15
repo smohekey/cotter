@@ -9,364 +9,244 @@
 
 <!-- cargo-rdme start -->
 
-A Rust framework for terminal applications that split into a long-lived local server and
-attachable clients.
+A Rust framework for terminal applications split into a long-lived local daemon and
+attachable CLI or TUI clients.
 
-A `cotter` application is a single codebase exposed in two roles. The server holds the state
-that matters — a board, a queue, a running job, a document — and owns the local socket or pipe
-clients reach it through. The clients are the CLI invocations and TUI sessions a user types
-into: they attach, exchange calls through the application's own capability, and may detach and
-reattach without ending what the server is holding.
+A cotter application is one codebase that runs in two roles. The daemon holds the state that
+matters — a counter, a board, a running job — and owns the local socket or named pipe clients
+reach it through. Each client invocation is a normal process that calls the application's root
+interface through `Application`; the daemon is started on demand and the same application
+code serves it.
 
-The name is the cotter pin: the small retaining pin that keeps a wheel on its axle, easy to
-overlook and the reason the attached part stays attached. The awkward failures in a local
-client/server application are rarely protocol errors — they are sockets left behind by a crashed
-server, a TUI that dies and takes a session with it, and a daemon nobody can find. Retention is
-the part of the problem worth naming after.
+The RPC layer is written in Rust, not in a `.capnp` schema. An application declares ordinary
+traits with `#[rpc]`, implements them on its state type, and cotter generates the wire
+structs, fingerprints, clients, and dispatch parts. Cap'n Proto is only the serialization
+format.
 
 ## Installing
 
 ```toml
 [dependencies]
-cotter = { version = "0.1.0-alpha.1", features = ["client", "server"] }
+cotter = "0.2.0-alpha.1"
 ```
 
-Enable only the half an application runs; a crate that only defines a schema needs neither,
-and generated bindings additionally depend on `capnp` itself.
+The facade is the only dependency an application needs. Applications that define their
+protocol in a separate library crate depend on `cotter` there too, so the generated code and
+the runtime agree on one set of crates.
 
-## Features
+## Shape
 
-Nothing is enabled by default; pick the halves an application actually runs.
-
-- `client` — `client::Client`, the callback API that owns the connection thread.
-- `server` — `server::Server`, the session registry, and the dispatch helpers.
-- `client` + `server` — the canonical case: one executable that serves when started as a daemon
-  and acts as a client otherwise. `Client::connect_or_start` starts that daemon on demand, so a
-  user never runs a `serve` command. `examples/counter` is built this way.
-
-The vocabulary — `SessionId`, `Address`, and `proto` — is always available, so a crate that
-only defines a schema can depend on `cotter` without either half.
-
-## One executable
-
-The server is not something a user starts. The first client invocation finds nothing listening,
-re-executes its own binary with `DAEMON_FLAG`, detached from the terminal, and waits for it to
-answer; later invocations find that daemon and use it. The binary's `main` therefore has two
-short branches, and neither is a subcommand anyone types:
+An application has a root `#[rpc]` trait, a service type that implements it, and an
+`ApplicationLifecycle` implementation bridged by `#[cotter::application]`:
 
 ```text
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if cotter::daemon_requested() {
-        let address = cotter::local::daemon_address()
-            .ok_or("the daemon flag was not followed by an address")??;
-        return serve(&address);
-    }
+use cotter::{Application, ApplicationLifecycle, StartContext, block_on};
+use cotter::rpc::{Fault, rpc};
 
-    let address = cotter::local::default_address("my-app")?;
-    let auto = cotter::client::AutoStart::current_executable()?;
-    let (client, _origin) = cotter::client::Client::connect_or_start(&address, &auto)?;
-    // ... the CLI or TUI proper, using `client`.
-    Ok(())
+#[derive(Debug, cotter::rpc::Error)]
+enum GreetError {
+    Empty,
+    #[cotter(protocol)]
+    Protocol(Fault),
+}
+
+#[rpc]
+trait Greet {
+    async fn greet(&self, name: String) -> Result<String, GreetError>;
+}
+
+struct GreetApp;
+
+impl Greet for GreetApp {
+    async fn greet(&self, name: String) -> Result<String, GreetError> {
+        if name.is_empty() {
+            return Err(GreetError::Empty);
+        }
+        Ok(format!("Hello, {name}!"))
+    }
+}
+
+#[cotter::application(rpc = crate::Greet)]
+impl ApplicationLifecycle for GreetApp {
+    type Error = GreetError;
+
+    async fn start(_ctx: &StartContext) -> Result<Self, GreetError> {
+        Ok(GreetApp)
+    }
+}
+
+fn main() {
+    // The ordering rule: create the application before parsing arguments. In the daemon
+    // child started by another invocation this serves and never returns.
+    let app = Application::<GreetApp>::new();
+    let name = std::env::args().nth(1).unwrap_or_else(|| "world".to_owned());
+    println!("{}", block_on(app.greet(name)).unwrap());
 }
 ```
 
-A daemon started this way writes its output beside its socket — see
-`client::daemon_log_path` — because there is no terminal left to read it from. By default it
-runs until it is asked to stop; `server::Server::exit_when_empty` is what makes it leave once
-its sessions are gone, which is usually what a client-started daemon wants.
+`Application` performs no I/O when created. Its first method call dials the daemon, starts
+one by re-executing the current binary if nothing is listening, and completes the handshake.
+Clones share the same lazy link; a link that dies fails in-flight calls with a disconnected
+error and is re-established before the next call.
 
-## Example
+## Capabilities
 
-cotter supplies the two halves and the endpoint between them; the application supplies one
-schema and one capability. `examples/counter` is the compiling version of this sketch.
+RPC methods return `Result<T, E>` where `E: cotter::rpc::Error`. Parameters and results are
+ordinary Rust values; a capability is a `Cap<T>` field carrying a handle for
+another object exported by the peer. A root method can return a session capability, and the
+client can call it through the same connection:
 
-```text
-// Server: cotter owns the socket, the session registry and shutdown.
-let listener = cotter::local::bind(&address)?;
-cotter::server::Server::new(|sessions| MyApp::capability(sessions))
-    .serve_with_signals(listener)?;
+- Encoding a local capability exports it and grants the peer a reference; dropping the last
+  reference sends a best-effort `Release`, and the server drops the object.
+- A capability received from the peer can be called, but encoding it back is refused with
+  `ReExportUnsupported`; there is no promise pipelining in this version.
+- Dropping a call cancels its handler unless the method is marked `#[detached]`.
 
-// Client: one callback per unit of work; capabilities never leave cotter's thread.
-let client = cotter::client::Client::connect(&address)?;
-let value = client.call(|backplane| async move {
-    let app: app_capnp::Client = backplane.app().await?;
-    let mut request = app.bump_request();
-    request.get().set_by(1);
-    Ok::<_, cotter::capnp::Error>(request.send().promise.await?.get()?.get_value())
-})??;
-```
+Applications that want sessions implement them on top of capabilities: an id map, attachment
+objects with generation guards, an application-defined takeover policy, a sweep, and a
+tracked keepalive task. Sessions are a pattern, not a framework concept.
 
-## Composition
+## One executable
 
-cotter never sees an application's protocol. The application defines its own `.capnp` schema,
-builds its root capability from `server::Sessions`, and its clients recover that capability
-through `client::AppCapability` cast to their own generated type. `capnp` and `capnp_rpc`
-are re-exported so an application's `impl` blocks use exactly the versions cotter was built
-against.
+`Application::new` must be the first thing `main` does, before argument parsing. When another
+invocation starts the daemon, it re-executes the same binary with the
+`DAEMON_ENV_VAR` environment variable carrying the address; the daemon runs on its own
+thread and runtime, serves until its work is done, and exits the process. Later invocations
+find it already running. The daemon's output goes to `daemon_log_path`, beside the socket.
+
+The daemon marker is inherited by subprocesses the application spawns. If an application
+launches another cotter client from a handler, remove `COTTER_DAEMON` from that child with
+`Command::env_remove(cotter::DAEMON_ENV_VAR)`.
+
+Work is open client connections plus tasks spawned through `StartContext::spawn`. The
+daemon exits when that set becomes empty after at least one connection has been served, and
+exits an unserved daemon after a short startup grace. An application that should retain state
+between invocations holds a tracked task open until `StartContext::shutdown` or a signal
+asks the daemon to stop.
+
+## Errors and limits
+
+Framework failures and application errors cross the wire as a `Fault`: a custom error type
+carries one `#[cotter(protocol)]` variant holding `cotter::rpc::Fault`. Fault kinds cover
+cancellation, disconnection, unknown interface or method, decode/encode failures, internal
+failures, protocol violations, re-export refusal, and incompatible daemons. Per-connection
+budgets and deadlines are grouped in `cotter::rpc::Limits`; `ApplicationConfig` overrides
+the address, executable, spawn policy, start timeout, limits, and opt-in idle timeout.
+
+## Transports
+
+`local` picks Unix domain sockets or Windows named pipes for the current target. The
+transport traits live in `cotter-transport` over `futures::io`, so the runtime stays above
+them; `cotter-transport-unix` and `cotter-transport-named-pipe` hold the platform
+implementations.
 
 <!-- cargo-rdme end -->
 
 ## Status
 
-`0.1.0-alpha.1` is published: the facade and the eight crates it depends on are on crates.io, each
-with a docs.rs page. The alpha reserves the names and is usable; it does not promise a stable API.
+`0.2.0-alpha.1` is the RPC v2 rewrite. Cap'n Proto is still the layout and serialization format, but
+cotter no longer uses `capnp-rpc`: the protocol state machine, structural RPC layer, and
+application runtime are written in Rust. Applications declare their protocol as ordinary traits
+and never author a `.capnp` schema or run the Cap'n Proto compiler.
 
-What works, on Unix and Windows alike:
+This is a breaking release. See [MIGRATION.md](MIGRATION.md) for the map from the legacy schema,
+`AppCapability`, `Sessions`, `Client`, and `Server` APIs to the new traits, `Cap`,
+`ApplicationLifecycle`, and `Application`. The old `cotter-proto`, `cotter-core`,
+`cotter-client`, and `cotter-server` crates are removed.
 
-- one executable per application: a client starts the daemon itself, detached from the terminal,
-  and `Server::exit_when_empty` lets it leave once its sessions are gone;
-- one attachment per session, with `detach`, reattach, and a generation-guarded release;
-- the application's own capability through `backplane.app()`, and `Sessions` for takeover;
-- dispatch helpers: `spawn_detached`, `Cancellation`, and `Sessions::exclusive`;
-- graceful shutdown with lifecycle notices, and an opt-in idle sweep;
-- single-instance locking, a private socket directory, and stale-socket cleanup.
-
-CI runs the suite on Linux, macOS and Windows — the Windows job is what executes the named-pipe
-transport. Not in this alpha: client reconnect after a server restart, and an in-memory transport
-for tests.
-
-The reasoning behind each design choice is in [Decisions](#decisions); what changed is in
-[CHANGELOG.md](CHANGELOG.md).
+The workspace passes on Linux, macOS, and Windows. The Windows job is what runs the named-pipe
+transport, because the examples and runtime tests exercise `cotter-transport-local` without
+platform `cfg`s.
 
 ## Workspace layout
 
 | Crate | Path | Role |
 | --- | --- | --- |
-| `cotter` | `crates/cotter` | Facade. One dependency, `client`/`server` features, `capnp` re-exported. |
-| `cotter-core` | `crates/cotter-core` | Session identity only, runtime- and codec-agnostic. |
-| `cotter-proto` | `crates/cotter-proto` | cotter's schema and its committed Cap'n Proto bindings; session lifecycle only. |
-| `cotter-transport` | `crates/cotter-transport` | `Address`, and the `Listener`/`Connector` traits over `futures::io`. No platform. |
+| `cotter` | `crates/cotter` | Facade: `Application`, lifecycle, lazy link, daemon spawn/entry, `block_on`, transport re-exports, RPC re-exports. |
+| `cotter-derive` | `crates/cotter-derive` | `#[cotter::application(rpc = crate::Root)]` bridge. |
+| `cotter-rpc` | `crates/cotter-rpc` | Wire envelope, handshake, framing, capability tables, `Limits`, proxies and dispatch, error boundary. |
+| `cotter-rpc-derive` | `crates/cotter-rpc-derive` | `#[rpc]` trait rewrite, clients, dispatch parts, fingerprints, `#[derive(Error)]`. |
+| `cotter-codec` | `crates/cotter-codec` | Cap'n Proto layout and encoding for plain Rust types, fingerprints, capability encode/decode context. |
+| `cotter-codec-derive` | `crates/cotter-codec-derive` | `#[derive(Capnp)]`. |
+| `cotter-transport` | `crates/cotter-transport` | `Address`, and the runtime-neutral `Listener`/`Connector` traits over `futures::io`. |
 | `cotter-transport-unix` | `crates/cotter-transport-unix` | Unix domain sockets: bind under a `.lock` file, dial, default address, `0600`. |
 | `cotter-transport-named-pipe` | `crates/cotter-transport-named-pipe` | Windows named pipes: name claimed on first accept, one instance per client. |
-| `cotter-transport-local` | `crates/cotter-transport-local` | Re-exports the platform transport, so nothing above names a socket or a `cfg`. |
-| `cotter-server` | `crates/cotter-server` | Listener, session registry, session lifetime, shutdown. |
-| `cotter-client` | `crates/cotter-client` | Shared connected handle: dial, call, attach, reattach. |
-| `cotter-tests` | `crates/cotter-tests` | Integration tests that need both halves. `publish = false`. |
+| `cotter-transport-local` | `crates/cotter-transport-local` | Re-exports the platform transport and default address helpers. |
+| `cotter-app-probe` | `crates/cotter-app-probe` | Process-level runtime tests (`publish = false`). |
 
-`xtask/` is a workspace member that is not part of the library: it regenerates the Cap'n Proto
-bindings and therefore needs the C++ `capnp` compiler. Nothing else does.
+`fuzz/` is a separate, workspace-excluded cargo-fuzz project with `decode_envelope` and
+`decode_fault` targets; normal CI uses the `proptest` suites in `cotter-codec` and `cotter-rpc`.
+The shared local-transport conformance suite runs against Unix sockets and Windows named pipes.
 
-`examples/counter/` is a worked consumer: its own `counter.capnp`, its own capability, its own
-state. It shows the two places a consumer meets the framework — `Sessions` on the server side,
-`AppCapability` on the client side — and doubles as a runnable demo:
+The examples are the end-to-end applications:
+
+- `examples/greet/` — the minimal one-shot application: one root trait, `Application::new()`,
+  `Deref`, `block_on`, and no daemon left behind. Run it with
+  `cargo run -p cotter-example-greet -- cotter`.
+- `examples/counter/` — the application-owned session pattern: create/attach/detach, session
+  capabilities, generation guards, takeover, sweep, and a tracked keepalive task. Try:
 
 ```sh
-cargo run -p cotter-example-counter -- serve
-cargo run -p cotter-example-counter -- bump 0 2    # mints session 1, prints "session 1: 2"
-cargo run -p cotter-example-counter -- bump 1 3    # prints "session 1: 5"
+cargo run -p cotter-example-counter -- attach
+cargo run -p cotter-example-counter -- bump 1 --by 2
 cargo run -p cotter-example-counter -- value 1
+cargo run -p cotter-example-counter -- detach 1
+cargo run -p cotter-example-counter -- sweep --idle-ms 0
+cargo run -p cotter-example-counter -- stop
 ```
 
-Front-ends (`cotter-cli`, `cotter-tui`) join them in `crates/` when they exist. Rendering and
-command parsing live there, never in the shared client crate.
+The counter example also honors `COTTER_COUNTER_ADDRESS` to point the demo at a non-default
+endpoint (the CLI tests use it to isolate their daemon).
 
-Transport is split one level further. `cotter-transport` holds `Address` and the
-`Listener`/`Connector` traits, expressed over `futures::io` so the runtime stays above them.
-`cotter-transport-unix` and `cotter-transport-named-pipe` implement those traits — each crate is
-empty and dependency-free off its own platform — and `cotter-transport-local` re-exports whichever
-one this target has, so servers and clients never name a socket, a pipe, or a `cfg`.
+The `.capnp` fixtures used by the codec differential tests remain committed as generated Rust
+bindings under `crates/cotter-codec/tests/fixture/`; no `.capnp` sources or C++ compiler are
+needed to build the workspace.
 
 ## Decisions
 
-- **Wire format and RPC: Cap'n Proto.** `cotter-proto` holds cotter's schema and its committed
-  bindings; `capnp-rpc` supplies the protocol state machine, framing, and capability table. Its
-  level-1 feature set — a trusted peer, no cryptographic security layer — is exactly what a local
-  socket guarded by filesystem permissions wants. A spike (`spike/capnp-rpc`, investigation
-  material, not project source) demonstrated the three properties that motivated the choice:
-  sessions as capabilities, detach and reattach across connections, and server push through a
-  capability the client supplies.
-- **Protocol: composition, application-owned schemas.** cotter ships one small schema
-  (`backplane`, `session`, `lifecycle-sink`, `detach-reason`) describing session lifecycle and
-  nothing about application messages. An application defines its own schema and hands cotter its
-  root capability through the untyped `capability` field of `backplane.app()`. The type parameter
-  that recovers the typing lives in **cotter's Rust API**, not in the schema: `backplane.app::<App>()`
-  casts once inside cotter, so
-  application code writes no cast, generated types stay unparameterised, and non-Rust
-  implementations do not have to instantiate a generic. Schema generics were evaluated and work,
-  but they put `Client<App::Owned>` into every caller's signatures. No schema inheritance (Cap'n
-  Proto has none) and no derive macro: the generated API stays idiomatic Cap'n Proto, and an
-  application's protocol stays describable in another language.
-- **Runtime: capnp-rpc on one thread.** `RpcSystem` is `!Send` (everything in it is `Rc`-based), so
-  a thread per connection does not compile; one `LocalSet` drives every connection and the session
-  registry lives beside it. That is acceptable for a local control socket. cotter hosts the reactor
-  on its own thread, so an embedding application never has to run a `LocalSet` or know about one.
-- **One attachment per session; sessions outlive clients.** `attach` refuses while a session is
-  already attached. An attachment ends when the client drops its session capability — `capnp-rpc`
-  reports the release, the server drops the handle, and the attachment is gone — or when the
-  connection closes, or when `detach` says so. Because an attachment cannot outlive the entity that
-  holds the capability, and a capability cannot leave the client's thread, a client holds a session
-  for exactly the scope it obtained it in. Several simultaneous views of one session — a second TUI
-  pane, a watcher — are a higher-layer concern the application builds on its own capability, not
-  something the framework multiplexes.
-- **Takeover is application policy; ending an attachment is a framework mechanism.** cotter never
-  displaces an incumbent on its own. Instead the application's capability builder receives a
-  `Sessions` handle whose `release` ends a session's attachment, so an application implements
-  takeover as release-then-attach and decides when that is acceptable. The handle is a Rust API,
-  deliberately not a wire method: a `kill(id)` on the backplane would let any client end any
-  session. Attachments carry a generation, so a released client's handle can never end or disturb
-  the attachment that replaced it.
-- **Client API: a callback, not a handle.** `capnp-rpc`'s `RpcSystem` is `!Send` and so is every
-  capability in it, so a capability cannot cross to the caller's thread. `cotter-client` therefore
-  runs its own thread and takes closures: `client.call(|backplane| async { … })` executes on that
-  thread with the bootstrap capability in hand, and returns only a `Send` result. Applications
-  never start a reactor or see a capability escape a thread; the cost is that their work runs on
-  cotter's thread, and a session is held for the scope of the closure that attached to it.
-- **Dispatch detachment is a helper, not a proxy.** cotter cannot intercept calls into an
-  application's own capability — it hands that capability to the client and never sees the calls —
-  so it cannot wrap arbitrary handlers. Instead it exports `spawn_detached`, which runs a handler as
-  its own task so a dropped call cannot tear the work in half, and `Cancellation`, whose signal an
-  attachment fires when it ends. `Sessions::cancellation` hands that signal to a handler that knows
-  its session, so the work can stop deliberately rather than be dropped by surprise. An application
-  that uses the helpers gets correct-by-default, cancellable-deliberately handlers; one that does
-  not inherits `capnp-rpc`'s cancel-on-disconnect behaviour, which the spike showed drops a handler
-  mid-`await`. `Sessions::exclusive` bundles the three properties into one call: it takes the
-  session's turn *inside* the spawned task, so handlers for one session cannot interleave, a dropped
-  call cannot tear the work, and a dropped call cannot release the turn early.
-- **Naming is the application's.** cotter addresses sessions by the id it assigns and keeps no
-  name registry; an application that wants `attach("work")` resolves the name through its own root
-  capability. That is also why the application capability hangs off `backplane.app()` rather than
-  off `attach`: the entry point has to exist before any session id is known. cotter guarantees only
-  that an id stays stable for the session's lifetime.
-- **Idle sweep is opt-in, off by default, and lives in the server.** Session lifetime is not the
-  transport's to decide: the whole premise is that a session outlives its connection, and a socket
-  has no notion that sessions exist. `cotter-server` can therefore sweep *detached* sessions after
-  a configured TTL, but only when the application asks for it. A sweep never touches an attached
-  session, so it can never surprise a live client, and it can never deliver a lifecycle notice
-  either — which is why `DetachReason` has no `reaped`.
-- **Lifecycle notices are cotter's, and limited to outcomes cotter decides.** The sink carries
-  `revoked` and `serverShutdown`: the two ways cotter can end an attachment while a client is still
-  there to hear about it. Anything about other clients, or about application events, is the
-  application's own capability calling back. A registration is scoped to one attachment rather than
-  to the session, so a client that reattaches registers a fresh sink and the server never has to
-  prune one left behind by a disconnection.
-- **Transport: traits, then one crate per platform, then a local alias.** `cotter-transport` holds
-  `Address` and the `Listener`/`Connector` traits over `futures::io`, so the runtime cannot leak
-  into them. `cotter-transport-unix` and `cotter-transport-named-pipe` implement them and are
-  tokio-bound; `cotter-transport-local` picks one by target. A transport impl yields connected
-  `futures::io` streams, which is already what `capnp-rpc` consumes, so no compat adaptor appears
-  above the transport.
-- **A server is connectable before `start` returns.** `Server::start` blocks until the listener has
-  prepared itself: on Unix that is already true after `bind`, and on Windows it is the moment the
-  first pipe instance exists. Without it, a client dialling a just-started server would race the
-  instance's creation.
-- **The two platforms solve single-instance differently, because the platforms differ.** Unix
-  binds under an advisory lock on `<socket>.lock` and chmods the socket `0600`. A named pipe has no
-  lock file: the first instance created owns the name, which *is* the exclusivity, and a pipe
-  instance serves exactly one client, so accepting prepares the successor before handing the
-  current instance over.
-- **Privacy differs, and the difference is documented rather than papered over.** Unix gives the
-  `0600`-in-`0700` guarantee above. A named pipe carries the default Windows security descriptor,
-  which lets other local users open it read-only — not the same promise. Remote clients are refused
-  on both (`PIPE_REJECT_REMOTE_CLIENTS` is set, and Unix sockets are local by construction).
-- **Discovery is boring and predictable.** `default_address` prefers `XDG_RUNTIME_DIR` and falls
-  back to the temporary directory, and puts the socket inside a per-application directory created
-  `0700`, so it is unreachable to other local users from the moment it exists; the `0600` chmod is
-  then belt-and-braces. Addresses are validated against the platform's socket path limit at
-  construction rather than at `bind`, and a server binds under an advisory lock on `<socket>.lock`,
-  so a second instance fails before it touches the socket. Stale socket files are removed on bind,
-  but a non-socket at the address is never deleted. A caller supplying their own path keeps the
-  brief post-bind window, since the directory is theirs to secure.
-- **A failed accept is retried, not fatal.** The accept loop backs off from 10 ms to 1 s and keeps
-  serving, because accept failures are client-level or resource-level events (fd pressure, a
-  Windows client that vanished mid-connect), and ending the process would drop every other session
-  with them. Shutdown stays responsive while the loop waits.
-- **Facade: one crate, halves opt-in.** `cotter` re-exports the vocabulary always, and the two
-  halves behind `client` and `server` features with neither on by default, so an application
-  declares exactly what it runs. It also re-exports `capnp` and `capnp-rpc`, because a consumer must
-  write `impl` blocks against the same versions cotter was built with. One thing it cannot hide:
-  generated bindings refer to `::capnp::…` absolutely, so any crate owning a schema depends on
-  `capnp` itself.
-- **One executable; the client starts the server.** A cotter application is not shipped as a
-  separate daemon program, and a user never types `serve`. The first client invocation finds nothing
-  listening, re-executes its own binary with cotter's `--cotter-daemon` flag — detached, as a new
-  session on Unix and with `DETACHED_PROCESS` plus its own process group on Windows — and waits for
-  the daemon to answer. Later invocations find it already running. Only a connect failure that means
-  "nothing is there" starts one: a busy endpoint or a transport error is reported instead, so a
-  running server is never disturbed. A daemon that exits before accepting a connection is reported
-  with its exit status and log, not as a bare connect failure. Its output goes to a log beside the
-  socket, because a detached process has no terminal; `Client::connect_or_start` and
-  `local::daemon_address` are the two halves of the contract, and `DAEMON_FLAG` is the one argument
-  between them.
-- **A client-started daemon exits when it runs out of sessions.** `Server::exit_when_empty` is opt-in
-  and off by default, like the idle sweep, because a server whose sessions are the point should not
-  disappear on its own. It stops after a one-second empty grace, which covers the moment between the
-  daemon reporting ready and its starter creating the first session. Session lifetime still decides
-  when that is: the server is empty when the registry is, and only a sweep removes a session, so the
-  two settings are meant to be used together.
-- **Codegen: committed bindings.** `cotter-proto` has no build script, so depending on cotter needs
-  only the `capnp` runtime crate — never the C++ compiler. `cargo run -p xtask` regenerates the
-  bindings from the schema, and the result is reviewed and committed like any other source. The
-  workspace MSRV is 1.87 because capnp 0.28 requires it.
-- **No codec in the vocabulary.** `cotter-core` carries no serialization dependency: `SessionId`
-  offers `Display` and `FromStr`, and capabilities are the only thing that crosses a connection.
-- **Nothing survives a server restart.** Sessions live in memory, so a restarted server starts empty and
-  a client's attach fails, exactly as it does for a swept session. Durability is the application's:
-  it can persist its own state and resume through its own capability, which is the same boundary as
-  naming. cotter therefore promises a session outlives its *clients*, not its server.
-
-## Decisions still open
-
-- **Authorisation.** On a local socket every client is the same user, so cotter cannot tell callers
-  apart; whether a client may attach to a session it did not create is presumably yes, with any
-  gating done inside the application's own capability. Worth confirming rather than assuming.
-
-## Development
-
-```sh
-cargo fmt --all
-cargo build --workspace
-cargo test --workspace
-cargo clippy --workspace --all-targets
-
-# After editing crates/cotter-proto/schema/cotter.capnp (needs the C++ capnp compiler):
-cargo run -p xtask && cargo fmt --all
-
-# After editing the facade's crate docs, which own this README's description section:
-cargo rdme --manifest-path crates/cotter/Cargo.toml -r README.md \
-    --intralinks-strip-links --heading-base-level 1 -f
-```
-
-The description section between the `cargo-rdme` markers is generated from `crates/cotter/src/lib.rs`
-so the crate docs and the README cannot drift; CI fails if they do.
-
-Formatting uses tabs and disables rustfmt's width heuristics; see `rustfmt.toml`. `cargo fmt` on
-stable warns about the nightly-only `imports_granularity` option and skips it.
-
-CI (`.github/workflows/ci.yml`) runs the same checks on Linux, macOS, and Windows, and checks the
-declared 1.87 MSRV. The Windows job is the one that actually executes the named-pipe transport.
-
-## Releasing
-
-Every internal dependency carries both `path` (for development) and `version` (what a published
-crate records). A release is therefore an ordered sequence at one shared version, publishing each
-crate only once the ones it depends on are on crates.io:
-
-```text
-cotter-core            cotter-transport            cotter-proto
-cotter-transport-unix  cotter-transport-named-pipe
-cotter-transport-local
-cotter-server          cotter-client
-cotter
-```
-
-`cargo publish --dry-run -p <crate>` is the check before each step; a dependent crate fails with
-`no matching package named ...` until its dependencies are up, which is expected. `xtask`,
-`examples/counter` and `cotter-tests` are `publish = false`.
-
-No publishable crate may dev-depend on another publishable crate. Cargo refuses to package a crate
-whose dev-dependencies are not on the registry yet, so such a cycle blocks both forever — which is
-why the tests that need a server and a client together live in `cotter-tests` rather than in either
-half.
-
-Only `cotter` is the supported surface. The internal crates are published because a published crate
-cannot depend on an unpublished one, and should be treated as implementation detail. docs.rs builds
-the facade with all features, since it has no default features.
-
-Releases are driven by `release-plz` (`.github/workflows/release-plz.yml`): it opens a release pull
-request that bumps the shared version and updates `CHANGELOG.md`, and merging that request publishes
-every crate in dependency order and creates the tags and GitHub releases. It needs a
-`CARGO_REGISTRY_TOKEN` repository secret.
-
-## License
-
-MIT OR Apache-2.0 — see [LICENSE-MIT](LICENSE-MIT) and [LICENSE-APACHE](LICENSE-APACHE).
+- **Encoding, not RPC.** `capnp` remains the layout and serialization crate. Cotter's envelope and
+  an application's protocol are ordinary Rust types and traits encoded to Cap'n Proto by cotter's
+  derive; `capnp-rpc` is gone from the dependency graph.
+- **Capabilities as values.** Capabilities cross the wire as `u64` handles in ordinary data fields,
+  not as Cap'n Proto capability pointers. That keeps every service and future `Send` and lets the
+  daemon run on a normal multi-threaded tokio runtime. Each connection keeps an export table with
+  reference counts; encoding a capability grants a reference and `Release` drops it.
+- **Bidirectional, no re-export or promise pipelining.** Both ends dispatch inbound calls and can
+  pass callbacks; a capability received from the peer cannot be encoded back
+  (`ReExportUnsupported`). Client methods are async and return owned values.
+- **One duplex endpoint.** `serve` and `ClientConnection` share an `Endpoint` that owns the
+  ordered writer queue bounded by both envelope count and queued frame bytes, the outgoing request
+  table, incoming cancellation tokens, the export table, and the connection state watch. Reader and
+  writer failures tear down pending calls consistently; clean closes drain handlers up to a
+  deadline.
+- **Structural traits and fingerprints.** `#[rpc]` traits generate wire structs, async clients,
+  object-safe dispatch parts, and runtime fingerprints covering method ordinals, parameter/result
+  shapes, list element sizes, union discriminants, capability interface identity, and the
+  application error payload. Capability fields fingerprint interface identity plus method count to
+  avoid recursive self-fingerprinting deadlocks. Names and crate versions are excluded.
+- **Errors cross the boundary explicitly.** `Error::encode` consumes the application error and
+  `Error::decode` reconstructs it; framework failures carry a `FaultKind`. An unreadable
+  application payload becomes `Undecodable` rather than disappearing. Handshake fingerprint
+  mismatches become `IncompatibleDaemon { reason, running, hint }` through a structured `Fault`.
+- **Application face.** `Application<A>` is a lazy link that dereferences to the root client.
+  `Application::new()` does no I/O; the first call dials, starts the daemon if absent, and
+  handshakes. Concurrent first calls are single-flight. In-flight calls fail with `Disconnected`
+  when the link dies and are never retried; the next call reconnects or respawns.
+- **One executable, environment entry.** The client re-executes the current binary detached with
+  `COTTER_DAEMON=<address>` in the environment, not in argv, so application parsers never see it.
+  The daemon runs on its own OS thread and runtime, binds the endpoint before application `start`,
+  logs beside the socket, and exits when work is empty after at least one handshake and a short
+  startup grace. `Application::new()` is documented as the first thing `main` does. Subprocesses
+  inherit the marker; applications spawning cotter clients should remove it with `env_remove`.
+- **Lifetime is explicit work.** Open client connections and tasks spawned through
+  `StartContext::spawn` keep the daemon alive. Applications that need state across invocations
+  hold a tracked keepalive task; `StartContext::shutdown` or a signal triggers bounded graceful
+  shutdown. The facade has no session registry, idle sweeper, or lifecycle notices; `counter` is
+  the reference pattern for building those on capabilities.
+- **Transports stay narrow.** `cotter-transport` holds `Address` and the `Listener`/`Connector`
+  traits over `futures::io`; the Unix socket and Windows named-pipe crates implement them, and
+  `cotter-transport-local` selects one by target. Platform details such as the single-instance
+  lock, socket permissions, and named-pipe successor creation stay in those crates.
+- **Codec fidelity is tested against `capnpc`.** Byte-level differential tests compare cotter's
+  derived layout and encoding with committed `capnpc`-generated bindings. The C++ compiler is not
+  part of a consumer's build or the workspace toolchain.

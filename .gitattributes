@@ -2,8 +2,6 @@
 # generated file is noise nobody wants to review.
 * text=auto eol=lf
 
-*.capnp text eol=lf
-
-# Generated Cap'n Proto bindings. Regenerate with `cargo run -p xtask`; never edit by hand.
-crates/cotter-proto/src/cotter_capnp.rs linguist-generated=true
-examples/counter/src/counter_capnp.rs linguist-generated=true
+# Committed capnpc-generated differential fixtures; never edit by hand.
+crates/cotter-codec/tests/fixture/packed_capnp.rs linguist-generated=true
+crates/cotter-codec/tests/fixture/union_capnp.rs linguist-generated=true

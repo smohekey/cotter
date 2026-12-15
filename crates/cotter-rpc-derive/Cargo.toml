@@ -1,0 +1,19 @@
+[package]
+name = "cotter-rpc-derive"
+description = "Derives for cotter-rpc: the `#[rpc]` trait rewrite and error enums"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]
+convert_case.workspace = true
+proc-macro-crate.workspace = true
+proc-macro2.workspace = true
+quote.workspace = true
+syn.workspace = true

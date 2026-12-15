@@ -17,28 +17,24 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: rustfmt, clippy
+          # Cargo 1.100 warns about unused workspace dependencies in trybuild's generated
+          # temporary manifest; keep build warnings visible in tests without failing on that
+          # tooling artifact. Clippy and docs still deny warnings explicitly.
+          build-warnings: warn
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      # The Windows job is what actually runs the named-pipe transport: the integration suites are
-      # written against cotter-transport-local, so they exercise pipes on Windows without a cfg.
+      # The Windows job is what actually runs the named-pipe transport: the examples and runtime
+      # probes are written against cotter-transport-local, so they exercise pipes without a cfg.
       - run: cargo test --workspace
 
-  features:
-    name: feature combinations and docs
+  docs:
+    name: docs
     runs-on: ubuntu-latest
     env:
-      # Feature-gated modules only exist here, so this is the job that catches doc link rot.
       RUSTDOCFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
-      # Nothing else builds the client-only and server-only halves.
-      - run: cargo check -p cotter --no-default-features
-      - run: cargo check -p cotter --no-default-features --features client
-      - run: cargo check -p cotter --no-default-features --features server
-      - run: cargo check -p cotter --no-default-features --features "client server"
-      - run: cargo doc -p cotter --no-default-features --no-deps
-      - run: cargo doc -p cotter --no-default-features --features "client server" --no-deps
       # The internal crates carry most of the prose; document them under the same -D warnings.
       - run: cargo doc --workspace --no-deps
 
@@ -84,17 +80,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: actions-rust-lang/setup-rust-toolchain@v2
-      # Only meaningful once the facade exists on crates.io; skip until then rather than fail.
+      # The 0.2 RPC rewrite is intentionally breaking; pause the crates.io baseline check until a
+      # 0.2 release exists, then re-enable it automatically against that baseline.
       - name: baseline exists?
         id: baseline
         run: |
-          if curl -fsS https://crates.io/api/v1/crates/cotter >/dev/null; then
-            echo "exists=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "exists=false" >> "$GITHUB_OUTPUT"
-          fi
+          version=$(curl -fsS https://crates.io/api/v1/crates/cotter | sed -n 's/.*"max_version":"\([^"]*\)".*/\1/p' | head -n1)
+          case "$version" in
+            0.2.*|0.3.*|1.*) echo "exists=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "exists=false" >> "$GITHUB_OUTPUT" ;;
+          esac
       - uses: obi1kenobi/cargo-semver-checks-action@v2
         if: steps.baseline.outputs.exists == 'true'
         with:
           package: cotter
-          feature-group: all-features

@@ -1,0 +1,12 @@
+[package]
+name = "cotter-rpc-probe"
+description = "Compile probe: a protocol crate that depends only on cotter-rpc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cotter-rpc.workspace = true

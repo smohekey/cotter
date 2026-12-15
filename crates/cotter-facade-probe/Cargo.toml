@@ -1,0 +1,17 @@
+[package]
+name = "cotter-facade-probe"
+description = "Compile probe: a protocol crate that depends only on the cotter facade"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+cotter.workspace = true
+
+# Present only to exercise path resolution: a dev-dependency is still visible to
+# proc-macro-crate, and the library must keep using the facade's codec re-export.
+[dev-dependencies]
+cotter-codec.workspace = true
