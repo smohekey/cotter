@@ -17,6 +17,7 @@ pub enum FaultKind {
 	Application,
 	Undecodable,
 	Protocol,
+	ReExportUnsupported,
 }
 
 /// An error crossing the RPC boundary.
@@ -76,6 +77,11 @@ impl Fault {
 	/// A protocol violation was detected on the connection.
 	pub fn protocol(message: impl Into<String>) -> Self {
 		Self::kind(FaultKind::Protocol, message)
+	}
+
+	/// A capability received from the peer cannot be sent back to it in this version.
+	pub fn re_export_unsupported(message: impl Into<String>) -> Self {
+		Self::kind(FaultKind::ReExportUnsupported, message)
 	}
 
 	pub fn application(message: impl Into<String>, app: Vec<u8>) -> Self {
@@ -227,5 +233,19 @@ pub fn decode_error<E: Error>(fault: Fault) -> E {
 		}
 	} else {
 		E::from_protocol(fault)
+	}
+}
+
+/// Classifies a failed message encode.
+///
+/// A capability the connection cannot forward gets its own kind; any other failure is internal.
+pub fn encode_fault(
+	handles: &dyn cotter_codec::Handles,
+	error: cotter_codec::capnp::Error,
+) -> Fault {
+	if handles.take_refusal() {
+		Fault::re_export_unsupported(error.to_string())
+	} else {
+		Fault::internal(error.to_string())
 	}
 }

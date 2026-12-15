@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cotter_rpc::{BoxFuture, Caller, Cap, CapInterface, Fault, Proxy, rpc};
+use cotter_rpc::{BoxFuture, Caller, Cap, CapInterface, Encoder, Fault, Proxy, rpc};
 
 #[rpc]
 trait Session {
@@ -51,27 +51,22 @@ fn a_capability_field_mixes_its_interface_into_the_fingerprint() {
 }
 
 #[test]
-fn a_client_type_carries_its_interface_id() {
-	assert_eq!(
-		<SessionClient as CapInterface>::cap_interface_id(),
-		<Proxy as Session>::interface_id(),
-	);
-	assert_ne!(
-		<SessionClient as CapInterface>::cap_interface_id(),
-		<OtherClient as CapInterface>::cap_interface_id(),
-	);
+fn a_client_type_carries_its_interface_identity() {
+	let session = <SessionClient as CapInterface>::cap_interface_id();
+	assert_eq!(session, <SessionClient as CapInterface>::cap_interface_id());
+	assert_ne!(session, <OtherClient as CapInterface>::cap_interface_id());
 }
 
 struct UnusedCaller;
 
 impl Caller for UnusedCaller {
-	fn call(
-		&self,
+	fn call<'a>(
+		&'a self,
 		_target: u64,
 		_interface: u64,
 		_method: u16,
-		_params: Vec<u8>,
-	) -> BoxFuture<'_, Result<Vec<u8>, Fault>> {
+		_params: Encoder<'a>,
+	) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
 		Box::pin(async { Err(Fault::internal("unused")) })
 	}
 }

@@ -31,10 +31,18 @@ mod wire;
 
 pub use cap::{Cap, CapInterface};
 pub use connection::{ClientConnection, serve};
-pub use error::{Error, ErrorEncoder, ErrorReader, Fault, FaultKind, decode_error, encode_error};
+pub use error::{
+	Error, ErrorEncoder, ErrorReader, Fault, FaultKind, decode_error, encode_error, encode_fault,
+};
 pub use object::Object;
 pub use part::Part;
-pub use proxy::{BoxFuture, Caller, Proxy};
+pub use proxy::{BoxFuture, Caller, Encoder, Proxy};
+
+/// The per-connection in-flight call limit.
+///
+/// Test support for saturating the budget; not a stable API.
+#[doc(hidden)]
+pub const MAX_IN_FLIGHT: usize = 64;
 
 /// Runtime paths used by generated code. Not a stable API.
 #[doc(hidden)]

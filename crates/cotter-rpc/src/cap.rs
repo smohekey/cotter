@@ -12,8 +12,10 @@ use crate::{Object, Proxy};
 
 /// The interface a capability value stands for.
 ///
-/// The `#[rpc]` derive implements this for every generated client type, so `Cap<SessionClient>`
-/// mixes the session interface into the fingerprint of the message that carries it.
+/// The `#[rpc]` derive implements this for every generated client type. A capability field mixes
+/// this interface's identity and method count rather than its structural id, so a self-referential
+/// interface (one whose method returns `Cap<SelfClient>`) does not recurse into its own fingerprint
+/// and deadlock. The per-call interface id still guards the capability's shape when it is called.
 pub trait CapInterface {
 	/// The structural fingerprint of the interface.
 	#[doc(hidden)]
@@ -23,7 +25,9 @@ pub trait CapInterface {
 /// A capability value inside a message.
 ///
 /// A local value exports its object when the message is encoded, granting the peer one reference.
-/// An imported value can be called but cannot be encoded back to the peer in this version.
+/// An imported value can be called and passed around locally, but encoding it back to the peer is
+/// refused with [`FaultKind::ReExportUnsupported`](crate::FaultKind::ReExportUnsupported) in this
+/// version.
 ///
 /// The value owns the reference: [`client`](Self::client) borrows a proxy, and cloning that proxy
 /// does not keep the capability alive. Dropping the last value sends `Release` best effort; when

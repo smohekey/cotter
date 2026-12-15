@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use cotter_rpc::{BoxFuture, Caller, Fault, FaultKind, Object, Proxy, rpc};
+use cotter_rpc::{BoxFuture, Caller, Encoder, Fault, FaultKind, Object, Proxy, encode_fault, rpc};
 
 #[rpc]
 trait Counter {
@@ -37,16 +37,19 @@ struct LocalCaller {
 }
 
 impl Caller for LocalCaller {
-	fn call(
-		&self,
+	fn call<'a>(
+		&'a self,
 		_target: u64,
 		interface: u64,
 		method: u16,
-		params: Vec<u8>,
-	) -> BoxFuture<'_, Result<Vec<u8>, Fault>> {
+		params: Encoder<'a>,
+	) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
 		let object = self.object.clone();
 		let handles = self.handles();
-		Box::pin(async move { object.dispatch(interface, method, &params, handles).await })
+		Box::pin(async move {
+			let bytes = params(handles).map_err(|error| encode_fault(handles, error))?;
+			object.dispatch(interface, method, &bytes, handles).await
+		})
 	}
 }
 

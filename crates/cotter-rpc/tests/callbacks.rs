@@ -1,0 +1,357 @@
+//! Capabilities in both directions: client callbacks the server calls, releases, and re-export.
+
+use std::{
+	sync::{
+		Arc,
+		atomic::{AtomicUsize, Ordering},
+	},
+	time::Duration,
+};
+
+use cotter_rpc::MAX_IN_FLIGHT;
+use cotter_rpc::{Cap, ClientConnection, Fault, FaultKind, Object, rpc, serve};
+use tokio::{
+	sync::{Notify, Semaphore},
+	time::timeout,
+};
+
+#[rpc]
+trait Callback {
+	async fn double(&self, value: u32) -> Result<u32, Fault>;
+	async fn slow(&self) -> Result<(), Fault>;
+	#[detached]
+	async fn persist(&self) -> Result<(), Fault>;
+	async fn produce(&self) -> Result<Cap<CallbackClient>, Fault>;
+}
+
+#[rpc]
+trait Root {
+	async fn use_callback(&self, callback: Cap<CallbackClient>, value: u32) -> Result<u32, Fault>;
+	async fn use_many(
+		&self,
+		callbacks: Vec<Cap<CallbackClient>>,
+		maybe: Option<Cap<CallbackClient>>,
+	) -> Result<u32, Fault>;
+	async fn echo_callback(
+		&self,
+		callback: Cap<CallbackClient>,
+	) -> Result<Cap<CallbackClient>, Fault>;
+	async fn call_slow(&self, callback: Cap<CallbackClient>) -> Result<(), Fault>;
+	async fn call_persist(&self, callback: Cap<CallbackClient>) -> Result<(), Fault>;
+	async fn call_produce(&self, callback: Cap<CallbackClient>) -> Result<u32, Fault>;
+	async fn alive(&self) -> Result<u32, Fault>;
+	async fn hold(&self) -> Result<(), Fault>;
+}
+
+struct CallbackService {
+	started: Arc<Notify>,
+	dropped: Arc<Notify>,
+	release: Arc<Notify>,
+	finished: Arc<Notify>,
+	produced: Arc<Notify>,
+}
+
+impl CallbackService {
+	fn new() -> Self {
+		Self {
+			started: Arc::new(Notify::new()),
+			dropped: Arc::new(Notify::new()),
+			release: Arc::new(Notify::new()),
+			finished: Arc::new(Notify::new()),
+			produced: Arc::new(Notify::new()),
+		}
+	}
+}
+
+impl Callback for CallbackService {
+	async fn double(&self, value: u32) -> Result<u32, Fault> {
+		Ok(value * 2)
+	}
+
+	async fn slow(&self) -> Result<(), Fault> {
+		let _guard = DropNotify(self.dropped.clone());
+		self.started.notify_one();
+		std::future::pending::<()>().await;
+		Ok(())
+	}
+
+	async fn persist(&self) -> Result<(), Fault> {
+		self.started.notify_one();
+		self.release.notified().await;
+		self.finished.notify_one();
+		Ok(())
+	}
+
+	async fn produce(&self) -> Result<Cap<CallbackClient>, Fault> {
+		let produced = CallbackService {
+			started: Arc::new(Notify::new()),
+			// The produced object's drop is reported on this service's `produced`.
+			dropped: self.produced.clone(),
+			release: Arc::new(Notify::new()),
+			finished: Arc::new(Notify::new()),
+			produced: Arc::new(Notify::new()),
+		};
+		Ok(Cap::local(Arc::new(Object::new().implements_callback(produced))))
+	}
+}
+
+impl Drop for CallbackService {
+	fn drop(&mut self) {
+		self.dropped.notify_one();
+	}
+}
+
+struct DropNotify(Arc<Notify>);
+
+impl Drop for DropNotify {
+	fn drop(&mut self) {
+		self.0.notify_one();
+	}
+}
+
+struct RootService {
+	started: Arc<AtomicUsize>,
+	release: Arc<Semaphore>,
+}
+
+impl RootService {
+	fn new() -> Self {
+		Self {
+			started: Arc::new(AtomicUsize::new(0)),
+			release: Arc::new(Semaphore::new(0)),
+		}
+	}
+}
+
+impl Root for RootService {
+	async fn use_callback(&self, callback: Cap<CallbackClient>, value: u32) -> Result<u32, Fault> {
+		callback.client().expect("a remote callback").double(value).await
+	}
+
+	async fn use_many(
+		&self,
+		callbacks: Vec<Cap<CallbackClient>>,
+		maybe: Option<Cap<CallbackClient>>,
+	) -> Result<u32, Fault> {
+		let mut total = 0;
+		for (index, callback) in callbacks.iter().enumerate() {
+			total += callback.client().expect("a remote callback").double(index as u32).await?;
+		}
+		if let Some(callback) = maybe {
+			total += callback.client().expect("a remote callback").double(10).await?;
+		}
+		Ok(total)
+	}
+
+	async fn echo_callback(
+		&self,
+		callback: Cap<CallbackClient>,
+	) -> Result<Cap<CallbackClient>, Fault> {
+		Ok(callback)
+	}
+
+	async fn call_slow(&self, callback: Cap<CallbackClient>) -> Result<(), Fault> {
+		callback.client().expect("a remote callback").slow().await
+	}
+
+	async fn call_persist(&self, callback: Cap<CallbackClient>) -> Result<(), Fault> {
+		callback.client().expect("a remote callback").persist().await
+	}
+
+	async fn call_produce(&self, callback: Cap<CallbackClient>) -> Result<u32, Fault> {
+		let produced = callback.client().expect("a remote callback").produce().await?;
+		produced.client().expect("a remote capability").double(5).await
+	}
+
+	async fn alive(&self) -> Result<u32, Fault> {
+		Ok(1)
+	}
+
+	async fn hold(&self) -> Result<(), Fault> {
+		self.started.fetch_add(1, Ordering::SeqCst);
+		let permit = self.release.acquire().await.expect("the test released the holds");
+		drop(permit);
+		Ok(())
+	}
+}
+
+async fn root_connection() -> (ClientConnection, tokio::task::JoinHandle<Result<(), Fault>>) {
+	root_connection_with(RootService::new()).await
+}
+
+async fn root_connection_with(
+	service: RootService,
+) -> (ClientConnection, tokio::task::JoinHandle<Result<(), Fault>>) {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <RootService as Root>::interface_id();
+	let object = Arc::new(Object::new().implements_root(service));
+	let server = tokio::spawn(serve(server_io, object, application));
+	let client = ClientConnection::connect(client_io, application).await.expect("connect");
+	(client, server)
+}
+
+fn callback(service: CallbackService) -> Cap<CallbackClient> {
+	Cap::local(Arc::new(Object::new().implements_callback(service)))
+}
+
+async fn shutdown(client: ClientConnection, server: tokio::task::JoinHandle<Result<(), Fault>>) {
+	drop(client);
+	let result =
+		timeout(Duration::from_secs(1), server).await.expect("serve timed out").expect("server task");
+	assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn the_server_calls_a_client_callback() {
+	let (client, server) = root_connection().await;
+	let capability = callback(CallbackService::new());
+	assert_eq!(client.use_callback(capability, 21).await.expect("call"), 42);
+	shutdown(client, server).await;
+}
+
+#[tokio::test]
+async fn nested_capability_parameters_round_trip() {
+	let (client, server) = root_connection().await;
+	let callbacks = vec![callback(CallbackService::new()), callback(CallbackService::new())];
+	let maybe = callback(CallbackService::new());
+	// double(0) + double(1) + double(10)
+	assert_eq!(client.use_many(callbacks, Some(maybe)).await.expect("call"), 22);
+	shutdown(client, server).await;
+}
+
+#[tokio::test]
+async fn releasing_the_last_capability_drops_the_client_object() {
+	let (client, server) = root_connection().await;
+	let service = CallbackService::new();
+	let dropped = service.dropped.clone();
+	let capability = callback(service);
+	assert_eq!(client.use_callback(capability.clone(), 1).await.expect("call"), 2);
+	drop(capability);
+	timeout(Duration::from_secs(1), dropped.notified())
+		.await
+		.expect("the released callback was not dropped");
+	shutdown(client, server).await;
+}
+
+#[tokio::test]
+async fn dropping_the_call_cancels_the_callback_handler() {
+	let (client, server) = root_connection().await;
+	let service = CallbackService::new();
+	let started = service.started.clone();
+	let dropped = service.dropped.clone();
+	let capability = callback(service);
+	let call = tokio::spawn({
+		let proxy = client.proxy().clone();
+		async move { proxy.call_slow(capability).await }
+	});
+	timeout(Duration::from_secs(1), started.notified()).await.expect("the callback did not start");
+	call.abort();
+	let _ = call.await;
+	timeout(Duration::from_secs(1), dropped.notified())
+		.await
+		.expect("the callback was not cancelled");
+	shutdown(client, server).await;
+}
+
+#[tokio::test]
+async fn a_detached_callback_survives_cancellation() {
+	let (client, server) = root_connection().await;
+	let service = CallbackService::new();
+	let started = service.started.clone();
+	let release = service.release.clone();
+	let finished = service.finished.clone();
+	let capability = callback(service);
+	let call = tokio::spawn({
+		let proxy = client.proxy().clone();
+		async move { proxy.call_persist(capability).await }
+	});
+	timeout(Duration::from_secs(1), started.notified()).await.expect("the callback did not start");
+	call.abort();
+	let _ = call.await;
+	// Wait until the client has actually applied the Cancel for the callback.
+	timeout(Duration::from_secs(1), async {
+		while client.inbound_cancellations() == 0 {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+	})
+	.await
+	.expect("the callback was not cancelled");
+	release.notify_one();
+	timeout(Duration::from_secs(1), finished.notified())
+		.await
+		.expect("a detached callback was cancelled");
+	shutdown(client, server).await;
+}
+
+#[tokio::test]
+async fn a_callback_can_return_a_capability() {
+	let (client, server) = root_connection().await;
+	let service = CallbackService::new();
+	let produced = service.produced.clone();
+	let capability = callback(service);
+	assert_eq!(client.call_produce(capability).await.expect("call"), 10);
+	timeout(Duration::from_secs(1), produced.notified())
+		.await
+		.expect("the produced capability was not released");
+	shutdown(client, server).await;
+}
+
+#[tokio::test]
+async fn an_abandoned_call_does_not_export_its_parameters() {
+	let service = RootService::new();
+	let started = service.started.clone();
+	let release = service.release.clone();
+	let (client, server) = root_connection_with(service).await;
+
+	// Fill the in-flight budget so the next call waits for a permit.
+	let mut holds = Vec::new();
+	for _ in 0..MAX_IN_FLIGHT {
+		let proxy = client.proxy().clone();
+		holds.push(tokio::spawn(async move { proxy.hold().await }));
+	}
+	timeout(Duration::from_secs(1), async {
+		while started.load(Ordering::SeqCst) < MAX_IN_FLIGHT {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+	})
+	.await
+	.expect("the holding calls did not start");
+
+	// The abandoned call never reaches the encoder, so its callback is never exported.
+	let service = CallbackService::new();
+	let dropped = service.dropped.clone();
+	let capability = callback(service);
+	let proxy = client.proxy().clone();
+	let mut pending = Box::pin(proxy.use_callback(capability, 1));
+	assert!(futures_util::poll!(pending.as_mut()).is_pending());
+	drop(pending);
+	timeout(Duration::from_secs(1), dropped.notified())
+		.await
+		.expect("the abandoned call exported its callback");
+
+	release.add_permits(MAX_IN_FLIGHT);
+	for hold in holds {
+		let _ = hold.await;
+	}
+	shutdown(client, server).await;
+}
+
+#[tokio::test]
+async fn re_exporting_a_capability_is_refused() {
+	let (client, server) = root_connection().await;
+	let service = CallbackService::new();
+	let dropped = service.dropped.clone();
+	let capability = callback(service);
+	let error =
+		client.echo_callback(capability.clone()).await.expect_err("re-export must be refused");
+	assert_eq!(error.kind, FaultKind::ReExportUnsupported);
+	drop(capability);
+	timeout(Duration::from_secs(1), dropped.notified()).await.expect("the callback was not released");
+	shutdown(client, server).await;
+}
+
+#[test]
+fn a_self_referential_capability_interface_computes_its_fingerprint() {
+	// `Callback::produce` returns `Cap<CallbackClient>`; computing the id must not recurse.
+	assert_ne!(<CallbackService as Callback>::interface_id(), 0);
+}

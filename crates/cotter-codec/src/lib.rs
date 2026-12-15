@@ -233,6 +233,14 @@ pub trait Handles: Send + Sync {
 
 	/// Called when encoding fails or panics; anything granted in this scope must be withdrawn.
 	fn rollback_encode(&self) {}
+
+	/// Called when the context refuses to encode a value, such as a capability it cannot forward.
+	fn refuse(&self) {}
+
+	/// Takes whether the most recent encode was refused by the context.
+	fn take_refusal(&self) -> bool {
+		false
+	}
 }
 
 /// A [`Handles`] for messages that cannot carry capabilities.

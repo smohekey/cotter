@@ -41,6 +41,7 @@ capnp-rpc = "0.28"
 # crates never do.
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
+convert_case = "0.10"
 
 # File locking, for the single-instance lock beside the socket.
 fs4 = { version = "1", features = ["sync"] }

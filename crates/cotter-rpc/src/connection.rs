@@ -7,7 +7,7 @@
 
 use std::{
 	any::{Any, TypeId},
-	cell::RefCell,
+	cell::{Cell, RefCell},
 	collections::{HashMap, hash_map::Entry},
 	fmt,
 	ops::Deref,
@@ -30,7 +30,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-	BoxFuture, Caller, Fault, Object, Proxy,
+	BoxFuture, Caller, Encoder, Fault, Object, Proxy,
 	cap::{CapInner, ReleaseOnDrop, RemoteCap},
 	wire::{self, Call, Envelope, Frame, Hello, Outcome, Reject, Return, Welcome, WireError},
 };
@@ -38,7 +38,6 @@ use crate::{
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Vec<u8>, Fault>>>>>;
 type Requests = Arc<Mutex<HashMap<u64, CancellationToken>>>;
 
-const MAX_IN_FLIGHT: usize = 64;
 /// Upper bound on envelopes buffered between callers and the writer task.
 const MAX_QUEUED: usize = 64;
 /// The handle the served object is exported under.
@@ -69,6 +68,12 @@ thread_local! {
 	/// Encodes are synchronous and never nested across connections, so a per-thread stack is
 	/// enough to roll back a failed encode.
 	static GRANTED: RefCell<Vec<Vec<u64>>> = const { RefCell::new(Vec::new()) };
+
+	/// Whether each nested encode running on this thread refused a value it cannot represent.
+	static REFUSALS: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
+
+	/// The refusal of the encode that just rolled back, read by the caller's error mapping.
+	static LAST_REFUSAL: Cell<bool> = const { Cell::new(false) };
 }
 
 /// One end of a connection: both halves of the protocol, for either role.
@@ -87,12 +92,13 @@ struct Endpoint {
 	exports: Mutex<HashMap<u64, Export>>,
 	next_handle: AtomicU64,
 	next_request: AtomicU64,
+	cancellations: AtomicU64,
 	me: OnceLock<Weak<Endpoint>>,
 }
 
 impl Endpoint {
 	fn new(role: Role, writer: mpsc::UnboundedSender<Outgoing>) -> Arc<Self> {
-		Self::with_capacity(role, writer, MAX_IN_FLIGHT, MAX_QUEUED)
+		Self::with_capacity(role, writer, crate::MAX_IN_FLIGHT, MAX_QUEUED)
 	}
 
 	fn with_capacity(
@@ -114,6 +120,7 @@ impl Endpoint {
 			exports: Mutex::new(HashMap::new()),
 			next_handle: AtomicU64::new(ROOT_HANDLE + 1),
 			next_request: AtomicU64::new(0),
+			cancellations: AtomicU64::new(0),
 			me: OnceLock::new(),
 		});
 		let _ = endpoint.me.set(Arc::downgrade(&endpoint));
@@ -309,6 +316,7 @@ impl Endpoint {
 			Frame::Cancel(request) => {
 				if let Some(token) = self.requests.lock().unwrap().get(&request) {
 					token.cancel();
+					self.cancellations.fetch_add(1, Ordering::Relaxed);
 				}
 				None
 			}
@@ -415,17 +423,13 @@ impl Endpoint {
 
 impl Handles for Endpoint {
 	fn put(&self, value: &(dyn Any + Send + Sync)) -> capnp::Result<u64> {
-		// Client-side exports land with bidirectional capabilities; keep the old refusal until
-		// then so this refactor does not change the wire behavior.
-		if self.role == Role::Client {
-			return Err(capnp::Error::failed("the client cannot send capabilities yet".to_owned()));
-		}
 		let Some(capability) = value.downcast_ref::<CapInner>() else {
 			return Err(capnp::Error::failed("expected a capability".to_owned()));
 		};
 		let handle = match capability {
 			CapInner::Local(object) => self.export(object),
 			CapInner::Remote(_) => {
+				self.refuse();
 				return Err(capnp::Error::failed(
 					"a capability received from the peer cannot be sent back".to_owned(),
 				));
@@ -440,10 +444,6 @@ impl Handles for Endpoint {
 	}
 
 	fn take(&self, handle: u64, expect: TypeId) -> capnp::Result<Box<dyn Any + Send + Sync>> {
-		// Server-side imports land with bidirectional capabilities.
-		if self.role == Role::Server {
-			return Err(capnp::Error::failed("capability parameters are not supported yet".to_owned()));
-		}
 		if expect != TypeId::of::<CapInner>() {
 			return Err(capnp::Error::failed("capability handle has the wrong type".to_owned()));
 		}
@@ -459,11 +459,16 @@ impl Handles for Endpoint {
 	}
 
 	fn begin_encode(&self) {
+		LAST_REFUSAL.with(|refused| refused.set(false));
+		REFUSALS.with(|frames| frames.borrow_mut().push(false));
 		GRANTED.with(|frames| frames.borrow_mut().push(Vec::new()));
 	}
 
 	fn commit_encode(&self) {
 		GRANTED.with(|frames| {
+			frames.borrow_mut().pop();
+		});
+		REFUSALS.with(|frames| {
 			frames.borrow_mut().pop();
 		});
 	}
@@ -473,6 +478,22 @@ impl Handles for Endpoint {
 		for handle in granted {
 			self.release(handle);
 		}
+		let refused = REFUSALS.with(|frames| frames.borrow_mut().pop()).unwrap_or(false);
+		if refused {
+			LAST_REFUSAL.with(|last| last.set(true));
+		}
+	}
+
+	fn refuse(&self) {
+		REFUSALS.with(|frames| {
+			if let Some(frame) = frames.borrow_mut().last_mut() {
+				*frame = true;
+			}
+		});
+	}
+
+	fn take_refusal(&self) -> bool {
+		LAST_REFUSAL.with(|last| last.replace(false))
 	}
 }
 
@@ -481,26 +502,17 @@ impl Caller for Endpoint {
 		self
 	}
 
-	fn call(
-		&self,
+	fn call<'a>(
+		&'a self,
 		target: u64,
 		interface: u64,
 		method: u16,
-		params: Vec<u8>,
-	) -> BoxFuture<'_, Result<Vec<u8>, Fault>> {
+		params: Encoder<'a>,
+	) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
 		if self.is_closed() {
 			return Box::pin(async { Err(Fault::disconnected("the connection closed")) });
 		}
 		let request = self.next_request.fetch_add(1, Ordering::Relaxed);
-		let envelope = Envelope {
-			frame: Frame::Call(Call {
-				request,
-				target,
-				interface,
-				method,
-				params,
-			}),
-		};
 		Box::pin(async move {
 			let mut state = self.state.subscribe();
 			let permit = tokio::select! {
@@ -516,6 +528,34 @@ impl Caller for Endpoint {
 			if state.borrow().is_some() {
 				return Err(Fault::disconnected("the connection closed"));
 			}
+			let slot = tokio::select! {
+				biased;
+				_ = state.changed() => {
+					return Err(Fault::disconnected("the connection closed"));
+				}
+				slot = self.queue.clone().acquire_owned() => match slot {
+					Ok(slot) => slot,
+					Err(_) => return Err(Fault::disconnected("the connection closed")),
+				},
+			};
+			if state.borrow().is_some() {
+				return Err(Fault::disconnected("the connection closed"));
+			}
+			// Encode after backpressure and immediately before the send, so an abandoned call never
+			// grants capability references that nobody will release.
+			let bytes = match params(self) {
+				Ok(bytes) => bytes,
+				Err(error) => return Err(crate::encode_fault(self, error)),
+			};
+			let envelope = Envelope {
+				frame: Frame::Call(Call {
+					request,
+					target,
+					interface,
+					method,
+					params: bytes,
+				}),
+			};
 			let (tx, rx) = oneshot::channel();
 			self.pending.lock().unwrap().insert(request, tx);
 			let mut guard = PendingGuard {
@@ -523,9 +563,19 @@ impl Caller for Endpoint {
 				request,
 				sent: false,
 			};
-			self.write(envelope).await?;
+			self.send(Outgoing {
+				envelope,
+				_slot: slot,
+			})?;
 			guard.sent = true;
-			let result = rx.await.map_err(|_| Fault::disconnected("the connection closed"));
+			// A teardown can land after the last state check but before the frame is sent; the
+			// watch wakes this await so the call fails instead of waiting on an entry that
+			// `fail_pending` already drained.
+			let result = tokio::select! {
+				biased;
+				result = rx => result.map_err(|_| Fault::disconnected("the connection closed")),
+				_ = state.changed() => Err(Fault::disconnected("the connection closed")),
+			};
 			guard.sent = false;
 			drop(permit);
 			result?
@@ -567,7 +617,8 @@ impl ReleaseOnDrop for ImportRelease {
 
 /// The client half of one connection.
 ///
-/// At most 64 calls can be outstanding at once; a later call waits for an earlier one to finish
+/// Objects it exports as capability parameters answer inbound Calls on this connection, and the
+/// calls it makes travel the same way. At most 64 calls can be outstanding at once; a later call waits for an earlier one to finish
 /// before its frame is written, so a peer that stops responding blocks new calls until they are
 /// dropped. Dropping a call frees its place and sends a best-effort `Cancel` once its frame was
 /// queued for the writer. A `Reject` from the peer fails outstanding calls with a fault carrying
@@ -604,6 +655,14 @@ impl ClientConnection {
 	/// The root proxy.
 	pub fn proxy(&self) -> &Proxy {
 		&self.proxy
+	}
+
+	/// How many inbound `Cancel` frames this connection has applied.
+	///
+	/// Test support for pinning cancellation ordering; not a stable API.
+	#[doc(hidden)]
+	pub fn inbound_cancellations(&self) -> u64 {
+		self.endpoint.cancellations.load(Ordering::Relaxed)
 	}
 }
 
@@ -643,6 +702,11 @@ impl Drop for ClientConnection {
 /// when the frame is encoded; the peer's `Release` drops one reference and the last one detaches
 /// the object. A `Release` for an unknown handle is ignored, and a `Call` to an unknown handle
 /// returns a `Protocol` fault. A peer `Reject` is fatal.
+///
+/// Calls a handler makes to a capability received from the peer go out over this connection, and
+/// the peer answers them. Capabilities this connection exports are dispatched here the same way
+/// as the served object. Returning a capability received from the peer is refused with
+/// `ReExportUnsupported`.
 pub async fn serve<IO>(io: IO, object: Arc<Object>, application: u64) -> Result<(), Fault>
 where
 	IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -1093,7 +1157,7 @@ mod tests {
 		let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Outgoing>();
 		let endpoint = Endpoint::with_capacity(Role::Client, writer_tx, 1, 2);
 
-		let mut future = Caller::call(endpoint.as_ref(), 1, 0x1234, 0, Vec::new());
+		let mut future = Caller::call(endpoint.as_ref(), 1, 0x1234, 0, empty_encoder());
 		assert!(futures_util::poll!(future.as_mut()).is_pending());
 		drop(future);
 
@@ -1115,21 +1179,21 @@ mod tests {
 
 		// The only queue slot is held by an unwritten frame, so a dropped call cannot queue a
 		// Cancel; the channel stays at one envelope instead of growing.
-		let mut first = Caller::call(endpoint.as_ref(), 1, 0x1234, 0, Vec::new());
+		let mut first = Caller::call(endpoint.as_ref(), 1, 0x1234, 0, empty_encoder());
 		assert!(futures_util::poll!(first.as_mut()).is_pending());
 		drop(first);
 		let frame = writer_rx.try_recv().expect("frame");
 		assert!(writer_rx.try_recv().is_err(), "a Cancel must not be queued without a slot");
 
 		// The in-flight bound is separate: a second call may start, but it waits for a write slot.
-		let mut second = Caller::call(endpoint.as_ref(), 1, 0x1234, 0, Vec::new());
+		let mut second = Caller::call(endpoint.as_ref(), 1, 0x1234, 0, empty_encoder());
 		assert!(futures_util::poll!(second.as_mut()).is_pending());
 		drop(second);
 		assert!(writer_rx.try_recv().is_err(), "the queue stays bounded");
 
 		// Finishing the write frees the slot; the next written call can then queue its Cancel.
 		drop(frame);
-		let mut third = Caller::call(endpoint.as_ref(), 1, 0x1234, 0, Vec::new());
+		let mut third = Caller::call(endpoint.as_ref(), 1, 0x1234, 0, empty_encoder());
 		assert!(futures_util::poll!(third.as_mut()).is_pending());
 		let frame = writer_rx.try_recv().expect("frame");
 		drop(frame);
@@ -1138,6 +1202,10 @@ mod tests {
 			Frame::Cancel(2) => {}
 			other => panic!("expected Cancel, got {other:?}"),
 		}
+	}
+
+	fn empty_encoder() -> crate::Encoder<'static> {
+		Box::new(|_handles: &dyn crate::Handles| Ok(Vec::new()))
 	}
 
 	fn call_envelope(root: u64, request: u64) -> Envelope {
@@ -1294,8 +1362,11 @@ mod tests {
 		});
 
 		let client = ClientConnection::connect(client_io, 0x1234).await.expect("connect");
-		let error =
-			client.proxy().call(0x1234, 0, Vec::new()).await.expect_err("a Reject must fail the call");
+		let error = client
+			.proxy()
+			.call(0x1234, 0, empty_encoder())
+			.await
+			.expect_err("a Reject must fail the call");
 		assert_eq!(error.kind, FaultKind::Protocol);
 		assert!(error.message.contains("duplicate request id"), "{error:?}");
 		server.await.expect("server task");

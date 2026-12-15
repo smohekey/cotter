@@ -12,6 +12,7 @@ use std::collections::BTreeSet;
 
 mod paths;
 
+use convert_case::{Case, Casing};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -40,11 +41,7 @@ pub fn derive_error(input: TokenStream) -> TokenStream {
 /// Methods must be `async fn(&self, ...) -> Result<T, E>` where `E: cotter::rpc::Error`. Method
 /// ordinals default to declaration order and may be pinned with `#[cotter(ordinal = N)]`.
 /// `#[detached]` opts a handler out of per-call cancellation.
-///
-/// Capability parameters are rejected until bidirectional exports land. The check is by name: a
-/// type alias or a struct parameter that contains a `Cap` compiles, and fails at call time because
-/// the client cannot export and the server cannot import capabilities.
-///
+//////
 /// Supertraits must be other `#[rpc]` traits, or the markers `Send`, `Sync`, and `Unpin`; other
 /// supertraits are not supported because the macro cannot distinguish them from RPC interfaces.
 /// `#[cfg]` is not supported on the trait or its methods.
@@ -219,12 +216,14 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 		proxy_methods.push(quote! {
 			async #signature {
 				let params = #params_value;
-				let bytes = #codec::to_bytes_with(&params, self.capability_handles())
-					.map_err(|error| #rpc::decode_error::<#error>(
-						#rpc::Fault::decode_error(error.to_string())
-					))?;
 				let out = self
-					.call(<Self as #ident>::interface_id(), #ordinal, bytes)
+					.call(
+						<Self as #ident>::interface_id(),
+						#ordinal,
+						::std::boxed::Box::new(move |handles: &dyn #codec::Handles| {
+							#codec::to_bytes_with(&params, handles)
+						}),
+					)
 					.await
 					.map_err(#rpc::decode_error::<#error>)?;
 				#return_value
@@ -244,7 +243,7 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 					::std::result::Result::Ok(value) => {
 						#results_value
 						#codec::to_bytes_with(&results, handles)
-							.map_err(|error| #rpc::Fault::internal(error.to_string()))
+							.map_err(|error| #rpc::encode_fault(handles, error))
 					}
 					::std::result::Result::Err(error) => {
 						::std::result::Result::Err(#rpc::encode_error(error))
@@ -450,7 +449,21 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 
 		impl #rpc::CapInterface for #client_alias {
 			fn cap_interface_id() -> u64 {
-				<#rpc::Proxy as #ident>::interface_id()
+				// The interface's identity, not its structural id: a capability field must not
+				// recurse into another interface's fingerprint, which would deadlock on a
+				// self-referential interface (one that returns a capability of itself).
+				static ID: ::std::sync::OnceLock<u64> = ::std::sync::OnceLock::new();
+				*ID.get_or_init(|| {
+					let mut state = #rpc::fingerprint::Fingerprinter::new();
+					state.mix(#rpc::fingerprint::TAG_INTERFACE);
+					state.mix_str(::core::concat!(
+						::core::module_path!(),
+						"::",
+						#interface_name,
+					));
+					state.mix(#method_count as u64);
+					state.finish()
+				})
 			}
 		}
 	};
@@ -522,14 +535,7 @@ fn parse_method(function: &TraitItemFn) -> Result<RpcMethod> {
 		let Pat::Ident(pattern) = &*pat_type.pat else {
 			return Err(Error::new_spanned(&pat_type.pat, "RPC parameters must be plain identifiers"));
 		};
-		let ty = &*pat_type.ty;
-		if mentions_cap(ty) {
-			return Err(Error::new_spanned(
-				ty,
-				"capability parameters are not supported yet; return the capability instead",
-			));
-		}
-		args.push((pattern.ident.clone(), ty.clone()));
+		args.push((pattern.ident.clone(), (*pat_type.ty).clone()));
 	}
 
 	let ReturnType::Type(_, return_type) = &function.sig.output else {
@@ -577,31 +583,6 @@ fn parse_method(function: &TraitItemFn) -> Result<RpcMethod> {
 	})
 }
 
-/// Whether a type mentions `Cap<...>` anywhere, including behind `Option` or a list.
-///
-/// Capability parameters need a bidirectional export table, which 3b does not build yet.
-fn mentions_cap(ty: &Type) -> bool {
-	match ty {
-		Type::Path(path) => path.path.segments.iter().any(|segment| {
-			let is_cap = segment.ident == "Cap"
-				&& matches!(segment.arguments, syn::PathArguments::AngleBracketed(_));
-			is_cap
-				|| match &segment.arguments {
-					syn::PathArguments::AngleBracketed(arguments) => arguments
-						.args
-						.iter()
-						.any(|argument| matches!(argument, GenericArgument::Type(ty) if mentions_cap(ty))),
-					_ => false,
-				}
-		}),
-		Type::Reference(reference) => mentions_cap(&reference.elem),
-		Type::Tuple(tuple) => tuple.elems.iter().any(mentions_cap),
-		Type::Group(group) => mentions_cap(&group.elem),
-		Type::Paren(paren) => mentions_cap(&paren.elem),
-		_ => false,
-	}
-}
-
 fn parse_result(ty: &Type) -> Result<(Type, Type)> {
 	let Type::Path(path) = ty else {
 		return Err(Error::new_spanned(ty, "RPC methods must return `Result<T, E>`"));
@@ -633,26 +614,11 @@ fn is_unit(ty: &Type) -> bool {
 }
 
 fn pascal(ident: &Ident) -> String {
-	let text = ident.unraw().to_string();
-	let mut characters = text.chars();
-	let Some(first) = characters.next() else {
-		return String::new();
-	};
-	let mut out = String::new();
-	out.push(first.to_ascii_uppercase());
-	out.extend(characters);
-	out
+	ident.unraw().to_string().to_case(Case::Pascal)
 }
 
 fn snake_case(ident: &Ident) -> String {
-	let mut out = String::new();
-	for (index, character) in ident.unraw().to_string().chars().enumerate() {
-		if character.is_uppercase() && index != 0 {
-			out.push('_');
-		}
-		out.push(character.to_ascii_lowercase());
-	}
-	out
+	ident.unraw().to_string().to_case(Case::Snake)
 }
 
 /// Adds the parts of every RPC supertrait, ignoring marker supertraits such as `Send`.
@@ -1009,23 +975,20 @@ mod tests {
 	}
 
 	#[test]
-	fn capability_parameters_are_rejected() {
-		let item = parse_str::<ItemTrait>(
-			"trait T { async fn open(&self, session: Cap<SessionClient>) -> Result<(), E>; }",
-		)
-		.expect("parse trait");
-		match expand(item) {
-			Ok(_) => panic!("expected the derive to reject a capability parameter"),
-			Err(error) => assert!(error.to_string().contains("capability parameters"), "{error}"),
-		}
-	}
-
-	#[test]
-	fn capability_results_expand() {
+	fn capability_fields_expand() {
 		let item =
 			parse_str::<ItemTrait>("trait T { async fn open(&self) -> Result<Cap<SessionClient>, E>; }")
 				.expect("parse trait");
 		expand(item).expect("capability results are supported");
+	}
+
+	#[test]
+	fn underscored_method_names_are_pascal_cased() {
+		let item = parse_str::<ItemTrait>("trait T { async fn call_slow(&self) -> Result<(), E>; }")
+			.expect("parse trait");
+		let tokens = expand(item).expect("expand").to_string();
+		assert!(tokens.contains("CotterTCallSlowParams"), "{tokens}");
+		assert!(tokens.contains("CotterTCallSlowResults"), "{tokens}");
 	}
 
 	#[test]
