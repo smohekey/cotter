@@ -11,7 +11,9 @@ use std::{
 	time::Duration,
 };
 
-use cotter_rpc::{Cap, ClientConnection, Error, Fault, FaultKind, Object, rpc, serve};
+use cotter_rpc::{
+	Cap, ClientConnection, Error, Fault, FaultKind, Limits, Object, rpc, serve, serve_with,
+};
 use tokio::{
 	io::{AsyncRead, AsyncWrite, DuplexStream},
 	sync::Notify,
@@ -249,6 +251,86 @@ impl AsyncWrite for FailingWriter {
 	fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
 		Pin::new(&mut self.inner).poll_shutdown(context)
 	}
+}
+
+/// A transport whose writes stop making progress once armed, for the write deadline.
+struct StalledWriter {
+	inner: DuplexStream,
+	stall: Arc<AtomicBool>,
+}
+
+impl StalledWriter {
+	fn new(inner: DuplexStream, stall: Arc<AtomicBool>) -> Self {
+		Self {
+			inner,
+			stall,
+		}
+	}
+}
+
+impl AsyncRead for StalledWriter {
+	fn poll_read(
+		mut self: Pin<&mut Self>,
+		context: &mut Context<'_>,
+		buffer: &mut tokio::io::ReadBuf<'_>,
+	) -> Poll<io::Result<()>> {
+		Pin::new(&mut self.inner).poll_read(context, buffer)
+	}
+}
+
+impl AsyncWrite for StalledWriter {
+	fn poll_write(
+		mut self: Pin<&mut Self>,
+		_context: &mut Context<'_>,
+		buffer: &[u8],
+	) -> Poll<io::Result<usize>> {
+		if self.stall.load(Ordering::SeqCst) {
+			return Poll::Pending;
+		}
+		Pin::new(&mut self.inner).poll_write(_context, buffer)
+	}
+
+	fn poll_flush(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+		Pin::new(&mut self.inner).poll_flush(context)
+	}
+
+	fn poll_shutdown(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+		Pin::new(&mut self.inner).poll_shutdown(context)
+	}
+}
+
+#[tokio::test]
+async fn a_stalled_write_times_out_and_closes_the_connection() {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <EchoService as Echo>::interface_id();
+	let object = Arc::new(Object::new().implements_echo(EchoService));
+	let stall = Arc::new(AtomicBool::new(false));
+	let limits = Limits {
+		write: Some(Duration::from_millis(50)),
+		..Limits::default()
+	};
+	let server = tokio::spawn(serve_with(
+		StalledWriter::new(server_io, stall.clone()),
+		object,
+		application,
+		limits,
+	));
+	let client = ClientConnection::connect(client_io, application).await.expect("connect");
+	stall.store(true, Ordering::SeqCst);
+
+	let result =
+		tokio::time::timeout(Duration::from_secs(1), client.ping(1)).await.expect("call timed out");
+	assert!(result.is_err(), "a stalled response must not be delivered");
+
+	let server = tokio::time::timeout(Duration::from_secs(1), server)
+		.await
+		.expect("serve timed out")
+		.expect("server task");
+	let error = server.expect_err("a stalled write must fail the connection");
+	assert_eq!(error.kind, FaultKind::Disconnected);
+	assert!(error.message.contains("timed out"), "{error:?}");
+
+	drop(client);
 }
 
 #[rpc]
@@ -633,4 +715,70 @@ async fn closing_the_connection_drops_the_root_export() {
 		.expect("serve timed out")
 		.expect("server task");
 	assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn zero_limits_are_rejected() {
+	let (client_io, _server_io) = tokio::io::duplex(64);
+	let limits = Limits {
+		in_flight: 0,
+		..Limits::default()
+	};
+	let error = ClientConnection::connect_with(client_io, 0, limits)
+		.await
+		.expect_err("zero in-flight calls must be rejected");
+	assert_eq!(error.kind, FaultKind::Internal);
+	assert!(error.message.contains("limits"), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_small_frame_limit_fails_the_call() {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <EchoService as Echo>::interface_id();
+	let object = Arc::new(Object::new().implements_echo(EchoService));
+	let limits = Limits {
+		frame: 256,
+		..Limits::default()
+	};
+	let server = tokio::spawn(serve_with(server_io, object, application, limits));
+	let client =
+		ClientConnection::connect_with(client_io, application, limits).await.expect("connect");
+
+	let error =
+		client.fail("x".repeat(1024)).await.expect_err("the parameters exceed the frame limit");
+	assert_eq!(error.kind, FaultKind::Internal);
+	assert!(error.message.contains("bytes"), "{error:?}");
+
+	// The failed write closed the connection.
+	let error = client.ping(1).await.expect_err("the connection closed");
+	assert_eq!(error.kind, FaultKind::Disconnected);
+
+	// The failed write must also release the transport, even if the reader task had not started
+	// before the connection stopped; otherwise the server never sees EOF.
+	let result = tokio::time::timeout(Duration::from_secs(1), server)
+		.await
+		.expect("serve timed out")
+		.expect("server task");
+	assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn zero_deadlines_are_rejected() {
+	for limits in [
+		Limits {
+			write: Some(Duration::ZERO),
+			..Limits::default()
+		},
+		Limits {
+			handshake: Some(Duration::ZERO),
+			..Limits::default()
+		},
+	] {
+		let (client_io, _server_io) = tokio::io::duplex(64);
+		let error = ClientConnection::connect_with(client_io, 0, limits)
+			.await
+			.expect_err("a zero deadline must be rejected");
+		assert_eq!(error.kind, FaultKind::Internal);
+		assert!(error.message.contains("non-zero"), "{error:?}");
+	}
 }

@@ -93,6 +93,8 @@ pub enum WireError {
 	Truncated,
 	#[error("peer closed during the connection prelude")]
 	PreludeEof,
+	#[error("frame write timed out")]
+	TimedOut,
 	#[error("frame encode failed: {0}")]
 	Encode(crate::capnp::Error),
 	#[error("frame decode failed: {0}")]
@@ -108,6 +110,7 @@ impl WireError {
 			Self::Io(error) => crate::Fault::disconnected(error.to_string()),
 			Self::Truncated => crate::Fault::decode_error(message),
 			Self::PreludeEof => crate::Fault::disconnected("peer closed during the connection prelude"),
+			Self::TimedOut => crate::Fault::disconnected(message),
 			Self::BadMagic
 			| Self::UnsupportedVersion(_)
 			| Self::UnsupportedFlags(_)
@@ -151,15 +154,27 @@ pub async fn read_prelude<R: AsyncRead + Unpin>(reader: &mut R) -> Result<(), Wi
 	Ok(())
 }
 
-/// Writes one length-prefixed capnp envelope.
+/// Writes one length-prefixed capnp envelope with the default frame limit.
+///
+/// Test support: the connection always passes its own limit.
+#[cfg(test)]
 pub async fn write_frame<W: AsyncWrite + Unpin>(
 	writer: &mut W,
 	envelope: &Envelope,
 ) -> Result<(), WireError> {
+	write_frame_with(writer, envelope, MAX_FRAME).await
+}
+
+/// Writes one length-prefixed capnp envelope, refusing frames larger than `limit`.
+pub async fn write_frame_with<W: AsyncWrite + Unpin>(
+	writer: &mut W,
+	envelope: &Envelope,
+	limit: usize,
+) -> Result<(), WireError> {
 	let bytes = to_bytes(envelope).map_err(WireError::Encode)?;
 	let length =
 		u32::try_from(bytes.len()).map_err(|_| WireError::OutgoingFrameTooLarge(bytes.len()))?;
-	if bytes.len() > MAX_FRAME {
+	if bytes.len() > limit {
 		return Err(WireError::OutgoingFrameTooLarge(bytes.len()));
 	}
 	writer.write_all(&length.to_le_bytes()).await?;
@@ -168,17 +183,26 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(
 	Ok(())
 }
 
-/// Reads one length-prefixed capnp envelope.
+/// Reads one length-prefixed capnp envelope with the default frame limit.
 ///
 /// `None` means the peer closed cleanly between frames. A close in the middle of the length
-/// prefix or body is [`WireError::Truncated`].
+/// prefix or body is [`WireError::Truncated`]. Test support: the connection passes its own limit.
+#[cfg(test)]
 pub async fn read_frame<R: AsyncRead + Unpin>(
 	reader: &mut R,
+) -> Result<Option<Envelope>, WireError> {
+	read_frame_with(reader, MAX_FRAME).await
+}
+
+/// Reads one envelope, refusing frames larger than `limit`.
+pub async fn read_frame_with<R: AsyncRead + Unpin>(
+	reader: &mut R,
+	limit: usize,
 ) -> Result<Option<Envelope>, WireError> {
 	let Some(length) = read_length(reader).await? else {
 		return Ok(None);
 	};
-	if length > MAX_FRAME {
+	if length > limit {
 		return Err(WireError::FrameTooLarge(length));
 	}
 	let mut bytes = vec![0u8; length];

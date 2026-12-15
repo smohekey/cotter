@@ -8,7 +8,7 @@ use std::{
 	time::Duration,
 };
 
-use cotter_rpc::MAX_IN_FLIGHT;
+use cotter_rpc::Limits;
 use cotter_rpc::{Cap, ClientConnection, Fault, FaultKind, Object, rpc, serve};
 use tokio::{
 	sync::{Notify, Semaphore},
@@ -305,12 +305,12 @@ async fn an_abandoned_call_does_not_export_its_parameters() {
 
 	// Fill the in-flight budget so the next call waits for a permit.
 	let mut holds = Vec::new();
-	for _ in 0..MAX_IN_FLIGHT {
+	for _ in 0..Limits::default().in_flight {
 		let proxy = client.proxy().clone();
 		holds.push(tokio::spawn(async move { proxy.hold().await }));
 	}
 	timeout(Duration::from_secs(1), async {
-		while started.load(Ordering::SeqCst) < MAX_IN_FLIGHT {
+		while started.load(Ordering::SeqCst) < Limits::default().in_flight {
 			tokio::time::sleep(Duration::from_millis(1)).await;
 		}
 	})
@@ -329,7 +329,7 @@ async fn an_abandoned_call_does_not_export_its_parameters() {
 		.await
 		.expect("the abandoned call exported its callback");
 
-	release.add_permits(MAX_IN_FLIGHT);
+	release.add_permits(Limits::default().in_flight);
 	for hold in holds {
 		let _ = hold.await;
 	}
