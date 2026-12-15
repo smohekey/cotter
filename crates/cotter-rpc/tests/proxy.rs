@@ -43,12 +43,13 @@ impl Caller for LocalCaller {
 		interface: u64,
 		method: u16,
 		params: Encoder<'a>,
-	) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
+	) -> BoxFuture<'a, Result<cotter_rpc::CallReply, Fault>> {
 		let object = self.object.clone();
 		let handles = self.handles();
 		Box::pin(async move {
 			let bytes = params(handles).map_err(|error| encode_fault(handles, error))?;
-			object.dispatch(interface, method, &bytes, handles).await
+			let reply = object.dispatch(interface, method, &bytes, handles).await?;
+			Ok(cotter_rpc::CallReply::new(reply, Arc::new(cotter_rpc::NoHandles)))
 		})
 	}
 }

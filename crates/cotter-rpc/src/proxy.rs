@@ -15,6 +15,39 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// abandoned before it is sent never grants capability references.
 pub type Encoder<'a> = Box<dyn FnOnce(&dyn Handles) -> capnp::Result<Vec<u8>> + Send + 'a>;
 
+/// The raw reply bytes plus the capability context that produced them.
+///
+/// Carrying the context with the reply keeps result decoding tied to the exact connection or
+/// object the call ran on, even if a lazy link reconnects while the caller is between the await
+/// and decoding a returned capability.
+pub struct CallReply {
+	bytes: Vec<u8>,
+	handles: Arc<dyn Handles>,
+}
+
+impl fmt::Debug for CallReply {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.debug_struct("CallReply").field("bytes", &self.bytes.len()).finish_non_exhaustive()
+	}
+}
+
+impl CallReply {
+	pub fn new(bytes: Vec<u8>, handles: Arc<dyn Handles>) -> Self {
+		Self {
+			bytes,
+			handles,
+		}
+	}
+
+	pub fn bytes(&self) -> &[u8] {
+		&self.bytes
+	}
+
+	pub fn handles(&self) -> &dyn Handles {
+		self.handles.as_ref()
+	}
+}
+
 /// The connection a generated client calls through.
 ///
 /// The wire core implements this; tests can implement it in-process. `target` is the object's
@@ -31,7 +64,7 @@ pub trait Caller: Send + Sync {
 		interface: u64,
 		method: u16,
 		params: Encoder<'a>,
-	) -> BoxFuture<'a, Result<Vec<u8>, Fault>>;
+	) -> BoxFuture<'a, Result<CallReply, Fault>>;
 
 	/// The capability context used to encode parameters and decode results.
 	///
@@ -69,7 +102,7 @@ impl Proxy {
 		interface: u64,
 		method: u16,
 		params: Encoder<'a>,
-	) -> Result<Vec<u8>, Fault> {
+	) -> Result<CallReply, Fault> {
 		self.caller.call(self.target, interface, method, params).await
 	}
 

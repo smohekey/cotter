@@ -2,7 +2,7 @@
 
 use std::{error::Error as StdError, fmt};
 
-use cotter_codec::Capnp;
+use cotter_codec::{Capnp, from_bytes, to_bytes};
 
 /// What went wrong, at the protocol level.
 #[derive(Capnp, Clone, Copy, PartialEq, Eq, Debug)]
@@ -18,6 +18,29 @@ pub enum FaultKind {
 	Undecodable,
 	Protocol,
 	ReExportUnsupported,
+	IncompatibleDaemon,
+}
+
+/// Why a running daemon refused this client, and what the user can do about it.
+///
+/// Carried by a [`Fault`] with kind [`FaultKind::IncompatibleDaemon`] when the handshake finds a
+/// different application fingerprint or the peer sends a rejecting handshake frame. A mismatch is
+/// never repaired automatically: the daemon may hold state, so restarting it is an explicit action.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IncompatibleDaemon {
+	/// The reason the daemon gave (or the fingerprint mismatch that was detected).
+	pub reason: String,
+	/// Whether the daemon process is still alive and holding the endpoint.
+	pub running: bool,
+	/// A suggested next action.
+	pub hint: String,
+}
+
+#[derive(Capnp, Clone, Debug, PartialEq, Eq)]
+struct IncompatibleDaemonPayload {
+	reason: String,
+	running: bool,
+	hint: String,
 }
 
 /// An error crossing the RPC boundary.
@@ -84,6 +107,46 @@ impl Fault {
 		Self::kind(FaultKind::ReExportUnsupported, message)
 	}
 
+	/// A handshake found a daemon speaking a different application protocol.
+	pub fn incompatible_daemon(
+		reason: impl Into<String>,
+		running: bool,
+		hint: impl Into<String>,
+	) -> Self {
+		let reason = reason.into();
+		let hint = hint.into();
+		let payload = IncompatibleDaemonPayload {
+			reason: reason.clone(),
+			running,
+			hint,
+		};
+		let app = to_bytes(&payload).unwrap_or_default();
+		Self {
+			kind: FaultKind::IncompatibleDaemon,
+			message: reason,
+			app,
+		}
+	}
+
+	/// Reads the structured payload of an [`IncompatibleDaemon`] fault, if this fault is one.
+	pub fn incompatible(&self) -> Option<IncompatibleDaemon> {
+		if self.kind != FaultKind::IncompatibleDaemon {
+			return None;
+		}
+		if let Ok(payload) = from_bytes::<IncompatibleDaemonPayload>(&self.app) {
+			return Some(IncompatibleDaemon {
+				reason: payload.reason,
+				running: payload.running,
+				hint: payload.hint,
+			});
+		}
+		Some(IncompatibleDaemon {
+			reason: self.message.clone(),
+			running: true,
+			hint: restart_hint(),
+		})
+	}
+
 	pub fn application(message: impl Into<String>, app: Vec<u8>) -> Self {
 		Self {
 			kind: FaultKind::Application,
@@ -109,6 +172,11 @@ impl fmt::Display for Fault {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		write!(formatter, "{:?}: {}", self.kind, self.message)
 	}
+}
+
+/// The default next step suggested for an incompatible daemon.
+pub fn restart_hint() -> String {
+	"stop the running daemon and retry so the new build can start".to_owned()
 }
 
 impl StdError for Fault {}

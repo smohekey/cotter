@@ -97,7 +97,21 @@ pub use capnp;
 #[cfg(any(feature = "client", feature = "server"))]
 pub use capnp_rpc;
 pub use cotter_core::{DAEMON_FLAG, SessionId, daemon_requested};
+pub use cotter_derive::application;
 pub use cotter_transport::{Address, AddressError, Connector, Listener, PipeName, UnixSocketPath};
+
+mod app;
+mod block_on;
+mod daemon;
+mod link;
+mod task;
+
+pub use app::{
+	Application, ApplicationConfig, ApplicationLifecycle, ApplicationRpc, ConnectionContext,
+	ConnectionId, DAEMON_ENV_VAR, SpawnPolicy, StartContext,
+};
+pub use block_on::block_on;
+pub use link::daemon_log_path;
 
 /// The RPC vocabulary and derives: `#[cotter::rpc]`, `cotter::rpc::Error`, and the runtime types.
 pub use cotter_rpc as rpc;
@@ -128,7 +142,6 @@ pub mod server {
 }
 
 /// The local transport for the current target: Unix sockets, or named pipes on Windows.
-#[cfg(any(feature = "client", feature = "server"))]
 pub mod local {
 	pub use cotter_transport_local::{
 		Listener as LocalListener, bind, connect, daemon_address, default_address, parse_address,
@@ -138,6 +151,11 @@ pub mod local {
 /// The imports a typical application needs.
 pub mod prelude {
 	pub use crate::{Address, SessionId};
+
+	pub use crate::{
+		Application, ApplicationConfig, ApplicationLifecycle, ApplicationRpc, ConnectionContext,
+		ConnectionId, SpawnPolicy, StartContext, block_on, rpc,
+	};
 
 	#[cfg(feature = "client")]
 	pub use crate::client::{AppCapability, Client};

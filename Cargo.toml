@@ -22,6 +22,7 @@ cotter-codec = { path = "crates/cotter-codec", version = "0.1.0-alpha.1" }
 cotter-codec-derive = { path = "crates/cotter-codec-derive", version = "0.1.0-alpha.1" }
 cotter-rpc = { path = "crates/cotter-rpc", version = "0.1.0-alpha.1" }
 cotter-rpc-derive = { path = "crates/cotter-rpc-derive", version = "0.1.0-alpha.1" }
+cotter-derive = { path = "crates/cotter-derive", version = "0.1.0-alpha.1" }
 cotter-core = { path = "crates/cotter-core", version = "0.1.0-alpha.1" }
 cotter-proto = { path = "crates/cotter-proto", version = "0.1.0-alpha.1" }
 cotter = { path = "crates/cotter", version = "0.1.0-alpha.1" }
@@ -39,7 +40,7 @@ capnp-rpc = "0.28"
 
 # Async runtime. Only the crates that touch a reactor ask for tokio; the vocabulary and schema
 # crates never do.
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
 convert_case = "0.10"
 

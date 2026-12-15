@@ -32,8 +32,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-	BoxFuture, Caller, Encoder, Fault, Limits, Object, Proxy,
+	BoxFuture, CallReply, Caller, Encoder, Fault, Limits, Object, Proxy,
 	cap::{CapInner, ReleaseOnDrop, RemoteCap},
+	error::restart_hint,
 	wire::{self, Call, Envelope, Frame, Hello, Outcome, Reject, Return, Welcome, WireError},
 };
 
@@ -93,6 +94,8 @@ struct Endpoint {
 	next_handle: AtomicU64,
 	next_request: AtomicU64,
 	cancellations: AtomicU64,
+	/// Wakes the idle timer when a frame is queued, for either direction.
+	activity: tokio::sync::Notify,
 	limits: Limits,
 	me: OnceLock<Weak<Endpoint>>,
 }
@@ -113,6 +116,7 @@ impl Endpoint {
 			next_handle: AtomicU64::new(ROOT_HANDLE + 1),
 			next_request: AtomicU64::new(0),
 			cancellations: AtomicU64::new(0),
+			activity: tokio::sync::Notify::new(),
 			limits,
 			me: OnceLock::new(),
 		});
@@ -122,6 +126,11 @@ impl Endpoint {
 
 	fn is_closed(&self) -> bool {
 		self.state.borrow().is_some()
+	}
+
+	/// Whether either direction still has a call awaiting its Return.
+	fn has_active_calls(&self) -> bool {
+		!self.pending.lock().unwrap().is_empty() || !self.requests.lock().unwrap().is_empty()
 	}
 
 	fn closed_fault(&self) -> Fault {
@@ -175,7 +184,10 @@ impl Endpoint {
 	fn send(&self, outgoing: Outgoing) -> Result<(), Fault> {
 		let writer = self.writer.lock().unwrap().clone();
 		match writer {
-			Some(writer) if writer.send(outgoing).is_ok() => Ok(()),
+			Some(writer) if writer.send(outgoing).is_ok() => {
+				self.activity.notify_one();
+				Ok(())
+			}
 			_ => Err(Fault::disconnected("the connection closed")),
 		}
 	}
@@ -247,7 +259,11 @@ impl Endpoint {
 
 	// ---- reading ----
 
-	async fn run<IO>(self: Arc<Self>, mut reader: ReadHalf<IO>) -> Result<(), Fault>
+	async fn run<IO>(
+		self: Arc<Self>,
+		mut reader: ReadHalf<IO>,
+		shutdown: Option<CancellationToken>,
+	) -> Result<(), Fault>
 	where
 		IO: AsyncRead + Unpin,
 	{
@@ -258,15 +274,49 @@ impl Endpoint {
 			Err(self.closed_fault())
 		} else {
 			loop {
-				let envelope = tokio::select! {
-					biased;
-					_ = state.changed() => break Err(self.closed_fault()),
-					frame = wire::read_frame_with(&mut reader, self.limits.frame) => match frame {
-						Ok(Some(envelope)) => envelope,
-						Ok(None) if self.role == Role::Server => break Ok(()),
-						Ok(None) => break Err(Fault::disconnected("the connection closed")),
-						Err(error) => break Err(error.into_fault()),
-					},
+				let frame = {
+					let read = wire::read_frame_with(&mut reader, self.limits.frame);
+					tokio::pin!(read);
+					loop {
+						let idle = self.limits.idle;
+						let shutdown_future = async {
+							match &shutdown {
+								Some(token) => token.cancelled().await,
+								None => std::future::pending::<()>().await,
+							}
+						};
+						tokio::pin!(shutdown_future);
+						let idle_sleep = async {
+							match idle {
+								Some(duration) => tokio::time::sleep(duration).await,
+								None => std::future::pending::<()>().await,
+							}
+						};
+						tokio::pin!(idle_sleep);
+						tokio::select! {
+							biased;
+							_ = state.changed() => break Err(self.closed_fault()),
+							_ = &mut shutdown_future => break Ok(None),
+							_ = self.activity.notified(), if idle.is_some() => {
+								// Traffic in either direction restarts the idle clock; keep the same
+								// in-progress read rather than canceling it.
+								continue;
+							}
+							_ = &mut idle_sleep, if idle.is_some() => {
+								if self.has_active_calls() {
+									continue;
+								}
+								break Ok(None);
+							}
+							result = &mut read => break result.map_err(WireError::into_fault),
+						}
+					}
+				};
+				let envelope = match frame {
+					Ok(Some(envelope)) => envelope,
+					Ok(None) if self.role == Role::Server => break Ok(()),
+					Ok(None) => break Err(Fault::disconnected("the connection closed")),
+					Err(fault) => break Err(fault),
 				};
 				if let Some(fault) = self.handle_frame(envelope, &mut tasks).await {
 					break Err(fault);
@@ -332,15 +382,17 @@ impl Endpoint {
 			}
 			Frame::Reject(Reject {
 				reason,
-				..
-			}) => Some(Fault::protocol(format!("the peer rejected the connection: {reason}"))),
+				running,
+			}) => Some(Fault::protocol(format!(
+				"the peer rejected the connection: {reason} (running: {running})"
+			))),
 			other => {
 				// Anything else after the handshake is a protocol error: name it, then close.
 				let reason = format!("unexpected {other:?} after the handshake");
 				let rejection = Envelope {
 					frame: Frame::Reject(Reject {
 						reason: reason.clone(),
-						running: false,
+						running: true,
 					}),
 				};
 				let _ = self.write(rejection).await;
@@ -379,7 +431,7 @@ impl Endpoint {
 			let rejection = Envelope {
 				frame: Frame::Reject(Reject {
 					reason: reason.clone(),
-					running: false,
+					running: true,
 				}),
 			};
 			let _ = self.write(rejection).await;
@@ -528,10 +580,14 @@ impl Caller for Endpoint {
 		interface: u64,
 		method: u16,
 		params: Encoder<'a>,
-	) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
+	) -> BoxFuture<'a, Result<CallReply, Fault>> {
 		if self.is_closed() {
 			return Box::pin(async { Err(Fault::disconnected("the connection closed")) });
 		}
+		let Some(handles) = self.me.get().and_then(Weak::upgrade) else {
+			return Box::pin(async { Err(Fault::internal("the connection has no owner")) });
+		};
+		let handles: Arc<dyn Handles> = handles;
 		let request = self.next_request.fetch_add(1, Ordering::Relaxed);
 		Box::pin(async move {
 			let mut state = self.state.subscribe();
@@ -601,7 +657,7 @@ impl Caller for Endpoint {
 			};
 			guard.sent = false;
 			drop(permit);
-			result?
+			Ok(CallReply::new(result??, handles))
 		})
 	}
 }
@@ -691,7 +747,7 @@ impl ClientConnection {
 		));
 		let reader_endpoint = endpoint.clone();
 		let reader_task = tokio::spawn(async move {
-			let _ = reader_endpoint.run(reader).await;
+			let _ = reader_endpoint.run(reader, None).await;
 		});
 		Ok(Self {
 			proxy: Proxy::new(endpoint.clone(), root),
@@ -703,6 +759,16 @@ impl ClientConnection {
 	/// The root proxy.
 	pub fn proxy(&self) -> &Proxy {
 		&self.proxy
+	}
+
+	/// Whether the connection has closed and later calls will fail with `Disconnected`.
+	pub fn is_closed(&self) -> bool {
+		self.endpoint.is_closed()
+	}
+
+	/// The capability context used to encode parameters and decode results on this connection.
+	pub fn handles(&self) -> &dyn Handles {
+		self.endpoint.as_ref()
 	}
 
 	/// How many inbound `Cancel` frames this connection has applied.
@@ -768,13 +834,57 @@ where
 	serve_with(io, object, application, Limits::default()).await
 }
 
-/// Serves one connection with explicit per-connection limits.
-pub async fn serve_with<IO>(
+/// One accepted server connection whose handshake has completed.
+///
+/// The runtime uses [`accept_with`] when it wants to run work between the handshake and the call
+/// loop (for example a `connected` lifecycle callback, or counting a successfully served
+/// connection). [`serve`] and [`serve_with`] are the convenience wrappers.
+pub struct ServerConnection<IO>
+where
+	IO: AsyncRead + AsyncWrite + Unpin,
+{
+	reader: ReadHalf<IO>,
+	endpoint: Arc<Endpoint>,
+	writer_task: JoinHandle<()>,
+}
+
+impl<IO> ServerConnection<IO>
+where
+	IO: AsyncRead + AsyncWrite + Unpin,
+{
+	/// Whether the connection has already closed.
+	pub fn is_closed(&self) -> bool {
+		self.endpoint.is_closed()
+	}
+
+	/// The capability context for encoders that need this connection's tables.
+	pub fn handles(&self) -> &dyn Handles {
+		self.endpoint.as_ref()
+	}
+
+	/// Runs the connection until the peer closes, the connection fails, an idle deadline fires,
+	/// or `shutdown` is cancelled. A clean close or cancellation drains in-flight handlers up to
+	/// the configured drain deadline before closing.
+	pub async fn run(self, shutdown: Option<CancellationToken>) -> Result<(), Fault> {
+		let result = self.endpoint.clone().run(self.reader, shutdown).await;
+		let _ = self.writer_task.await;
+		match self.endpoint.recorded_fault() {
+			Some(fault) => Err(fault),
+			None => result,
+		}
+	}
+}
+
+/// Accepts one server connection, runs the handshake, and returns the live connection.
+///
+/// The served object is exported at handle `1`. Closing the returned value or dropping it drops the
+/// connection's tasks and export table.
+pub async fn accept_with<IO>(
 	io: IO,
 	object: Arc<Object>,
 	application: u64,
 	limits: Limits,
-) -> Result<(), Fault>
+) -> Result<ServerConnection<IO>, Fault>
 where
 	IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -802,12 +912,40 @@ where
 		limits.frame,
 		limits.write,
 	));
-	let result = endpoint.clone().run(reader).await;
-	let _ = writer_task.await;
-	match endpoint.recorded_fault() {
-		Some(fault) => Err(fault),
-		None => result,
-	}
+	Ok(ServerConnection {
+		reader,
+		endpoint,
+		writer_task,
+	})
+}
+
+/// Serves one connection with explicit per-connection limits.
+pub async fn serve_with<IO>(
+	io: IO,
+	object: Arc<Object>,
+	application: u64,
+	limits: Limits,
+) -> Result<(), Fault>
+where
+	IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+	let connection = accept_with(io, object, application, limits).await?;
+	connection.run(None).await
+}
+
+/// Serves one connection until the peer closes or `shutdown` is cancelled.
+pub async fn serve_with_shutdown<IO>(
+	io: IO,
+	object: Arc<Object>,
+	application: u64,
+	limits: Limits,
+	shutdown: CancellationToken,
+) -> Result<(), Fault>
+where
+	IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+	let connection = accept_with(io, object, application, limits).await?;
+	connection.run(Some(shutdown)).await
 }
 
 /// Writes queued envelopes until the queue closes, failing the connection on a write error.
@@ -869,16 +1007,16 @@ where
 			root,
 		}) => {
 			if peer != application {
-				return Err(Fault::protocol(format!(
-					"handshake fingerprint mismatch: expected {application:#018x}, got {peer:#018x}"
-				)));
+				let reason =
+					format!("handshake fingerprint mismatch: expected {application:#018x}, got {peer:#018x}");
+				return Err(Fault::incompatible_daemon(reason, true, restart_hint()));
 			}
 			Ok(root)
 		}
 		Frame::Reject(Reject {
 			reason,
-			..
-		}) => Err(Fault::protocol(format!("handshake rejected: {reason}"))),
+			running,
+		}) => Err(Fault::incompatible_daemon(reason, running, restart_hint())),
 		other => Err(Fault::protocol(format!("expected Welcome, got {other:?}"))),
 	}
 }
@@ -909,7 +1047,7 @@ where
 			let reject = Envelope {
 				frame: Frame::Reject(Reject {
 					reason: format!("expected Hello, got {other:?}"),
-					running: false,
+					running: true,
 				}),
 			};
 			wire::write_frame_with(writer, &reject, frame).await.map_err(WireError::into_fault)?;
@@ -919,16 +1057,16 @@ where
 	if envelope_version != wire::ENVELOPE_VERSION || peer != application {
 		let reason = if envelope_version != wire::ENVELOPE_VERSION {
 			format!(
-				"unsupported envelope version {envelope_version}, expected {}",
+				"handshake mismatch: unsupported envelope version {envelope_version}, expected {}",
 				wire::ENVELOPE_VERSION
 			)
 		} else {
-			format!("expected application {application:#018x}, got {peer:#018x}")
+			format!("handshake mismatch: expected application {application:#018x}, got {peer:#018x}")
 		};
 		let reject = Envelope {
 			frame: Frame::Reject(Reject {
 				reason: reason.clone(),
-				running: false,
+				running: true,
 			}),
 		};
 		wire::write_frame_with(writer, &reject, frame).await.map_err(WireError::into_fault)?;
@@ -1418,8 +1556,11 @@ mod tests {
 		match envelope.frame {
 			Frame::Reject(Reject {
 				reason,
-				..
-			}) => assert!(reason.contains("duplicate request id"), "{reason}"),
+				running,
+			}) => {
+				assert!(reason.contains("duplicate request id"), "{reason}");
+				assert!(running, "a connection-level rejection leaves the server running");
+			}
 			other => panic!("expected Reject, got {other:?}"),
 		}
 		let end = super::wire::read_frame(&mut reader).await.expect("read");
@@ -1435,6 +1576,40 @@ mod tests {
 			.expect_err("a duplicate request id must fail the connection");
 		assert_eq!(error.kind, FaultKind::Protocol);
 		assert!(error.message.contains("duplicate request id"), "{error:?}");
+	}
+
+	#[tokio::test]
+	async fn a_reject_handshake_frame_preserves_its_running_flag() {
+		let (client_io, server_io) = duplex(64 * 1024);
+		let (mut server_reader, mut server_writer) = split(server_io);
+		let server = tokio::spawn(async move {
+			super::wire::write_prelude(&mut server_writer).await.expect("prelude");
+			super::wire::read_prelude(&mut server_reader).await.expect("prelude");
+			let envelope =
+				super::wire::read_frame(&mut server_reader).await.expect("read").expect("frame");
+			assert!(matches!(envelope.frame, Frame::Hello(_)));
+			super::wire::write_frame(
+				&mut server_writer,
+				&Envelope {
+					frame: Frame::Reject(Reject {
+						reason: "old protocol".to_owned(),
+						running: false,
+					}),
+				},
+			)
+			.await
+			.expect("reject");
+		});
+
+		let error = ClientConnection::connect(client_io, 0x1234)
+			.await
+			.expect_err("a reject frame must fail the handshake");
+		assert_eq!(error.kind, FaultKind::IncompatibleDaemon);
+		let incompatible = error.incompatible().expect("structured incompatible-daemon fault");
+		assert_eq!(incompatible.reason, "old protocol");
+		assert!(!incompatible.running, "the peer's running flag is carried through");
+		assert!(!incompatible.hint.is_empty());
+		server.await.expect("server task");
 	}
 
 	#[tokio::test]
@@ -1466,7 +1641,7 @@ mod tests {
 				&Envelope {
 					frame: Frame::Reject(Reject {
 						reason: "duplicate request id 1".to_owned(),
-						running: false,
+						running: true,
 					}),
 				},
 			)
@@ -1608,8 +1783,11 @@ mod tests {
 		match writer_rx.try_recv().expect("reject").envelope.frame {
 			Frame::Reject(Reject {
 				reason,
-				..
-			}) => assert!(reason.contains("unexpected"), "{reason}"),
+				running,
+			}) => {
+				assert!(reason.contains("unexpected"), "{reason}");
+				assert!(running, "a protocol rejection closes the connection, not the process");
+			}
 			other => panic!("expected Reject, got {other:?}"),
 		}
 	}

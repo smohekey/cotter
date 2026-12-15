@@ -8,8 +8,8 @@ use crate::{Fault, wire};
 ///
 /// `serve` and `connect` use [`Default`]; `serve_with` and `connect_with` take a custom value.
 /// The frame limit applies to every envelope, including the handshake. The handshake deadline
-/// bounds the negotiation; post-handshake idle connections are not bounded, because a client may
-/// legitimately wait for server-initiated calls, and the daemon's connection policy owns that.
+/// bounds the negotiation; an idle connection is unbounded by default unless [`idle`](Self::idle)
+/// is set, because a client may legitimately wait for server-initiated calls.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
 	/// Maximum concurrent calls in each direction.
@@ -26,6 +26,9 @@ pub struct Limits {
 	pub write: Option<Duration>,
 	/// How long the handshake exchange may take before the connection fails; `None` disables it.
 	pub handshake: Option<Duration>,
+	/// How long a post-handshake connection may sit with no frames and no calls in flight before
+	/// it closes cleanly; `None` (the default) leaves idle connections unbounded.
+	pub idle: Option<Duration>,
 }
 
 impl Default for Limits {
@@ -37,6 +40,7 @@ impl Default for Limits {
 			drain: Duration::from_secs(30),
 			write: Some(Duration::from_secs(30)),
 			handshake: Some(Duration::from_secs(30)),
+			idle: None,
 		}
 	}
 }
@@ -51,6 +55,9 @@ impl Limits {
 		}
 		if matches!(self.handshake, Some(duration) if duration.is_zero()) {
 			return Err(Fault::internal("connection limits: handshake must be non-zero or None"));
+		}
+		if matches!(self.idle, Some(duration) if duration.is_zero()) {
+			return Err(Fault::internal("connection limits: idle must be non-zero or None"));
 		}
 		Ok(())
 	}

@@ -13,6 +13,7 @@ use std::{
 
 use cotter_rpc::{
 	Cap, ClientConnection, Error, Fault, FaultKind, Limits, Object, rpc, serve, serve_with,
+	serve_with_shutdown,
 };
 use tokio::{
 	io::{AsyncRead, AsyncWrite, DuplexStream},
@@ -125,9 +126,100 @@ async fn handshake_rejects_a_different_fingerprint() {
 	let error = ClientConnection::connect(client_io, application ^ 1)
 		.await
 		.expect_err("mismatch must be rejected");
-	assert_eq!(error.kind, FaultKind::Protocol);
-	assert!(error.to_string().contains("handshake"), "{error}");
+	assert_eq!(error.kind, FaultKind::IncompatibleDaemon);
+	let incompatible = error.incompatible().expect("structured incompatible-daemon fault");
+	assert!(incompatible.reason.contains("handshake"), "{incompatible:?}");
+	assert!(incompatible.running, "the daemon that answered is still running");
+	assert!(!incompatible.hint.is_empty());
 
+	let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
+}
+
+#[tokio::test]
+async fn cancellation_shuts_down_a_served_connection_cleanly() {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <EchoService as Echo>::interface_id();
+	let object = Arc::new(Object::new().implements_echo(EchoService));
+	let shutdown = tokio_util::sync::CancellationToken::new();
+	let server = tokio::spawn(serve_with_shutdown(
+		server_io,
+		object,
+		application,
+		Limits::default(),
+		shutdown.clone(),
+	));
+	let client = ClientConnection::connect(client_io, application).await.expect("connect");
+	assert_eq!(client.ping(5).await.expect("ping"), 5);
+
+	shutdown.cancel();
+	let result = tokio::time::timeout(Duration::from_secs(1), server)
+		.await
+		.expect("serve timed out")
+		.expect("server task");
+	assert!(result.is_ok(), "{result:?}");
+
+	let error = tokio::time::timeout(Duration::from_secs(1), client.ping(6))
+		.await
+		.expect("call timed out")
+		.expect_err("the shut-down connection must fail later calls");
+	assert_eq!(error.kind, FaultKind::Disconnected);
+}
+
+#[tokio::test]
+async fn an_idle_connection_closes_after_the_configured_timeout() {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <EchoService as Echo>::interface_id();
+	let object = Arc::new(Object::new().implements_echo(EchoService));
+	let limits = Limits {
+		idle: Some(Duration::from_millis(50)),
+		..Limits::default()
+	};
+	let server = tokio::spawn(serve_with(server_io, object, application, limits));
+	let client = ClientConnection::connect(client_io, application).await.expect("connect");
+	assert_eq!(client.ping(1).await.expect("ping"), 1);
+
+	// Keep the client alive and quiet: only the idle deadline can close the server connection.
+	let result = tokio::time::timeout(Duration::from_secs(1), server)
+		.await
+		.expect("the idle connection did not close")
+		.expect("server task");
+	assert!(result.is_ok(), "{result:?}");
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+	while !client.is_closed() && tokio::time::Instant::now() < deadline {
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	assert!(client.is_closed());
+}
+
+#[rpc]
+trait Slow {
+	async fn nap(&self) -> Result<u32, Fault>;
+}
+
+struct SlowService;
+
+impl Slow for SlowService {
+	async fn nap(&self) -> Result<u32, Fault> {
+		tokio::time::sleep(Duration::from_millis(120)).await;
+		Ok(7)
+	}
+}
+
+#[tokio::test]
+async fn idle_does_not_close_a_connection_with_an_in_flight_call() {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <SlowService as Slow>::interface_id();
+	let object = Arc::new(Object::new().implements_slow(SlowService));
+	let limits = Limits {
+		idle: Some(Duration::from_millis(30)),
+		..Limits::default()
+	};
+	let server = tokio::spawn(serve_with(server_io, object, application, limits));
+	let client =
+		ClientConnection::connect_with(client_io, application, limits).await.expect("connect");
+
+	assert_eq!(client.nap().await.expect("the in-flight call must finish"), 7);
+	drop(client);
 	let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
 }
 

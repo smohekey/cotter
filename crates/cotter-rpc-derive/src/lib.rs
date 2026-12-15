@@ -194,19 +194,20 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 
 		let params_value = quote! { #params_ident { #(#arg_idents),* } };
 		let decode_out = quote! {
-			#codec::from_bytes_with::<#results_ident>(&out, self.capability_handles())
+			let out = reply.bytes();
+			let results: #results_ident = #codec::from_bytes_with::<#results_ident>(out, reply.handles())
 				.map_err(|error| #rpc::decode_error::<#error>(
 					#rpc::Fault::decode_error(error.to_string())
-				))?
+				))?;
 		};
 		let return_value = if is_unit(value) {
 			quote! {
-				let _: #results_ident = #decode_out;
+				#decode_out
 				::std::result::Result::Ok(())
 			}
 		} else {
 			quote! {
-				let results: #results_ident = #decode_out;
+				#decode_out
 				::std::result::Result::Ok(results.value)
 			}
 		};
@@ -216,7 +217,7 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 		proxy_methods.push(quote! {
 			async #signature {
 				let params = #params_value;
-				let out = self
+				let reply = self
 					.call(
 						<Self as #ident>::interface_id(),
 						#ordinal,
@@ -330,6 +331,7 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 	let register_ident = format_ident!("__Cotter{}Register", plain_ident);
 	let object_ext_ident = format_ident!("__Cotter{}ObjectExt", plain_ident);
 	let implements_ident = format_ident!("implements_{}", snake);
+	let implements_shared_ident = format_ident!("implements_{}_shared", snake);
 	let client_alias = format_ident!("{}Client", plain_ident);
 
 	let (super_parts, super_service_bounds) = supertrait_registers(&item)?;
@@ -417,6 +419,10 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 			fn #implements_ident<T>(self, service: T) -> Self
 			where
 				T: #service_ident;
+
+			fn #implements_shared_ident<T>(self, service: ::std::sync::Arc<T>) -> Self
+			where
+				T: #service_ident;
 		}
 
 		impl #object_ext_ident for #rpc::Object {
@@ -425,6 +431,13 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 				T: #service_ident,
 			{
 				self.with_parts(<T as #register_ident>::parts(::std::sync::Arc::new(service)))
+			}
+
+			fn #implements_shared_ident<T>(self, service: ::std::sync::Arc<T>) -> Self
+			where
+				T: #service_ident,
+			{
+				self.with_parts(<T as #register_ident>::parts(service))
 			}
 		}
 

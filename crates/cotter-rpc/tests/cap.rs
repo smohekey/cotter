@@ -66,7 +66,7 @@ impl Caller for UnusedCaller {
 		_interface: u64,
 		_method: u16,
 		_params: Encoder<'a>,
-	) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
+	) -> BoxFuture<'a, Result<cotter_rpc::CallReply, Fault>> {
 		Box::pin(async { Err(Fault::internal("unused")) })
 	}
 }

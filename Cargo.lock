@@ -72,11 +72,24 @@ dependencies = [
  "cotter-client",
  "cotter-codec",
  "cotter-core",
+ "cotter-derive",
  "cotter-proto",
  "cotter-rpc",
  "cotter-server",
  "cotter-transport",
  "cotter-transport-local",
+ "rustix",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "cotter-app-probe"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "cotter",
+ "tokio",
+ "tokio-util",
 ]
 
 [[package]]
@@ -119,6 +132,17 @@ name = "cotter-core"
 version = "0.1.0-alpha.1"
 dependencies = [
  "thiserror",
+]
+
+[[package]]
+name = "cotter-derive"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "convert_case",
+ "proc-macro-crate",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

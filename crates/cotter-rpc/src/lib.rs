@@ -31,14 +31,17 @@ mod proxy;
 mod wire;
 
 pub use cap::{Cap, CapInterface};
-pub use connection::{ClientConnection, serve, serve_with};
+pub use connection::{
+	ClientConnection, ServerConnection, accept_with, serve, serve_with, serve_with_shutdown,
+};
 pub use error::{
-	Error, ErrorEncoder, ErrorReader, Fault, FaultKind, decode_error, encode_error, encode_fault,
+	Error, ErrorEncoder, ErrorReader, Fault, FaultKind, IncompatibleDaemon, decode_error,
+	encode_error, encode_fault, restart_hint,
 };
 pub use limits::Limits;
 pub use object::Object;
 pub use part::Part;
-pub use proxy::{BoxFuture, Caller, Encoder, Proxy};
+pub use proxy::{BoxFuture, CallReply, Caller, Encoder, Proxy};
 
 /// Runtime paths used by generated code. Not a stable API.
 #[doc(hidden)]
