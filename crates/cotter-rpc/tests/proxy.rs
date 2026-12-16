@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use cotter_rpc::{BoxFuture, Caller, Encoder, Fault, FaultKind, Object, Proxy, encode_fault, rpc};
+use cotter_rpc::{
+	BoxFuture, Caller, Encoder, Fault, FaultKind, Object, Proxy, Reply, encode_fault, rpc,
+};
 
 #[rpc]
 trait Counter {
@@ -49,7 +51,10 @@ impl Caller for LocalCaller {
 		Box::pin(async move {
 			let bytes = params(handles).map_err(|error| encode_fault(handles, error))?;
 			let reply = object.dispatch(interface, method, &bytes, handles).await?;
-			Ok(cotter_rpc::CallReply::new(reply, Arc::new(cotter_rpc::NoHandles)))
+			let Reply::Value(bytes) = reply else {
+				return Err(Fault::internal("expected a value reply"));
+			};
+			Ok(cotter_rpc::CallReply::new(bytes, Arc::new(cotter_rpc::NoHandles)))
 		})
 	}
 }

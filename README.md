@@ -142,6 +142,61 @@ implementations.
 
 <!-- cargo-rdme end -->
 
+## Streams
+
+Methods marked `#[stream]` return a typed stream that runs over the same connection:
+
+```rust
+use cotter::rpc::{Capnp, Fault, Error, Stream, StreamMode, rpc};
+
+#[derive(Capnp)]
+struct Event {
+    seq: u32,
+    message: String,
+}
+
+#[derive(Debug, Error)]
+enum EventsError {
+    Stopped,
+    #[cotter(protocol)]
+    Protocol(Fault),
+}
+
+#[rpc]
+trait Events {
+    #[stream]
+    async fn watch(&self, count: u32) -> Result<Stream<Event, EventsError>, EventsError>;
+}
+```
+
+The service builds a local stream with `Stream::channel(mode)` (returning a `StreamSender` and
+`Stream` pair) or `Stream::spawn(mode, |tx| async move { ... })`, which owns and cancels the
+producer task with the stream. The producer chooses its buffering policy:
+
+- `StreamMode::reliable(window)` applies credit-window backpressure; `send().await` waits for buffer
+  space.
+- `StreamMode::drop_oldest(capacity)` and `StreamMode::drop_newest(capacity)` drop on overflow
+  without blocking the producer.
+- `StreamMode::coalescing(capacity, merge)` merges the incoming item into the buffered tail when
+  full.
+
+The client receives a `Stream<T, E>` implementing `futures_core::Stream<Item = Result<T, E>>` and an
+inherent `next().await`. Items are `Ok(T)`; an application error is a terminal `Err(E)` followed by
+`None`, while a failed startup is the outer `Result::Err(E)`. Dropping the client stream cancels the
+producer. Connection loss ends live streams with `Disconnected` and never replays them; explicit
+shutdown ends them with `Fault::shutdown()`, and a clean half-close lets streams drain within the
+connection drain deadline. Stream items may contain `Cap` fields with the same export/import and
+release semantics as ordinary results. `Limits::streams` bounds concurrent streams and
+`Limits::stream_window` bounds the requested window.
+
+`examples/events/` is the minimal streaming example:
+
+```sh
+cargo run -p cotter-example-events -- watch 3
+cargo run -p cotter-example-events -- watch 0
+cargo run -p cotter-example-events -- fail 2
+```
+
 ## Status
 
 `0.2.0-alpha.1` is the RPC v2 rewrite. Cap'n Proto is still the layout and serialization format, but
@@ -164,8 +219,8 @@ platform `cfg`s.
 | --- | --- | --- |
 | `cotter` | `crates/cotter` | Facade: `Application`, lifecycle, lazy link, daemon spawn/entry, `block_on`, transport re-exports, RPC re-exports. |
 | `cotter-derive` | `crates/cotter-derive` | `#[cotter::application(rpc = crate::Root)]` bridge. |
-| `cotter-rpc` | `crates/cotter-rpc` | Wire envelope, handshake, framing, capability tables, `Limits`, proxies and dispatch, error boundary. |
-| `cotter-rpc-derive` | `crates/cotter-rpc-derive` | `#[rpc]` trait rewrite, clients, dispatch parts, fingerprints, `#[derive(Error)]`. |
+| `cotter-rpc` | `crates/cotter-rpc` | Wire envelope, handshake, framing, capability tables, stream runtime, `Limits`, proxies and dispatch, error boundary. |
+| `cotter-rpc-derive` | `crates/cotter-rpc-derive` | `#[rpc]` trait rewrite, `#[stream]` methods, clients, dispatch parts, fingerprints, `#[derive(Error)]`. |
 | `cotter-codec` | `crates/cotter-codec` | Cap'n Proto layout and encoding for plain Rust types, fingerprints, capability encode/decode context. |
 | `cotter-codec-derive` | `crates/cotter-codec-derive` | `#[derive(Capnp)]`. |
 | `cotter-transport` | `crates/cotter-transport` | `Address`, and the runtime-neutral `Listener`/`Connector` traits over `futures::io`. |
@@ -183,6 +238,11 @@ The examples are the end-to-end applications:
 - `examples/greet/` — the minimal one-shot application: one root trait, `Application::new()`,
   `Deref`, `block_on`, and no daemon left behind. Run it with
   `cargo run -p cotter-example-greet -- cotter`.
+- `examples/events/` — a minimal `#[stream]` application: reliable server-to-client events, a
+  startup error, and a terminal stream error. Try:
+  `cargo run -p cotter-example-events -- watch 3`,
+  `cargo run -p cotter-example-events -- watch 0`, or
+  `cargo run -p cotter-example-events -- fail 2`.
 - `examples/counter/` — the application-owned session pattern: create/attach/detach, session
   capabilities, generation guards, takeover, sweep, and a tracked keepalive task. Try:
 
@@ -214,6 +274,10 @@ needed to build the workspace.
 - **Bidirectional, no re-export or promise pipelining.** Both ends dispatch inbound calls and can
   pass callbacks; a capability received from the peer cannot be encoded back
   (`ReExportUnsupported`). Client methods are async and return owned values.
+- **Streams are first-class.** `#[stream]` methods return `Result<Stream<T, E>, E>`; items and
+  terminal errors travel as dedicated stream frames with a producer-selected credit window or
+  lossy/coalescing policy. A stream is tied to its connection: cancellation, shutdown, and
+  disconnect have explicit outcomes, with no replay or reconnect magic.
 - **One duplex endpoint.** `serve` and `ClientConnection` share an `Endpoint` that owns the
   ordered writer queue bounded by both envelope count and queued frame bytes, the outgoing request
   table, incoming cancellation tokens, the export table, and the connection state watch. Reader and

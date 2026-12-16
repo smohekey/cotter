@@ -22,24 +22,43 @@ use std::{
 
 use futures_util::FutureExt;
 
-use cotter_codec::{Handles, capnp};
+use cotter_codec::{Handles, capnp, from_bytes, to_bytes};
 
 use tokio::{
 	io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf, split},
-	sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+	sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
 	task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-	BoxFuture, CallReply, Caller, Encoder, Fault, Limits, Object, Proxy,
+	BoxFuture, CallReply, Caller, Encoder, Fault, Limits, Object, Proxy, RawStream, Reply,
+	StreamDecoder,
 	cap::{CapInner, ReleaseOnDrop, RemoteCap},
 	error::restart_hint,
-	wire::{self, Call, Envelope, Frame, Hello, Outcome, Reject, Return, Welcome, WireError},
+	stream::{RemoteQueue, StreamReply, StreamStep},
+	wire::{
+		self, Call, Envelope, Frame, Hello, Outcome, Reject, Return, StreamCredit, StreamEnd,
+		StreamItem, StreamStart, Welcome, WireError,
+	},
 };
 
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Vec<u8>, Fault>>>>>;
 type Requests = Arc<Mutex<HashMap<u64, CancellationToken>>>;
+type OutboundStreams = Arc<Mutex<HashMap<u64, OutboundStream>>>;
+type InboundStreams = Arc<Mutex<HashMap<u64, Arc<InboundStream>>>>;
+
+struct OutboundStream {
+	queue: Arc<RemoteQueue>,
+	decoder: StreamDecoder,
+	start: Option<oneshot::Sender<Result<u32, Fault>>>,
+}
+
+struct InboundStream {
+	window: u32,
+	credits: Mutex<u32>,
+	credit_notify: Notify,
+}
 
 /// The handle the served object is exported under.
 const ROOT_HANDLE: u64 = 1;
@@ -86,10 +105,13 @@ thread_local! {
 }
 
 /// One end of a connection: both halves of the protocol, for either role.
-struct Endpoint {
+pub(crate) struct Endpoint {
 	role: Role,
 	/// Set when the connection stops, waking slot waiters and pending calls.
 	state: watch::Sender<Option<Fault>>,
+	/// Cancelled only for an explicit graceful shutdown, ending active stream pumps with a
+	/// terminal shutdown fault instead of waiting for the drain deadline.
+	stream_shutdown: CancellationToken,
 	/// The writer's own failure, which outranks the reader's stop reason.
 	fault: Mutex<Option<Fault>>,
 	/// Taken out to let the writer drain and exit.
@@ -99,6 +121,10 @@ struct Endpoint {
 	permits: Arc<Semaphore>,
 	pending: Pending,
 	requests: Requests,
+	/// Streams this endpoint initiated and is consuming.
+	outbound_streams: OutboundStreams,
+	/// Streams this endpoint is serving to the peer.
+	inbound_streams: InboundStreams,
 	exports: Mutex<HashMap<u64, Export>>,
 	next_handle: AtomicU64,
 	next_request: AtomicU64,
@@ -115,6 +141,7 @@ impl Endpoint {
 		let endpoint = Arc::new(Self {
 			role,
 			state,
+			stream_shutdown: CancellationToken::new(),
 			fault: Mutex::new(None),
 			writer: Mutex::new(Some(writer)),
 			queue: Arc::new(Semaphore::new(limits.queued)),
@@ -122,6 +149,8 @@ impl Endpoint {
 			permits: Arc::new(Semaphore::new(limits.in_flight)),
 			pending: Arc::new(Mutex::new(HashMap::new())),
 			requests: Arc::new(Mutex::new(HashMap::new())),
+			outbound_streams: Arc::new(Mutex::new(HashMap::new())),
+			inbound_streams: Arc::new(Mutex::new(HashMap::new())),
 			exports: Mutex::new(HashMap::new()),
 			next_handle: AtomicU64::new(ROOT_HANDLE + 1),
 			next_request: AtomicU64::new(0),
@@ -140,7 +169,9 @@ impl Endpoint {
 
 	/// Whether either direction still has a call awaiting its Return.
 	fn has_active_calls(&self) -> bool {
-		!self.pending.lock().unwrap().is_empty() || !self.requests.lock().unwrap().is_empty()
+		!self.pending.lock().unwrap().is_empty()
+			|| !self.requests.lock().unwrap().is_empty()
+			|| !self.outbound_streams.lock().unwrap().is_empty()
 	}
 
 	fn closed_fault(&self) -> Fault {
@@ -206,7 +237,7 @@ impl Endpoint {
 	}
 
 	/// Queues one envelope once its count and byte slots are free.
-	async fn write(&self, envelope: Envelope) -> Result<(), Fault> {
+	pub(crate) async fn write(&self, envelope: Envelope) -> Result<(), Fault> {
 		let bytes = self.encode(&envelope)?;
 		let mut state = self.state.subscribe();
 		if state.borrow().is_some() {
@@ -338,6 +369,196 @@ impl Endpoint {
 		drop(removed);
 	}
 
+	fn fail_outbound_streams(&self, fault: Fault) {
+		let entries: Vec<OutboundStream> = {
+			let mut streams = self.outbound_streams.lock().unwrap();
+			streams.drain().map(|(_, entry)| entry).collect()
+		};
+		for mut entry in entries {
+			if let Some(start) = entry.start.take() {
+				let _ = start.send(Err(fault.clone()));
+			}
+			entry.queue.finish(Some(fault.clone()));
+		}
+	}
+
+	pub(crate) fn cancel_outbound_stream(&self, request: u64) {
+		let removed = self.outbound_streams.lock().unwrap().remove(&request).is_some();
+		if removed {
+			self.try_write(Envelope {
+				frame: Frame::Cancel(request),
+			});
+		}
+	}
+
+	fn end_outbound_stream(&self, request: u64, fault: Option<Fault>, cancel_peer: bool) {
+		let entry = self.outbound_streams.lock().unwrap().remove(&request);
+		if let Some(mut entry) = entry {
+			if let Some(start) = entry.start.take() {
+				let start_fault =
+					fault.clone().unwrap_or_else(|| Fault::protocol("the stream ended before it started"));
+				let _ = start.send(Err(start_fault));
+			}
+			entry.queue.finish(fault);
+		}
+		if cancel_peer {
+			self.try_write(Envelope {
+				frame: Frame::Cancel(request),
+			});
+		}
+	}
+
+	fn accept_stream_start(&self, request: u64, outcome: Outcome) {
+		let start = {
+			let mut streams = self.outbound_streams.lock().unwrap();
+			let Some(entry) = streams.get_mut(&request) else {
+				return;
+			};
+			entry.start.take()
+		};
+		let Some(start) = start else {
+			return;
+		};
+		match outcome {
+			Outcome::Ok(bytes) => {
+				let descriptor = match from_bytes::<StreamStart>(&bytes) {
+					Ok(descriptor) => descriptor,
+					Err(error) => {
+						let fault = Fault::decode_error(error.to_string());
+						self.end_outbound_stream(request, Some(fault.clone()), true);
+						let _ = start.send(Err(fault));
+						return;
+					}
+				};
+				if descriptor.window == 0 || descriptor.window > self.limits.stream_window {
+					let fault = Fault::protocol(format!("invalid stream window {}", descriptor.window));
+					self.end_outbound_stream(request, Some(fault.clone()), true);
+					let _ = start.send(Err(fault));
+					return;
+				}
+				let queue =
+					self.outbound_streams.lock().unwrap().get(&request).map(|entry| entry.queue.clone());
+				let Some(queue) = queue else {
+					let _ = start.send(Err(Fault::disconnected("the connection closed")));
+					return;
+				};
+				queue.start(descriptor.window);
+				if start.send(Ok(descriptor.window)).is_err() {
+					self.end_outbound_stream(
+						request,
+						Some(Fault::disconnected("the caller dropped the stream")),
+						true,
+					);
+				}
+			}
+			Outcome::Err(fault) => {
+				self.outbound_streams.lock().unwrap().remove(&request);
+				let _ = start.send(Err(fault));
+			}
+		}
+	}
+
+	fn accept_stream_item(self: &Arc<Self>, request: u64, bytes: Vec<u8>) -> Option<Fault> {
+		let target = {
+			let streams = self.outbound_streams.lock().unwrap();
+			streams.get(&request).map(|entry| (entry.queue.clone(), entry.decoder.clone()))
+		};
+		let (queue, decoder) = target?;
+		let handles: &dyn Handles = self.as_ref();
+		match decoder(&bytes, handles) {
+			Ok(value) => queue.push(value).err(),
+			Err(fault) => {
+				self.end_outbound_stream(request, Some(fault), true);
+				None
+			}
+		}
+	}
+
+	async fn pump_stream(
+		self: &Arc<Self>,
+		request: u64,
+		mut stream: StreamReply,
+		state: Arc<InboundStream>,
+		token: CancellationToken,
+	) {
+		let terminal: Option<Fault> = 'pump: loop {
+			loop {
+				if token.is_cancelled() {
+					return;
+				}
+				if self.stream_shutdown.is_cancelled() {
+					break 'pump Some(Fault::shutdown());
+				}
+				let has_credit = {
+					let mut credits = state.credits.lock().unwrap();
+					if *credits > 0 {
+						*credits -= 1;
+						true
+					} else {
+						false
+					}
+				};
+				if has_credit {
+					break;
+				}
+				tokio::select! {
+					biased;
+					_ = token.cancelled() => return,
+					_ = self.stream_shutdown.cancelled() => break 'pump Some(Fault::shutdown()),
+					_ = state.credit_notify.notified() => {}
+				}
+			}
+
+			let handles: &dyn Handles = self.as_ref();
+			let step = tokio::select! {
+				biased;
+				_ = token.cancelled() => return,
+				_ = self.stream_shutdown.cancelled() => break 'pump Some(Fault::shutdown()),
+				step = AssertUnwindSafe(stream.next(handles)).catch_unwind() => step,
+			};
+			let step = match step {
+				Ok(step) => step,
+				Err(_) => {
+					let grants = take_deferred_grants();
+					for handle in grants {
+						self.release(handle);
+					}
+					StreamStep::End(Some(Fault::internal("stream item encode panicked")))
+				}
+			};
+			match step {
+				StreamStep::Item {
+					bytes,
+					grants,
+				} => {
+					let mut grant_guard = GrantGuard {
+						endpoint: self,
+						handles: grants,
+						committed: false,
+					};
+					let envelope = Envelope {
+						frame: Frame::StreamItem(StreamItem {
+							request,
+							item: bytes,
+						}),
+					};
+					if self.write(envelope).await.is_err() {
+						return;
+					}
+					grant_guard.commit();
+				}
+				StreamStep::End(fault) => break 'pump fault,
+			}
+		};
+		let envelope = Envelope {
+			frame: Frame::StreamEnd(StreamEnd {
+				request,
+				fault: terminal,
+			}),
+		};
+		let _ = self.write(envelope).await;
+	}
+
 	// ---- reading ----
 
 	async fn run<IO>(
@@ -350,6 +571,7 @@ impl Endpoint {
 	{
 		let mut tasks: JoinSet<()> = JoinSet::new();
 		let mut state = self.state.subscribe();
+		let mut shutting_down = false;
 		let outcome = if state.borrow().is_some() {
 			// The connection stopped before this reader subscribed; `changed` would never fire.
 			Err(self.closed_fault())
@@ -377,7 +599,10 @@ impl Endpoint {
 						tokio::select! {
 							biased;
 							_ = state.changed() => break Err(self.closed_fault()),
-							_ = &mut shutdown_future => break Ok(None),
+							_ = &mut shutdown_future => {
+								shutting_down = true;
+								break Ok(None);
+							}
 							_ = self.activity.notified(), if idle.is_some() => {
 								// Traffic in either direction restarts the idle clock; keep the same
 								// in-progress read rather than canceling it.
@@ -404,6 +629,16 @@ impl Endpoint {
 				}
 			}
 		};
+
+		if shutting_down {
+			self.stream_shutdown.cancel();
+		}
+		let stream_fault = outcome
+			.as_ref()
+			.err()
+			.cloned()
+			.unwrap_or_else(|| Fault::disconnected("the connection closed"));
+		self.fail_outbound_streams(stream_fault);
 
 		// A server drains in-flight handlers after a clean half-close so the peer still gets its
 		// responses, bounded by the drain deadline; any failure aborts them. A client stops at once.
@@ -442,12 +677,15 @@ impl Endpoint {
 				request,
 				outcome,
 			}) => {
-				let sender = self.pending.lock().unwrap().remove(&request)?;
-				let result = match outcome {
-					Outcome::Ok(bytes) => Ok(bytes),
-					Outcome::Err(fault) => Err(fault),
-				};
-				let _ = sender.send(result);
+				if let Some(sender) = self.pending.lock().unwrap().remove(&request) {
+					let result = match outcome {
+						Outcome::Ok(bytes) => Ok(bytes),
+						Outcome::Err(fault) => Err(fault),
+					};
+					let _ = sender.send(result);
+				} else {
+					self.accept_stream_start(request, outcome);
+				}
 				None
 			}
 			Frame::Cancel(request) => {
@@ -459,6 +697,32 @@ impl Endpoint {
 			}
 			Frame::Release(handle) => {
 				self.release(handle);
+				None
+			}
+			Frame::StreamItem(StreamItem {
+				request,
+				item,
+			}) => self.accept_stream_item(request, item),
+			Frame::StreamEnd(StreamEnd {
+				request,
+				fault,
+			}) => {
+				self.end_outbound_stream(request, fault, false);
+				None
+			}
+			Frame::StreamCredit(StreamCredit {
+				request,
+				credits,
+			}) => {
+				let stream = self.inbound_streams.lock().unwrap().get(&request).cloned();
+				if let Some(stream) = stream {
+					if credits > 0 {
+						let mut held = stream.credits.lock().unwrap();
+						*held = held.saturating_add(credits).min(stream.window);
+						drop(held);
+						stream.credit_notify.notify_one();
+					}
+				}
 				None
 			}
 			Frame::Reject(Reject {
@@ -538,7 +802,7 @@ impl Endpoint {
 
 		let endpoint = self.clone();
 		tasks.spawn(async move {
-			let _permit = permit;
+			let permit = permit;
 			let dispatch = AssertUnwindSafe(target.dispatch(
 				call.interface,
 				call.method,
@@ -556,19 +820,132 @@ impl Endpoint {
 					_ = token.cancelled() => Ok(Err(Fault::cancelled())),
 				}
 			};
-			let outcome = match result {
-				Ok(Ok(bytes)) => Outcome::Ok(bytes),
-				Ok(Err(fault)) => Outcome::Err(fault),
-				Err(_) => Outcome::Err(Fault::internal("handler panicked")),
-			};
-			endpoint.requests.lock().unwrap().remove(&call.request);
-			let response = Envelope {
-				frame: Frame::Return(Return {
-					request: call.request,
-					outcome,
-				}),
-			};
-			let _ = endpoint.write(response).await;
+			match result {
+				Ok(Ok(Reply::Value(bytes))) => {
+					endpoint.requests.lock().unwrap().remove(&call.request);
+					let response = Envelope {
+						frame: Frame::Return(Return {
+							request: call.request,
+							outcome: Outcome::Ok(bytes),
+						}),
+					};
+					let _ = endpoint.write(response).await;
+				}
+				Ok(Ok(Reply::Stream(stream))) => {
+					let _guard = InboundStreamGuard {
+						endpoint: endpoint.clone(),
+						request: call.request,
+					};
+					if token.is_cancelled() {
+						let response = Envelope {
+							frame: Frame::Return(Return {
+								request: call.request,
+								outcome: Outcome::Err(Fault::cancelled()),
+							}),
+						};
+						let _ = endpoint.write(response).await;
+						return;
+					}
+					if endpoint.stream_shutdown.is_cancelled() {
+						let response = Envelope {
+							frame: Frame::Return(Return {
+								request: call.request,
+								outcome: Outcome::Err(Fault::shutdown()),
+							}),
+						};
+						let _ = endpoint.write(response).await;
+						return;
+					}
+					let window = stream.window();
+					if window == 0 || window > endpoint.limits.stream_window {
+						let fault = Fault::internal(format!(
+							"stream window {window} is outside 1..={}",
+							endpoint.limits.stream_window
+						));
+						let response = Envelope {
+							frame: Frame::Return(Return {
+								request: call.request,
+								outcome: Outcome::Err(fault),
+							}),
+						};
+						let _ = endpoint.write(response).await;
+						return;
+					}
+					let stream_state = Arc::new(InboundStream {
+						window,
+						credits: Mutex::new(window),
+						credit_notify: Notify::new(),
+					});
+					let inserted = {
+						let mut streams = endpoint.inbound_streams.lock().unwrap();
+						if streams.len() >= endpoint.limits.streams {
+							false
+						} else {
+							streams.insert(call.request, stream_state.clone());
+							true
+						}
+					};
+					if !inserted {
+						let fault = Fault::internal("stream limit reached");
+						let response = Envelope {
+							frame: Frame::Return(Return {
+								request: call.request,
+								outcome: Outcome::Err(fault),
+							}),
+						};
+						let _ = endpoint.write(response).await;
+						return;
+					}
+					let descriptor = match to_bytes(&StreamStart {
+						window,
+					}) {
+						Ok(bytes) => bytes,
+						Err(error) => {
+							let response = Envelope {
+								frame: Frame::Return(Return {
+									request: call.request,
+									outcome: Outcome::Err(Fault::internal(format!(
+										"could not encode stream descriptor: {error}"
+									))),
+								}),
+							};
+							let _ = endpoint.write(response).await;
+							return;
+						}
+					};
+					let response = Envelope {
+						frame: Frame::Return(Return {
+							request: call.request,
+							outcome: Outcome::Ok(descriptor),
+						}),
+					};
+					if endpoint.write(response).await.is_err() {
+						return;
+					}
+					drop(permit);
+					endpoint.pump_stream(call.request, stream, stream_state, token).await;
+				}
+				Ok(Err(fault)) => {
+					endpoint.requests.lock().unwrap().remove(&call.request);
+					let response = Envelope {
+						frame: Frame::Return(Return {
+							request: call.request,
+							outcome: Outcome::Err(fault),
+						}),
+					};
+					let _ = endpoint.write(response).await;
+				}
+				Err(_) => {
+					endpoint.requests.lock().unwrap().remove(&call.request);
+					let response = Envelope {
+						frame: Frame::Return(Return {
+							request: call.request,
+							outcome: Outcome::Err(Fault::internal("handler panicked")),
+						}),
+					};
+					let _ = endpoint.write(response).await;
+				}
+			}
 		});
 		None
 	}
@@ -759,6 +1136,125 @@ impl Caller for Endpoint {
 			Ok(CallReply::new(result??, handles))
 		})
 	}
+
+	fn stream<'a>(
+		&'a self,
+		target: u64,
+		interface: u64,
+		method: u16,
+		params: Encoder<'a>,
+		decoder: StreamDecoder,
+	) -> BoxFuture<'a, Result<RawStream, Fault>> {
+		if self.is_closed() {
+			return Box::pin(async { Err(Fault::disconnected("the connection closed")) });
+		}
+		let Some(endpoint) = self.me.get().and_then(Weak::upgrade) else {
+			return Box::pin(async { Err(Fault::internal("the connection has no owner")) });
+		};
+		let request = self.next_request.fetch_add(1, Ordering::Relaxed);
+		Box::pin(async move {
+			let mut state = self.state.subscribe();
+			if state.borrow().is_some() {
+				return Err(Fault::disconnected("the connection closed"));
+			}
+			let permit = tokio::select! {
+				biased;
+				_ = state.changed() => {
+					return Err(Fault::disconnected("the connection closed"));
+				}
+				permit = self.permits.clone().acquire_owned() => match permit {
+					Ok(permit) => permit,
+					Err(_) => return Err(Fault::disconnected("the connection closed")),
+				},
+			};
+			if state.borrow().is_some() {
+				return Err(Fault::disconnected("the connection closed"));
+			}
+			let slot = tokio::select! {
+				biased;
+				_ = state.changed() => {
+					return Err(Fault::disconnected("the connection closed"));
+				}
+				slot = self.queue.clone().acquire_owned() => match slot {
+					Ok(slot) => slot,
+					Err(_) => return Err(Fault::disconnected("the connection closed")),
+				},
+			};
+			if state.borrow().is_some() {
+				return Err(Fault::disconnected("the connection closed"));
+			}
+			DEFERRED_GRANTS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+			let encoded = params(self);
+			let granted = DEFERRED_GRANTS.with(|slot| slot.borrow_mut().take()).unwrap_or_default();
+			let bytes = match encoded {
+				Ok(bytes) => bytes,
+				Err(error) => return Err(crate::encode_fault(self, error)),
+			};
+			let mut grants = GrantGuard {
+				endpoint: self,
+				handles: granted,
+				committed: false,
+			};
+			let envelope = Envelope {
+				frame: Frame::Call(Call {
+					request,
+					target,
+					interface,
+					method,
+					params: bytes,
+				}),
+			};
+			let frame = self.encode(&envelope)?;
+			let byte_slot = self.acquire_bytes(&mut state, frame.len()).await?;
+			if state.borrow().is_some() {
+				return Err(Fault::disconnected("the connection closed"));
+			}
+			let queue = Arc::new(RemoteQueue::new());
+			let (start_tx, start_rx) = oneshot::channel();
+			{
+				let mut streams = self.outbound_streams.lock().unwrap();
+				if streams.len() >= self.limits.streams {
+					return Err(Fault::internal("stream limit reached"));
+				}
+				streams.insert(
+					request,
+					OutboundStream {
+						queue: queue.clone(),
+						decoder,
+						start: Some(start_tx),
+					},
+				);
+			}
+			let mut guard = OutboundStreamStartGuard {
+				endpoint: self,
+				request,
+				sent: false,
+				completed: false,
+			};
+			self.send(Outgoing {
+				bytes: frame,
+				_slot: slot,
+				_bytes: byte_slot,
+			})?;
+			grants.commit();
+			guard.sent = true;
+			let result = tokio::select! {
+				biased;
+				result = start_rx => result.map_err(|_| Fault::disconnected("the connection closed")),
+				_ = state.changed() => Err(Fault::disconnected("the connection closed")),
+			};
+			match result {
+				Ok(Ok(window)) => {
+					let _ = window;
+					guard.completed = true;
+					drop(permit);
+					Ok(RawStream::new(request, endpoint, queue))
+				}
+				Ok(Err(fault)) => Err(fault),
+				Err(fault) => Err(fault),
+			}
+		})
+	}
 }
 
 /// Releases capability exports granted while encoding a call if the frame is never sent.
@@ -780,6 +1276,51 @@ impl Drop for GrantGuard<'_> {
 			for handle in self.handles.drain(..) {
 				self.endpoint.release(handle);
 			}
+		}
+	}
+}
+
+/// Removes a served stream's request and stream entries when its pump exits or is aborted.
+struct InboundStreamGuard {
+	endpoint: Arc<Endpoint>,
+	request: u64,
+}
+
+impl Drop for InboundStreamGuard {
+	fn drop(&mut self) {
+		self.endpoint.inbound_streams.lock().unwrap().remove(&self.request);
+		self.endpoint.requests.lock().unwrap().remove(&self.request);
+	}
+}
+
+/// Starts one synchronous stream-item encode scope.
+pub(crate) fn begin_deferred_grants() {
+	DEFERRED_GRANTS.with(|slot| *slot.borrow_mut() = Some(Vec::new()));
+}
+
+/// Ends the synchronous stream-item encode scope and returns the handles it granted.
+pub(crate) fn take_deferred_grants() -> Vec<u64> {
+	DEFERRED_GRANTS.with(|slot| slot.borrow_mut().take()).unwrap_or_default()
+}
+
+/// Removes a stream registration if starting it fails before a `RawStream` owns it.
+struct OutboundStreamStartGuard<'a> {
+	endpoint: &'a Endpoint,
+	request: u64,
+	sent: bool,
+	completed: bool,
+}
+
+impl Drop for OutboundStreamStartGuard<'_> {
+	fn drop(&mut self) {
+		if self.completed {
+			return;
+		}
+		self.endpoint.outbound_streams.lock().unwrap().remove(&self.request);
+		if self.sent {
+			self.endpoint.try_write(Envelope {
+				frame: Frame::Cancel(self.request),
+			});
 		}
 	}
 }
@@ -1229,7 +1770,7 @@ mod tests {
 
 	use super::{ClientConnection, Endpoint, Limits, Outgoing, Role, serve, serve_with};
 	use crate::{
-		BoxFuture, Caller, Fault, FaultKind, Handles, Object, Part,
+		BoxFuture, Caller, Fault, FaultKind, Handles, Object, Part, Reply,
 		cap::CapInner,
 		wire::{Call, ENVELOPE_VERSION, Envelope, Frame, Hello, Outcome, Reject, Return, Welcome},
 	};
@@ -1249,13 +1790,13 @@ mod tests {
 			_method: u16,
 			_params: &'a [u8],
 			_handles: &'a dyn crate::Handles,
-		) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
+		) -> BoxFuture<'a, Result<Reply, Fault>> {
 			let started = self.started.clone();
 			let release = self.release.clone();
 			Box::pin(async move {
 				started.notify_one();
 				release.notified().await;
-				Ok(Vec::new())
+				Ok(Reply::Value(Vec::new()))
 			})
 		}
 	}
@@ -1272,8 +1813,8 @@ mod tests {
 			_method: u16,
 			_params: &'a [u8],
 			_handles: &'a dyn crate::Handles,
-		) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
-			Box::pin(async { Ok(Vec::new()) })
+		) -> BoxFuture<'a, Result<Reply, Fault>> {
+			Box::pin(async { Ok(Reply::Value(Vec::new())) })
 		}
 	}
 
@@ -1292,14 +1833,14 @@ mod tests {
 			_method: u16,
 			_params: &'a [u8],
 			_handles: &'a dyn crate::Handles,
-		) -> BoxFuture<'a, Result<Vec<u8>, Fault>> {
+		) -> BoxFuture<'a, Result<Reply, Fault>> {
 			let started = self.started.clone();
 			let dropped = self.dropped.clone();
 			Box::pin(async move {
 				let _guard = DropNotify(dropped);
 				started.notify_one();
 				std::future::pending::<()>().await;
-				Ok(Vec::new())
+				Ok(Reply::Value(Vec::new()))
 			})
 		}
 	}
@@ -2183,6 +2724,76 @@ mod tests {
 		assert!(matches!(outcome, Outcome::Ok(_)));
 
 		drop(writer);
+		drop(reader);
+		let result =
+			timeout(Duration::from_secs(1), server).await.expect("serve timed out").expect("server task");
+		assert!(result.is_ok(), "{result:?}");
+	}
+
+	struct HalfCloseStreamPart;
+
+	impl Part for HalfCloseStreamPart {
+		fn interface(&self) -> u64 {
+			0x1234
+		}
+
+		fn dispatch<'a>(
+			&'a self,
+			_method: u16,
+			_params: &'a [u8],
+			_handles: &'a dyn crate::Handles,
+		) -> BoxFuture<'a, Result<Reply, Fault>> {
+			Box::pin(async {
+				let stream =
+					crate::Stream::<u32, Fault>::spawn(crate::StreamMode::reliable(2), |tx| async move {
+						for value in 0..1 {
+							tx.send(value).await.map_err(|_| Fault::internal("closed"))?;
+						}
+						Ok(())
+					});
+				Ok(Reply::Stream(stream.into_reply()))
+			})
+		}
+	}
+
+	#[tokio::test]
+	async fn a_clean_half_close_still_delivers_a_stream() {
+		let (client_io, server_io) = duplex(64 * 1024);
+		let object = Arc::new(Object::new().with(Arc::new(HalfCloseStreamPart)));
+		let server = tokio::spawn(serve(server_io, object, 0x1234));
+		let (mut reader, mut writer) = split(client_io);
+		let root = handshake(&mut reader, &mut writer).await;
+
+		super::wire::write_frame(&mut writer, &call_envelope(root, 1)).await.expect("call");
+		writer.shutdown().await.expect("shutdown writes");
+
+		let mut saw_return = false;
+		let mut items = 0;
+		let mut saw_end = false;
+		while !(saw_return && saw_end) {
+			let frame = timeout(Duration::from_secs(1), super::wire::read_frame(&mut reader))
+				.await
+				.expect("half-closed stream timed out")
+				.expect("read")
+				.expect("frame");
+			match frame.frame {
+				Frame::Return(Return {
+					request: 1,
+					outcome: Outcome::Ok(_),
+				}) => saw_return = true,
+				Frame::StreamItem(item) => {
+					assert_eq!(item.request, 1);
+					items += 1;
+				}
+				Frame::StreamEnd(end) => {
+					assert_eq!(end.request, 1);
+					assert!(end.fault.is_none(), "{:?}", end.fault);
+					saw_end = true;
+				}
+				other => panic!("unexpected frame {other:?}"),
+			}
+		}
+		assert_eq!(items, 1);
 		drop(reader);
 		let result =
 			timeout(Duration::from_secs(1), server).await.expect("serve timed out").expect("server task");

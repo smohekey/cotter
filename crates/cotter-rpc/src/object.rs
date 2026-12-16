@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::{Fault, Handles, Part};
+use crate::{Fault, Handles, Part, Reply};
 
 /// An object that answers calls for a set of interfaces.
 ///
@@ -60,7 +60,7 @@ impl Object {
 		method: u16,
 		params: &[u8],
 		handles: &dyn Handles,
-	) -> Result<Vec<u8>, Fault> {
+	) -> Result<Reply, Fault> {
 		let Some(part) = self.parts.iter().find(|part| part.interface() == interface) else {
 			return Err(Fault::unknown_interface(interface));
 		};

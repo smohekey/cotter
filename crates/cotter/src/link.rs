@@ -10,7 +10,10 @@ use std::{
 	time::Duration,
 };
 
-use cotter_rpc::{BoxFuture, CallReply, Caller, ClientConnection, Encoder, Fault, Handles, capnp};
+use cotter_rpc::{
+	BoxFuture, CallReply, Caller, ClientConnection, Encoder, Fault, Handles, RawStream,
+	StreamDecoder, capnp,
+};
 use cotter_transport::Address;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
@@ -213,6 +216,23 @@ impl<A: ApplicationRpc> Caller for LazyLink<A> {
 			}
 			let connection = self.connection().await?;
 			connection.proxy().call(interface, method, params).await
+		})
+	}
+
+	fn stream<'a>(
+		&'a self,
+		target: u64,
+		interface: u64,
+		method: u16,
+		params: Encoder<'a>,
+		decoder: StreamDecoder,
+	) -> BoxFuture<'a, Result<RawStream, Fault>> {
+		Box::pin(async move {
+			if target != ROOT_HANDLE {
+				return Err(Fault::protocol(format!("unknown root handle {target}")));
+			}
+			let connection = self.connection().await?;
+			connection.proxy().stream_raw(interface, method, params, decoder).await
 		})
 	}
 }

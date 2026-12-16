@@ -40,7 +40,8 @@ pub fn derive_error(input: TokenStream) -> TokenStream {
 ///
 /// Methods must be `async fn(&self, ...) -> Result<T, E>` where `E: cotter::rpc::Error`. Method
 /// ordinals default to declaration order and may be pinned with `#[cotter(ordinal = N)]`.
-/// `#[detached]` opts a handler out of per-call cancellation.
+/// `#[detached]` opts a handler out of per-call cancellation. `#[stream]` marks a method that
+/// returns `Result<Stream<T, E>, E>`; it cannot be combined with `#[detached]`.
 //////
 /// Supertraits must be other `#[rpc]` traits, or the markers `Send`, `Sync`, and `Unpin`; other
 /// supertraits are not supported because the macro cannot distinguish them from RPC interfaces.
@@ -69,6 +70,7 @@ struct RpcMethod {
 	return_type: Type,
 	value: Type,
 	error: Type,
+	stream_item: Option<Type>,
 	pinned: bool,
 }
 
@@ -165,6 +167,7 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 		let arg_types: Vec<&Type> = args.iter().map(|(_, ty)| ty).collect();
 		let value = &method.value;
 		let error = &method.error;
+		let stream_item = method.stream_item.as_ref();
 
 		let params_ident = format_ident!("Cotter{}{}Params", plain_ident, pascal(method_ident));
 		let results_ident = format_ident!("Cotter{}{}Results", plain_ident, pascal(method_ident));
@@ -176,82 +179,112 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 				#(#arg_idents: #arg_types),*
 			}
 		});
-		if is_unit(value) {
-			wire_structs.push(quote! {
-				#[doc(hidden)]
-				#[derive(#codec::Capnp)]
-				struct #results_ident {}
-			});
-		} else {
-			wire_structs.push(quote! {
-				#[doc(hidden)]
-				#[derive(#codec::Capnp)]
-				struct #results_ident {
-					value: #value,
-				}
-			});
+		if stream_item.is_none() {
+			if is_unit(value) {
+				wire_structs.push(quote! {
+					#[doc(hidden)]
+					#[derive(#codec::Capnp)]
+					struct #results_ident {}
+				});
+			} else {
+				wire_structs.push(quote! {
+					#[doc(hidden)]
+					#[derive(#codec::Capnp)]
+					struct #results_ident {
+						value: #value,
+					}
+				});
+			}
 		}
 
 		let params_value = quote! { #params_ident { #(#arg_idents),* } };
-		let decode_out = quote! {
-			let out = reply.bytes();
-			let results: #results_ident = #codec::from_bytes_with::<#results_ident>(out, reply.handles())
-				.map_err(|error| #rpc::decode_error::<#error>(
-					#rpc::Fault::decode_error(error.to_string())
-				))?;
-		};
-		let return_value = if is_unit(value) {
-			quote! {
-				#decode_out
-				::std::result::Result::Ok(())
-			}
-		} else {
-			quote! {
-				#decode_out
-				::std::result::Result::Ok(results.value)
-			}
-		};
-
 		let mut signature = method.signature.clone();
 		signature.asyncness = None;
-		proxy_methods.push(quote! {
-			async #signature {
-				let params = #params_value;
-				let reply = self
-					.call(
+		if let Some(item) = stream_item {
+			proxy_methods.push(quote! {
+				async #signature {
+					let params = #params_value;
+					self.stream::<#item, #error>(
 						<Self as #ident>::interface_id(),
 						#ordinal,
 						::std::boxed::Box::new(move |handles: &dyn #codec::Handles| {
 							#codec::to_bytes_with(&params, handles)
 						}),
-					)
-					.await
-					.map_err(#rpc::decode_error::<#error>)?;
-				#return_value
-			}
-		});
-
-		let results_value = if is_unit(value) {
-			quote! { let _ = value; let results = #results_ident {}; }
-		} else {
-			quote! { let results = #results_ident { value }; }
-		};
-		dispatch_arms.push(quote! {
-			#ordinal => {
-				let params: #params_ident = #codec::from_bytes_with(params, handles)
-					.map_err(|error| #rpc::Fault::decode_error(error.to_string()))?;
-				match self.inner.#method_ident(#(params.#arg_idents),*).await {
-					::std::result::Result::Ok(value) => {
-						#results_value
-						#codec::to_bytes_with(&results, handles)
-							.map_err(|error| #rpc::encode_fault(handles, error))
-					}
-					::std::result::Result::Err(error) => {
-						::std::result::Result::Err(#rpc::encode_error(error))
+					).await
+				}
+			});
+			dispatch_arms.push(quote! {
+				#ordinal => {
+					let params: #params_ident = #codec::from_bytes_with(params, handles)
+						.map_err(|error| #rpc::Fault::decode_error(error.to_string()))?;
+					match self.inner.#method_ident(#(params.#arg_idents),*).await {
+						::std::result::Result::Ok(stream) => {
+							::std::result::Result::Ok(#rpc::Reply::Stream(stream.into_reply()))
+						}
+						::std::result::Result::Err(error) => {
+							::std::result::Result::Err(#rpc::encode_error(error))
+						}
 					}
 				}
-			}
-		});
+			});
+		} else {
+			let decode_out = quote! {
+				let out = reply.bytes();
+				let results: #results_ident = #codec::from_bytes_with::<#results_ident>(out, reply.handles())
+					.map_err(|error| #rpc::decode_error::<#error>(
+						#rpc::Fault::decode_error(error.to_string())
+					))?;
+			};
+			let return_value = if is_unit(value) {
+				quote! {
+					#decode_out
+					::std::result::Result::Ok(())
+				}
+			} else {
+				quote! {
+					#decode_out
+					::std::result::Result::Ok(results.value)
+				}
+			};
+			proxy_methods.push(quote! {
+				async #signature {
+					let params = #params_value;
+					let reply = self
+						.call(
+							<Self as #ident>::interface_id(),
+							#ordinal,
+							::std::boxed::Box::new(move |handles: &dyn #codec::Handles| {
+								#codec::to_bytes_with(&params, handles)
+							}),
+						)
+						.await
+						.map_err(#rpc::decode_error::<#error>)?;
+					#return_value
+				}
+			});
+			let results_value = if is_unit(value) {
+				quote! { let _ = value; let results = #results_ident {}; }
+			} else {
+				quote! { let results = #results_ident { value }; }
+			};
+			dispatch_arms.push(quote! {
+				#ordinal => {
+					let params: #params_ident = #codec::from_bytes_with(params, handles)
+						.map_err(|error| #rpc::Fault::decode_error(error.to_string()))?;
+					match self.inner.#method_ident(#(params.#arg_idents),*).await {
+						::std::result::Result::Ok(value) => {
+							#results_value
+							#codec::to_bytes_with(&results, handles)
+								.map(#rpc::Reply::Value)
+								.map_err(|error| #rpc::encode_fault(handles, error))
+						}
+						::std::result::Result::Err(error) => {
+							::std::result::Result::Err(#rpc::encode_error(error))
+						}
+					}
+				}
+			});
+		}
 
 		let method_const = format_ident!("__COTTER_METHOD_{}", method_upper);
 		let detached_const = format_ident!("__COTTER_DETACHED_{}", method_upper);
@@ -263,7 +296,13 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 			const #detached_const: bool = #detached;
 		});
 
-		interface_entries.push((ordinal, params_ident, results_ident, error.clone()));
+		interface_entries.push((
+			ordinal,
+			params_ident,
+			results_ident,
+			stream_item.cloned(),
+			error.clone(),
+		));
 
 		let key = quote!(#error).to_string();
 		if seen_errors.insert(key) {
@@ -273,11 +312,20 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 
 	sort_by_ordinal(&mut interface_entries, |entry| entry.0);
 	debug_assert!(interface_entries.windows(2).all(|pair| pair[0].0 < pair[1].0));
-	let interface_walks = interface_entries.iter().map(|(ordinal, params, results, error)| {
+	let interface_walks = interface_entries.iter().map(|(ordinal, params, results, item, error)| {
+		let results_fingerprint = match item {
+			Some(item) => quote! {
+				state.mix(#codec::fingerprint::TAG_STREAM);
+				<#item as #codec::Field>::fingerprint(&mut state);
+			},
+			None => quote! {
+				<#results as #codec::Codec>::fingerprint(&mut state);
+			},
+		};
 		quote! {
 			state.mix(#ordinal as u64);
 			<#params as #codec::Codec>::fingerprint(&mut state);
-			<#results as #codec::Codec>::fingerprint(&mut state);
+			#results_fingerprint
 			<#error as #rpc::Error>::fingerprint(&mut state);
 		}
 	});
@@ -374,7 +422,7 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 				method: u16,
 				params: &'a [u8],
 				handles: &'a dyn #rpc::Handles,
-			) -> #rpc::BoxFuture<'a, ::core::result::Result<::std::vec::Vec<u8>, #rpc::Fault>> {
+			) -> #rpc::BoxFuture<'a, ::core::result::Result<#rpc::Reply, #rpc::Fault>> {
 				::std::boxed::Box::pin(async move {
 					match method {
 						#(#dispatch_arms)*
@@ -559,8 +607,19 @@ fn parse_method(function: &TraitItemFn) -> Result<RpcMethod> {
 	let mut ordinal = None;
 	let mut pinned = false;
 	let mut detached = false;
+	let mut stream_attr = None;
 	let mut attrs = Vec::new();
 	for attribute in &function.attrs {
+		if attribute.path().is_ident("stream") {
+			if !matches!(attribute.meta, syn::Meta::Path(_)) {
+				return Err(Error::new_spanned(attribute, "`#[stream]` takes no arguments"));
+			}
+			if stream_attr.is_some() {
+				return Err(Error::new_spanned(attribute, "duplicate `#[stream]` attribute"));
+			}
+			stream_attr = Some(attribute.clone());
+			continue;
+		}
 		if attribute.path().is_ident("detached") {
 			detached = true;
 			continue;
@@ -580,6 +639,18 @@ fn parse_method(function: &TraitItemFn) -> Result<RpcMethod> {
 		}
 		attrs.push(attribute.clone());
 	}
+	if detached {
+		if let Some(attribute) = &stream_attr {
+			return Err(Error::new_spanned(
+				attribute,
+				"`#[stream]` methods cannot also be `#[detached]`",
+			));
+		}
+	}
+	let stream_item = match &stream_attr {
+		Some(_) => Some(parse_stream_item(&value, &error)?),
+		None => None,
+	};
 
 	let ordinal = ordinal.unwrap_or(0);
 	Ok(RpcMethod {
@@ -592,8 +663,49 @@ fn parse_method(function: &TraitItemFn) -> Result<RpcMethod> {
 		return_type: (**return_type).clone(),
 		value,
 		error,
+		stream_item,
 		pinned,
 	})
+}
+
+fn parse_stream_item(value: &Type, method_error: &Type) -> Result<Type> {
+	let Type::Path(path) = value else {
+		return Err(Error::new_spanned(
+			value,
+			"a `#[stream]` method must return `Result<Stream<T, E>, E>`",
+		));
+	};
+	let Some(segment) = path.path.segments.last() else {
+		return Err(Error::new_spanned(
+			value,
+			"a `#[stream]` method must return `Result<Stream<T, E>, E>`",
+		));
+	};
+	if segment.ident != "Stream" {
+		return Err(Error::new_spanned(
+			value,
+			"a `#[stream]` method must return `Result<Stream<T, E>, E>`",
+		));
+	}
+	let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
+		return Err(Error::new_spanned(value, "`Stream` needs two type arguments"));
+	};
+	let mut arguments = arguments.args.iter();
+	let (Some(GenericArgument::Type(item)), Some(GenericArgument::Type(stream_error))) =
+		(arguments.next(), arguments.next())
+	else {
+		return Err(Error::new_spanned(value, "`Stream` needs two type arguments"));
+	};
+	if arguments.next().is_some() {
+		return Err(Error::new_spanned(value, "`Stream` needs two type arguments"));
+	}
+	if quote!(#stream_error).to_string() != quote!(#method_error).to_string() {
+		return Err(Error::new_spanned(
+			value,
+			"the stream error type must match the method error type: `Result<Stream<T, E>, E>`",
+		));
+	}
+	Ok(item.clone())
 }
 
 fn parse_result(ty: &Type) -> Result<(Type, Type)> {
@@ -1011,5 +1123,52 @@ mod tests {
 		)
 		.expect("parse trait");
 		expand(item).expect("expand raw identifiers");
+	}
+
+	#[test]
+	fn stream_methods_expand_without_a_results_struct() {
+		let item = parse_str::<ItemTrait>(
+			"trait T { #[stream] async fn watch(&self, limit: u32) -> Result<Stream<u32, E>, E>; }",
+		)
+		.expect("parse trait");
+		let tokens = expand(item).expect("stream methods expand").to_string();
+		assert!(tokens.contains("Reply :: Stream"), "{tokens}");
+		assert!(tokens.contains("self . stream :: < u32 , E >"), "{tokens}");
+		assert!(tokens.contains("TAG_STREAM"), "{tokens}");
+		assert!(!tokens.contains("CotterTWatchResults"), "{tokens}");
+	}
+
+	#[test]
+	fn stream_methods_require_a_stream_result() {
+		let message = error("trait T { #[stream] async fn watch(&self) -> Result<u32, E>; }");
+		assert!(message.contains("Result<Stream<T, E>, E>"), "{message}");
+	}
+
+	#[test]
+	fn stream_methods_need_two_stream_arguments() {
+		let message = error("trait T { #[stream] async fn watch(&self) -> Result<Stream<u32>, E>; }");
+		assert!(message.contains("two type arguments"), "{message}");
+	}
+
+	#[test]
+	fn stream_and_detached_are_rejected() {
+		let message = error(
+			"trait T { #[stream] #[detached] async fn watch(&self) -> Result<Stream<u32, E>, E>; }",
+		);
+		assert!(message.contains("cannot also be `#[detached]`"), "{message}");
+	}
+
+	#[test]
+	fn stream_error_must_match_the_method_error() {
+		let message =
+			error("trait T { #[stream] async fn watch(&self) -> Result<Stream<u32, Other>, E>; }");
+		assert!(message.contains("stream error type must match"), "{message}");
+	}
+
+	#[test]
+	fn stream_takes_no_arguments() {
+		let message =
+			error("trait T { #[stream(foo)] async fn watch(&self) -> Result<Stream<u32, E>, E>; }");
+		assert!(message.contains("takes no arguments"), "{message}");
 	}
 }
