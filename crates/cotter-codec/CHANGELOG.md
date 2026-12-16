@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0-alpha.4](https://github.com/smohekey/cotter/compare/cotter-codec-v0.2.0-alpha.3...cotter-codec-v0.2.0-alpha.4) - 2026-12-16
+
+### Added
+
+- *(runtime)* make daemon shutdown awaitable and hold the address ([#13](https://github.com/smohekey/cotter/pull/13))
+
 ## [0.2.0-alpha.3](https://github.com/smohekey/cotter/compare/cotter-codec-v0.2.0-alpha.2...cotter-codec-v0.2.0-alpha.3) - 2026-12-16
 
 ### Added
