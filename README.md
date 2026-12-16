@@ -124,26 +124,27 @@ exits an unserved daemon after a short startup grace. An application that should
 between invocations holds a tracked task open until `StartContext::shutdown` or a signal
 asks the daemon to stop.
 
-On shutdown the daemon stops accepting application connections, drains tracked work and open
-connections for `ApplicationConfig::shutdown_drain` (default 2 seconds; `None` waits
-indefinitely), waits `ApplicationConfig::shutdown_abort_grace` after aborting leftovers (default
-1 second; `None` waits indefinitely), then awaits `ApplicationLifecycle::shutdown` without a
-timeout. The address remains claimed until that hook returns, so a replacement daemon cannot
-overlap the old daemon's cleanup. New application clients receive a shutting-down fault and
-ordinary calls wait for the replacement — retrying shutting-down and cut-off handshakes — within
-`start_timeout`; use `Application::shutdown_daemon()` to request shutdown and await completion
-deterministically.
-Long cleanup can live in `ApplicationLifecycle::shutdown`, or in tracked tasks with a
-sufficient (or unbounded) `shutdown_drain`.
+Graceful shutdown stops accepting application connections, cancels connections and drains
+tracked work (bounded by `ApplicationConfig::shutdown_drain`, default two seconds, with a
+configurable post-abort grace from `ApplicationConfig::shutdown_abort_grace`), then awaits
+`ApplicationLifecycle::shutdown` without a timeout. The address stays claimed throughout:
+new application handshakes receive a shutting-down fault and ordinary client calls wait for
+the replacement — retrying both shutting-down and cut-off handshakes — within
+`ApplicationConfig::start_timeout`. `Application::shutdown_daemon` requests shutdown and
+waits until cleanup has finished; internal control connections bypass the application
+lifecycle callbacks and work tracking. Long cleanup belongs in
+`ApplicationLifecycle::shutdown` (unbounded while the address is held) or tracked tasks with
+a sufficient or unbounded `ApplicationConfig::shutdown_drain`.
 
 ## Errors and limits
 
 Framework failures and application errors cross the wire as a `Fault`: a custom error type
 carries one `#[cotter(protocol)]` variant holding `cotter::rpc::Fault`. Fault kinds cover
 cancellation, disconnection, unknown interface or method, decode/encode failures, internal
-failures, protocol violations, re-export refusal, and incompatible daemons. Per-connection
-budgets and deadlines are grouped in `cotter::rpc::Limits`; `ApplicationConfig` overrides
-the address, executable, spawn policy, start timeout, limits, and opt-in idle timeout.
+failures, protocol violations, re-export refusal, shutdown, and incompatible daemons.
+Per-connection budgets and deadlines are grouped in `cotter::rpc::Limits`; `ApplicationConfig`
+overrides the address, executable, spawn policy, start timeout, limits, opt-in idle timeout,
+and daemon-side shutdown drain and abort grace.
 
 ## Transports
 

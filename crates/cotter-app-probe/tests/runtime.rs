@@ -303,8 +303,20 @@ fn an_explicit_shutdown_reconnects_to_a_fresh_daemon() {
 	assert_eq!(block_on(app.bump()).expect("bump"), 2);
 	block_on(app.shutdown()).expect("shutdown");
 	wait_for_log(&address, "cotter-app-probe shutdown", Duration::from_secs(5));
-	// Give the old daemon a moment to release the endpoint.
-	std::thread::sleep(Duration::from_millis(100));
+	block_on(app.shutdown_daemon()).expect("await shutdown");
+	assert_eq!(block_on(app.bump()).expect("fresh daemon"), 1);
+
+	drop(app);
+	assert!(wait_for_exit(&address, Duration::from_secs(5)));
+}
+
+#[test]
+fn shutdown_daemon_resets_the_link_for_a_fresh_daemon() {
+	let address = address("linkreset");
+	let app = open_app(&address);
+	assert_eq!(block_on(app.bump()).expect("bump"), 1);
+	assert_eq!(block_on(app.bump()).expect("bump"), 2);
+	block_on(app.shutdown_daemon()).expect("shutdown daemon");
 	assert_eq!(block_on(app.bump()).expect("fresh daemon"), 1);
 
 	drop(app);
@@ -594,6 +606,28 @@ fn shutdown_daemon_retries_when_listener_release_cuts_off_the_handshake() {
 	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
 	block_on(app.shutdown_daemon()).expect("a handshake cut off by listener release is completion");
 	server.join().expect("server thread");
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_daemon_returns_when_the_daemon_dies_during_cleanup() {
+	let address = address("abruptexit");
+	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_MS", "3000")]);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+	let pid = child.id();
+
+	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	let waiter = std::thread::spawn(move || block_on(app.shutdown_daemon()));
+	wait_for_log(&address, "cotter-app-probe shutdown cancelled=true", Duration::from_secs(5));
+
+	let status =
+		std::process::Command::new("kill").arg("-9").arg(pid.to_string()).status().expect("kill");
+	assert!(status.success(), "kill -9 failed");
+	assert!(
+		waiter.join().expect("waiter thread").is_ok(),
+		"shutdown_daemon should return Ok once the daemon is gone"
+	);
+	let _ = child.wait();
 }
 
 #[test]

@@ -7,9 +7,9 @@
 use std::{
 	sync::{
 		Arc, OnceLock,
-		atomic::{AtomicU8, Ordering},
+		atomic::{AtomicU8, AtomicU64, Ordering},
 	},
-	time::Duration,
+	time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use cotter_rpc::{
@@ -70,9 +70,26 @@ impl ShutdownPhase {
 	}
 }
 
+fn instance_fingerprint() -> u64 {
+	static NEXT: AtomicU64 = AtomicU64::new(0);
+	let counter = NEXT.fetch_add(1, Ordering::Relaxed);
+	let pid = u64::from(std::process::id());
+	let nanos = SystemTime::now()
+		.duration_since(UNIX_EPOCH)
+		.map(|duration| duration.as_nanos() as u64)
+		.unwrap_or(0);
+	let mut state = Fingerprinter::new();
+	state.mix_str("cotter.daemon.control.instance.v1");
+	state.mix(pid);
+	state.mix(nanos);
+	state.mix(counter);
+	state.finish()
+}
+
 pub(crate) struct ShutdownState {
 	phase: AtomicU8,
 	cancellation: CancellationToken,
+	instance: u64,
 }
 
 impl ShutdownState {
@@ -80,7 +97,12 @@ impl ShutdownState {
 		Self {
 			phase: AtomicU8::new(ShutdownPhase::Running as u8),
 			cancellation: CancellationToken::new(),
+			instance: instance_fingerprint(),
 		}
+	}
+
+	pub(crate) fn instance(&self) -> u64 {
+		self.instance
 	}
 
 	pub(crate) fn cancellation_token(&self) -> &CancellationToken {
@@ -144,8 +166,9 @@ impl Part for ControlPart {
 					Ok(Reply::Value(bytes))
 				}
 				METHOD_SHUTDOWN_STATUS => {
-					let bytes = encode_control_status(self.state.phase() as u8, handles)
-						.map_err(|error| encode_fault(handles, error))?;
+					let bytes =
+						encode_control_status(self.state.phase() as u8, self.state.instance(), handles)
+							.map_err(|error| encode_fault(handles, error))?;
 					Ok(Reply::Value(bytes))
 				}
 				_ => Err(Fault::unknown_method(interface(), method)),
@@ -164,21 +187,34 @@ pub(crate) async fn request_shutdown(connection: &ClientConnection) -> Result<()
 		.map_err(|error| Fault::decode_error(error.to_string()))
 }
 
-/// Reads the daemon's current shutdown phase without blocking on cleanup.
-pub(crate) async fn shutdown_status(connection: &ClientConnection) -> Result<ShutdownPhase, Fault> {
+/// The phase and instance identity of the daemon answering a status query.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShutdownStatus {
+	pub(crate) phase: ShutdownPhase,
+	pub(crate) instance: u64,
+}
+
+/// Reads the daemon's current shutdown phase and instance id without blocking on cleanup.
+pub(crate) async fn shutdown_status(
+	connection: &ClientConnection,
+) -> Result<ShutdownStatus, Fault> {
 	let reply = connection
 		.proxy()
 		.call(interface(), METHOD_SHUTDOWN_STATUS, Box::new(encode_control_empty))
 		.await?;
-	let raw = decode_control_status(reply.bytes(), reply.handles())
+	let (phase, instance) = decode_control_status(reply.bytes(), reply.handles())
 		.map_err(|error| Fault::decode_error(error.to_string()))?;
-	ShutdownPhase::from_raw(raw)
-		.ok_or_else(|| Fault::internal(format!("unknown daemon shutdown status {raw}")))
+	let phase = ShutdownPhase::from_raw(phase)
+		.ok_or_else(|| Fault::internal(format!("unknown daemon shutdown status {phase}")))?;
+	Ok(ShutdownStatus {
+		phase,
+		instance,
+	})
 }
 
 #[cfg(test)]
 mod tests {
-	use super::application_for;
+	use super::{ShutdownState, application_for};
 
 	#[test]
 	fn control_application_fingerprints_are_scoped_to_the_target_application() {
@@ -187,5 +223,10 @@ mod tests {
 		assert_ne!(first, second);
 		assert_ne!(first, 0x1111);
 		assert_eq!(first, application_for(0x1111));
+	}
+
+	#[test]
+	fn shutdown_states_have_distinct_instance_ids() {
+		assert_ne!(ShutdownState::new().instance(), ShutdownState::new().instance());
 	}
 }

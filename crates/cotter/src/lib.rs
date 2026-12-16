@@ -121,7 +121,9 @@
 //! the replacement — retrying both shutting-down and cut-off handshakes — within
 //! [`ApplicationConfig::start_timeout`]. [`Application::shutdown_daemon`] requests shutdown and
 //! waits until cleanup has finished; internal control connections bypass the application
-//! lifecycle callbacks and work tracking.
+//! lifecycle callbacks and work tracking. Long cleanup belongs in
+//! [`ApplicationLifecycle::shutdown`] (unbounded while the address is held) or tracked tasks with
+//! a sufficient or unbounded [`ApplicationConfig::shutdown_drain`].
 //!
 //! # Errors and limits
 //!

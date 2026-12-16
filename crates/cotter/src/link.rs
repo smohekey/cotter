@@ -57,63 +57,61 @@ impl<A: ApplicationRpc> LazyLink<A> {
 	/// Requests graceful shutdown over a control connection and waits until cleanup completes.
 	pub(crate) async fn shutdown_daemon(&self) -> Result<(), Fault> {
 		let address = self.resolved_address()?;
+		// The cached application connection is about to become stale; force later calls through
+		// reconnect-before-dispatch rather than racing its teardown.
+		let stale = self.state.lock().unwrap().take();
+		drop(stale);
+
 		let control_application = control::application_for(A::fingerprint());
 		let limits = self.config.limits;
-		let mut requested = false;
+		let mut target_instance: Option<u64> = None;
 		let mut connection: Option<ClientConnection> = None;
+		let mut fresh = false;
 
 		loop {
 			if connection.is_none() {
-				let Some(reconnected) =
+				let Some(acquired) =
 					self.acquire_control_connection(&address, control_application, limits).await?
 				else {
 					return Ok(());
 				};
-				if requested {
-					// We already requested shutdown successfully. A reconnected daemon reporting
-					// `Running` is a replacement that started after the old one finished; leave it
-					// alone. `ShuttingDown` means the old daemon is still cleaning up.
-					match control::shutdown_status(&reconnected).await {
-						Ok(ShutdownPhase::Done | ShutdownPhase::Running) => return Ok(()),
-						Ok(ShutdownPhase::ShuttingDown) => {}
-						Err(fault) if fault.kind == FaultKind::Disconnected => {
-							tokio::time::sleep(control::STATUS_POLL_INTERVAL).await;
-							continue;
-						}
-						Err(fault) => return Err(fault),
-					}
-				}
-				connection = Some(reconnected);
+				connection = Some(acquired);
+				fresh = true;
 			}
 
 			let active = connection.as_ref().expect("connection acquired above");
-			if !requested {
-				match control::request_shutdown(active).await {
-					Ok(()) => requested = true,
-					Err(fault) if fault.kind == FaultKind::Disconnected => {
-						connection = None;
-						tokio::time::sleep(control::STATUS_POLL_INTERVAL).await;
-						continue;
-					}
-					Err(fault) => return Err(fault),
-				}
-			}
-
-			let active = connection.as_ref().expect("connection is present");
-			match control::shutdown_status(active).await {
-				Ok(ShutdownPhase::Done) => return Ok(()),
-				Ok(ShutdownPhase::ShuttingDown) => {
-					tokio::time::sleep(control::STATUS_POLL_INTERVAL).await;
-				}
-				Ok(ShutdownPhase::Running) => {
-					// The request has not taken effect on this connection; try it again.
-					requested = false;
-				}
+			let status = match control::shutdown_status(active).await {
+				Ok(status) => status,
 				Err(fault) if fault.kind == FaultKind::Disconnected => {
 					connection = None;
 					tokio::time::sleep(control::STATUS_POLL_INTERVAL).await;
+					continue;
 				}
 				Err(fault) => return Err(fault),
+			};
+
+			if fresh {
+				fresh = false;
+				match target_instance {
+					None => target_instance = Some(status.instance),
+					Some(instance) if instance != status.instance => return Ok(()),
+					Some(_) => {}
+				}
+			}
+
+			match status.phase {
+				ShutdownPhase::Done => return Ok(()),
+				ShutdownPhase::ShuttingDown => {
+					tokio::time::sleep(control::STATUS_POLL_INTERVAL).await;
+				}
+				ShutdownPhase::Running => match control::request_shutdown(active).await {
+					Ok(()) => {}
+					Err(fault) if fault.kind == FaultKind::Disconnected => {
+						connection = None;
+						tokio::time::sleep(control::STATUS_POLL_INTERVAL).await;
+					}
+					Err(fault) => return Err(fault),
+				},
 			}
 		}
 	}

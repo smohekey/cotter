@@ -109,7 +109,9 @@ fn run(app: &Application<CounterApp>, command: Command) -> Result<String, Counte
 		Command::List => {
 			block_on(app.list()).map(|ids| ids.iter().map(u64::to_string).collect::<Vec<_>>().join(" "))
 		}
-		Command::Stop => block_on(app.stop()).map(|()| "stopped".to_owned()),
+		Command::Stop => {
+			block_on(app.shutdown_daemon()).map(|()| "stopped".to_owned()).map_err(CounterError::Protocol)
+		}
 	}
 }
 

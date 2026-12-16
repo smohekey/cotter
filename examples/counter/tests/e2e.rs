@@ -145,6 +145,19 @@ fn detach_releases_the_attachment_and_sweep_forgets_idle_sessions() {
 }
 
 #[test]
+fn the_cli_stop_is_a_noop_without_a_daemon() {
+	let address = address("stopnone");
+	let output = Command::new(env!("CARGO_BIN_EXE_counter"))
+		.env(ADDRESS_ENV, address.to_string())
+		.arg("stop")
+		.output()
+		.expect("run counter");
+	assert!(output.status.success(), "{output:?}");
+	assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "stopped");
+	assert!(!daemon_log_path(&address).exists(), "stop must not spawn a daemon");
+}
+
+#[test]
 fn the_cli_drives_sessions_through_one_daemon_and_stops_it() {
 	let address = address("cli");
 	let run = |args: &[&str]| {
