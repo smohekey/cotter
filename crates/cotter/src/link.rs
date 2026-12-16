@@ -11,13 +11,16 @@ use std::{
 };
 
 use cotter_rpc::{
-	BoxFuture, CallReply, Caller, ClientConnection, Encoder, Fault, Handles, RawStream,
+	BoxFuture, CallReply, Caller, ClientConnection, Encoder, Fault, FaultKind, Handles, RawStream,
 	StreamDecoder, capnp,
 };
 use cotter_transport::Address;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
-use crate::{ApplicationConfig, ApplicationRpc, DAEMON_ENV_VAR, SpawnPolicy};
+use crate::{
+	ApplicationConfig, ApplicationRpc, DAEMON_ENV_VAR, SpawnPolicy,
+	control::{self, ShutdownPhase},
+};
 
 pub(crate) const ROOT_HANDLE: u64 = 1;
 /// How long a client waits for a daemon it started to answer.
@@ -51,6 +54,96 @@ impl<A: ApplicationRpc> LazyLink<A> {
 		self.current()
 	}
 
+	/// Requests graceful shutdown over a control connection and waits until cleanup completes.
+	pub(crate) async fn shutdown_daemon(&self) -> Result<(), Fault> {
+		let address = self.resolved_address()?;
+		// The cached application connection is about to become stale; force later calls through
+		// reconnect-before-dispatch rather than racing its teardown.
+		let stale = self.state.lock().unwrap().take();
+		drop(stale);
+
+		let control_application = control::application_for(A::fingerprint());
+		let limits = self.config.limits;
+		let mut target_instance: Option<u64> = None;
+		let mut connection: Option<ClientConnection> = None;
+		let mut fresh = false;
+
+		loop {
+			if connection.is_none() {
+				let Some(acquired) =
+					self.acquire_control_connection(&address, control_application, limits).await?
+				else {
+					return Ok(());
+				};
+				connection = Some(acquired);
+				fresh = true;
+			}
+
+			let active = connection.as_ref().expect("connection acquired above");
+			let status = match control::shutdown_status(active).await {
+				Ok(status) => status,
+				Err(fault) if fault.kind == FaultKind::Disconnected => {
+					connection = None;
+					tokio::time::sleep(control::STATUS_POLL_INTERVAL).await;
+					continue;
+				}
+				Err(fault) => return Err(fault),
+			};
+
+			if fresh {
+				fresh = false;
+				match target_instance {
+					None => target_instance = Some(status.instance),
+					Some(instance) if instance != status.instance => return Ok(()),
+					Some(_) => {}
+				}
+			}
+
+			match status.phase {
+				ShutdownPhase::Done => return Ok(()),
+				ShutdownPhase::ShuttingDown => {
+					tokio::time::sleep(control::STATUS_POLL_INTERVAL).await;
+				}
+				ShutdownPhase::Running => match control::request_shutdown(active).await {
+					Ok(()) => {}
+					Err(fault) if fault.kind == FaultKind::Disconnected => {
+						connection = None;
+						tokio::time::sleep(control::STATUS_POLL_INTERVAL).await;
+					}
+					Err(fault) => return Err(fault),
+				},
+			}
+		}
+	}
+
+	/// Acquires a control connection, retrying a handshake cut off by listener release.
+	async fn acquire_control_connection(
+		&self,
+		address: &Address,
+		control_application: u64,
+		limits: cotter_rpc::Limits,
+	) -> Result<Option<ClientConnection>, Fault> {
+		loop {
+			match cotter_transport_local::connect(address).await {
+				Ok(io) => {
+					match ClientConnection::connect_with(io.compat(), control_application, limits).await {
+						Ok(connection) => return Ok(Some(connection)),
+						Err(fault) if fault.kind == FaultKind::Disconnected => {
+							tokio::time::sleep(RETRY_DELAY).await;
+						}
+						Err(fault) => return Err(fault),
+					}
+				}
+				Err(error) if is_absent(&error) => return Ok(None),
+				Err(error) => {
+					return Err(Fault::disconnected(format!(
+						"could not connect to the daemon at {address}: {error}"
+					)));
+				}
+			}
+		}
+	}
+
 	/// Returns a live connection, establishing one if there is none or the last one died.
 	///
 	/// The asynchronous mutex makes concurrent first calls single-flight: one call connects and
@@ -73,31 +166,47 @@ impl<A: ApplicationRpc> LazyLink<A> {
 		Ok(connection)
 	}
 
-	async fn connect_or_start(&self) -> Result<ClientConnection, Fault> {
-		let address = match &self.config.address {
-			Some(address) => address.clone(),
+	fn resolved_address(&self) -> Result<Address, Fault> {
+		match &self.config.address {
+			Some(address) => Ok(address.clone()),
 			None => A::default_address().map_err(|error| {
 				Fault::disconnected(format!("could not determine the default daemon address: {error}"))
-			})?,
-		};
+			}),
+		}
+	}
+
+	async fn connect_or_start(&self) -> Result<ClientConnection, Fault> {
+		let address = self.resolved_address()?;
 		let application = A::fingerprint();
 		let limits = self.config.limits;
+		let deadline = tokio::time::Instant::now() + self.config.start_timeout;
 
-		match cotter_transport_local::connect(&address).await {
-			Ok(io) => {
-				return ClientConnection::connect_with(io.compat(), application, limits).await;
-			}
-			Err(error) if is_absent(&error) => {}
-			Err(error) => {
-				return Err(Fault::disconnected(format!(
-					"could not connect to the daemon at {address}: {error}"
-				)));
+		loop {
+			match cotter_transport_local::connect(&address).await {
+				Ok(io) => match ClientConnection::connect_with(io.compat(), application, limits).await {
+					Ok(connection) => return Ok(connection),
+					Err(fault) => match classify_handshake_fault(fault) {
+						Ok(fatal) => return Err(fatal),
+						Err(cause) => {
+							if tokio::time::Instant::now() >= deadline {
+								return Err(handshake_timeout(&address, self.config.start_timeout, Some(&cause)));
+							}
+							tokio::time::sleep(RETRY_DELAY).await;
+						}
+					},
+				},
+				Err(error) if is_absent(&error) => break,
+				Err(error) => {
+					return Err(Fault::disconnected(format!(
+						"could not connect to the daemon at {address}: {error}"
+					)));
+				}
 			}
 		}
 		if self.config.spawn == SpawnPolicy::Never {
 			return Err(Fault::disconnected(format!("no daemon is listening at {address}")));
 		}
-		self.start_and_connect(&address, application, limits).await
+		self.start_and_connect(&address, application, limits, deadline).await
 	}
 
 	async fn start_and_connect(
@@ -105,6 +214,7 @@ impl<A: ApplicationRpc> LazyLink<A> {
 		address: &Address,
 		application: u64,
 		limits: cotter_rpc::Limits,
+		deadline: tokio::time::Instant,
 	) -> Result<ClientConnection, Fault> {
 		let log = daemon_log_path(address);
 		if let Some(parent) = log.parent() {
@@ -149,8 +259,8 @@ impl<A: ApplicationRpc> LazyLink<A> {
 		})?;
 		let mut child = SpawnedChild::new(child);
 
-		let deadline = tokio::time::Instant::now() + self.config.start_timeout;
 		let mut exited: Option<(std::process::ExitStatus, tokio::time::Instant)> = None;
+		let mut last_cause: Option<HandshakeRetry> = None;
 		loop {
 			match cotter_transport_local::connect(address).await {
 				Ok(io) => match ClientConnection::connect_with(io.compat(), application, limits).await {
@@ -158,7 +268,10 @@ impl<A: ApplicationRpc> LazyLink<A> {
 						child.reap();
 						return Ok(connection);
 					}
-					Err(fault) => return Err(fault),
+					Err(fault) => match classify_handshake_fault(fault) {
+						Ok(fatal) => return Err(fatal),
+						Err(cause) => last_cause = Some(cause),
+					},
 				},
 				Err(error) if is_absent(&error) => {}
 				Err(error) => {
@@ -188,10 +301,7 @@ impl<A: ApplicationRpc> LazyLink<A> {
 					)));
 				}
 			} else if now >= deadline {
-				return Err(Fault::disconnected(format!(
-					"timed out waiting {:?} for the daemon to answer; see {log:?}",
-					self.config.start_timeout
-				)));
+				return Err(handshake_timeout(address, self.config.start_timeout, last_cause.as_ref()));
 			}
 			tokio::time::sleep(RETRY_DELAY).await;
 		}
@@ -295,6 +405,46 @@ fn is_absent(error: &io::Error) -> bool {
 		return true;
 	}
 	error.raw_os_error() == Some(2)
+}
+
+#[derive(Clone, Debug)]
+enum HandshakeRetry {
+	ShuttingDown,
+	Disconnected(Fault),
+}
+
+fn classify_handshake_fault(fault: Fault) -> Result<Fault, HandshakeRetry> {
+	match fault.kind {
+		FaultKind::Shutdown => Err(HandshakeRetry::ShuttingDown),
+		FaultKind::Disconnected => Err(HandshakeRetry::Disconnected(fault)),
+		_ => Ok(fault),
+	}
+}
+
+fn handshake_timeout(
+	address: &Address,
+	timeout: Duration,
+	cause: Option<&HandshakeRetry>,
+) -> Fault {
+	match cause {
+		Some(HandshakeRetry::ShuttingDown) => Fault {
+			kind: FaultKind::Shutdown,
+			message: format!("the daemon at {address} is still shutting down after waiting {timeout:?}"),
+			app: Vec::new(),
+		},
+		Some(HandshakeRetry::Disconnected(fault)) => Fault {
+			kind: FaultKind::Disconnected,
+			message: format!(
+				"the daemon at {address} kept closing the handshake after waiting {timeout:?}: {}",
+				fault.message
+			),
+			app: Vec::new(),
+		},
+		None => Fault::disconnected(format!(
+			"timed out waiting {timeout:?} for the daemon to answer; see {:?}",
+			daemon_log_path(address)
+		)),
+	}
 }
 
 /// A spawned daemon child that is killed if the start attempt is abandoned or fails.

@@ -1538,6 +1538,85 @@ where
 	}
 }
 
+/// The response a server chooses after reading the client's `Hello`.
+pub enum HandshakeResponse<T> {
+	/// Accept the connection, exporting `object` at handle `1` under `application`.
+	Accept {
+		application: u64,
+		object: Arc<Object>,
+		tag: T,
+	},
+	/// Tell the client this daemon is retiring and close the connection.
+	ShuttingDown,
+	/// Send an incompatible-daemon rejection.
+	Reject {
+		reason: String,
+		running: bool,
+	},
+}
+
+/// A server connection accepted by [`accept_with_policy`], together with the caller's tag.
+pub struct AcceptedConnection<IO, T>
+where
+	IO: AsyncRead + AsyncWrite + Unpin,
+{
+	pub tag: T,
+	pub connection: ServerConnection<IO>,
+}
+
+/// Accepts one server connection and decides how to answer from the peer's application fingerprint.
+///
+/// Returns `Ok(None)` when the policy chose [`HandshakeResponse::ShuttingDown`] or
+/// [`HandshakeResponse::Reject`]; the response was written and the connection closed. Transport
+/// and malformed-handshake failures return `Err`.
+pub async fn accept_with_policy<IO, T, F>(
+	io: IO,
+	limits: Limits,
+	decide: F,
+) -> Result<Option<AcceptedConnection<IO, T>>, Fault>
+where
+	IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+	F: FnOnce(u64) -> HandshakeResponse<T>,
+{
+	limits.validate()?;
+	let (mut reader, mut writer) = split(io);
+	let completion = match limits.handshake {
+		Some(deadline) => tokio::time::timeout(
+			deadline,
+			accept_handshake_policy(&mut reader, &mut writer, limits.frame, decide),
+		)
+		.await
+		.map_err(|_| Fault::disconnected("handshake timed out"))?,
+		None => accept_handshake_policy(&mut reader, &mut writer, limits.frame, decide).await,
+	}?;
+	let HandshakeCompletion::Accept {
+		object,
+		tag,
+	} = completion
+	else {
+		return Ok(None);
+	};
+
+	let (writer_tx, writer_rx) = mpsc::unbounded_channel();
+	let endpoint = Endpoint::new(Role::Server, writer_tx, limits);
+	endpoint.export_root(object);
+	let writer_task = tokio::spawn(writer_loop(
+		writer,
+		writer_rx,
+		Arc::downgrade(&endpoint),
+		limits.frame,
+		limits.write,
+	));
+	Ok(Some(AcceptedConnection {
+		tag,
+		connection: ServerConnection {
+			reader,
+			endpoint,
+			writer_task,
+		},
+	}))
+}
+
 /// Accepts one server connection, runs the handshake, and returns the live connection.
 ///
 /// The served object is exported at handle `1`. Closing the returned value or dropping it drops the
@@ -1551,35 +1630,27 @@ pub async fn accept_with<IO>(
 where
 	IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-	limits.validate()?;
-	let (mut reader, mut writer) = split(io);
-	match limits.handshake {
-		Some(deadline) => tokio::time::timeout(
-			deadline,
-			accept_handshake(&mut reader, &mut writer, application, ROOT_HANDLE, limits.frame),
-		)
-		.await
-		.map_err(|_| Fault::disconnected("handshake timed out"))?,
-		None => {
-			accept_handshake(&mut reader, &mut writer, application, ROOT_HANDLE, limits.frame).await
+	let accepted = accept_with_policy(io, limits, |peer| {
+		if peer == application {
+			HandshakeResponse::Accept {
+				application,
+				object: object.clone(),
+				tag: (),
+			}
+		} else {
+			HandshakeResponse::Reject {
+				reason: format!(
+					"handshake mismatch: expected application {application:#018x}, got {peer:#018x}"
+				),
+				running: true,
+			}
 		}
-	}?;
-
-	let (writer_tx, writer_rx) = mpsc::unbounded_channel();
-	let endpoint = Endpoint::new(Role::Server, writer_tx, limits);
-	endpoint.export_root(object);
-	let writer_task = tokio::spawn(writer_loop(
-		writer,
-		writer_rx,
-		Arc::downgrade(&endpoint),
-		limits.frame,
-		limits.write,
-	));
-	Ok(ServerConnection {
-		reader,
-		endpoint,
-		writer_task,
 	})
+	.await?;
+	match accepted {
+		Some(accepted) => Ok(accepted.connection),
+		None => Err(Fault::protocol("handshake mismatch")),
+	}
 }
 
 /// Serves one connection with explicit per-connection limits.
@@ -1680,20 +1751,29 @@ where
 			reason,
 			running,
 		}) => Err(Fault::incompatible_daemon(reason, running, restart_hint())),
+		Frame::ShuttingDown => Err(Fault::shutdown()),
 		other => Err(Fault::protocol(format!("expected Welcome, got {other:?}"))),
 	}
 }
 
-/// Server-side handshake. Returns the client's expected application fingerprint.
-async fn accept_handshake<IO>(
+enum HandshakeCompletion<T> {
+	Accept {
+		object: Arc<Object>,
+		tag: T,
+	},
+	Closed,
+}
+
+/// Server-side handshake with a caller-supplied decision after the client's `Hello`.
+async fn accept_handshake_policy<IO, T, F>(
 	reader: &mut ReadHalf<IO>,
 	writer: &mut WriteHalf<IO>,
-	application: u64,
-	root: u64,
 	frame: usize,
-) -> Result<(), Fault>
+	decide: F,
+) -> Result<HandshakeCompletion<T>, Fault>
 where
 	IO: AsyncRead + AsyncWrite + Unpin,
+	F: FnOnce(u64) -> HandshakeResponse<T>,
 {
 	wire::write_prelude(writer).await.map_err(WireError::into_fault)?;
 	wire::read_prelude(reader).await.map_err(WireError::into_fault)?;
@@ -1707,42 +1787,70 @@ where
 	} = match envelope.frame {
 		Frame::Hello(hello) => hello,
 		other => {
-			let reject = Envelope {
-				frame: Frame::Reject(Reject {
-					reason: format!("expected Hello, got {other:?}"),
-					running: true,
-				}),
-			};
-			wire::write_frame_with(writer, &reject, frame).await.map_err(WireError::into_fault)?;
+			write_handshake_reject(writer, frame, format!("expected Hello, got {other:?}"), true).await?;
 			return Err(Fault::protocol("expected Hello"));
 		}
 	};
-	if envelope_version != wire::ENVELOPE_VERSION || peer != application {
-		let reason = if envelope_version != wire::ENVELOPE_VERSION {
-			format!(
-				"handshake mismatch: unsupported envelope version {envelope_version}, expected {}",
-				wire::ENVELOPE_VERSION
-			)
-		} else {
-			format!("handshake mismatch: expected application {application:#018x}, got {peer:#018x}")
-		};
-		let reject = Envelope {
-			frame: Frame::Reject(Reject {
-				reason: reason.clone(),
-				running: true,
-			}),
-		};
-		wire::write_frame_with(writer, &reject, frame).await.map_err(WireError::into_fault)?;
+	if envelope_version != wire::ENVELOPE_VERSION {
+		let reason = format!(
+			"handshake mismatch: unsupported envelope version {envelope_version}, expected {}",
+			wire::ENVELOPE_VERSION
+		);
+		write_handshake_reject(writer, frame, reason.clone(), true).await?;
 		return Err(Fault::protocol(format!("handshake mismatch: {reason}")));
 	}
-	let welcome = Envelope {
-		frame: Frame::Welcome(Welcome {
+
+	match decide(peer) {
+		HandshakeResponse::Accept {
 			application,
-			root,
+			object,
+			tag,
+		} => {
+			let welcome = Envelope {
+				frame: Frame::Welcome(Welcome {
+					application,
+					root: ROOT_HANDLE,
+				}),
+			};
+			wire::write_frame_with(writer, &welcome, frame).await.map_err(WireError::into_fault)?;
+			Ok(HandshakeCompletion::Accept {
+				object,
+				tag,
+			})
+		}
+		HandshakeResponse::ShuttingDown => {
+			let envelope = Envelope {
+				frame: Frame::ShuttingDown,
+			};
+			wire::write_frame_with(writer, &envelope, frame).await.map_err(WireError::into_fault)?;
+			Ok(HandshakeCompletion::Closed)
+		}
+		HandshakeResponse::Reject {
+			reason,
+			running,
+		} => {
+			write_handshake_reject(writer, frame, reason, running).await?;
+			Ok(HandshakeCompletion::Closed)
+		}
+	}
+}
+
+async fn write_handshake_reject<W>(
+	writer: &mut WriteHalf<W>,
+	frame: usize,
+	reason: String,
+	running: bool,
+) -> Result<(), Fault>
+where
+	W: AsyncRead + AsyncWrite + Unpin,
+{
+	let reject = Envelope {
+		frame: Frame::Reject(Reject {
+			reason,
+			running,
 		}),
 	};
-	wire::write_frame_with(writer, &welcome, frame).await.map_err(WireError::into_fault)?;
-	Ok(())
+	wire::write_frame_with(writer, &reject, frame).await.map_err(WireError::into_fault)
 }
 
 fn fail_pending(pending: &Pending, fault: Fault) {

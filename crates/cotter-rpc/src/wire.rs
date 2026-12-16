@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Eight bytes that begin every connection.
 pub const MAGIC: &[u8; 8] = b"COTTERP2";
 /// The envelope version this crate speaks.
-pub const ENVELOPE_VERSION: u16 = 2;
+pub const ENVELOPE_VERSION: u16 = 3;
 /// No flags are defined yet.
 pub const FLAGS: u16 = 0;
 /// The default maximum size of one encoded frame, also used by [`crate::Limits`].
@@ -98,6 +98,7 @@ pub enum Frame {
 	StreamItem(StreamItem),
 	StreamEnd(StreamEnd),
 	StreamCredit(StreamCredit),
+	ShuttingDown,
 }
 
 /// The one capnp message in a frame.
@@ -344,6 +345,17 @@ mod tests {
 		write_frame(&mut writer, &hello()).await.expect("write");
 		let decoded = read_frame(&mut reader).await.expect("read").expect("frame");
 		assert_eq!(decoded, hello());
+	}
+
+	#[tokio::test]
+	async fn a_shutting_down_handshake_frame_round_trips() {
+		let envelope = Envelope {
+			frame: Frame::ShuttingDown,
+		};
+		let (mut writer, mut reader) = duplex(1024);
+		write_frame(&mut writer, &envelope).await.expect("write");
+		let decoded = read_frame(&mut reader).await.expect("read").expect("frame");
+		assert_eq!(decoded, envelope);
 	}
 
 	#[tokio::test]

@@ -2,12 +2,13 @@
 
 use std::{fmt, future::Future, io, ops::Deref, path::PathBuf, sync::Arc, time::Duration};
 
-use cotter_rpc::{Limits, Object, Proxy};
+use cotter_rpc::{Fault, Limits, Object, Proxy};
 use cotter_transport::Address;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+	control::ShutdownState,
 	link::{self, LazyLink},
 	task::Tracker,
 };
@@ -23,7 +24,11 @@ pub const DAEMON_ENV_VAR: &str = "COTTER_DAEMON";
 /// The lifecycle callbacks of an application.
 ///
 /// `start` builds the application state in the daemon process. `connected` and `disconnected` run
-/// per accepted connection, and `shutdown` runs when a graceful daemon shutdown finishes.
+/// per accepted application connection; internal shutdown-control connections do not invoke them.
+/// `shutdown` runs once after shutdown drains (or aborts) application work. It is awaited without
+/// a framework timeout and the daemon's address stays claimed until it returns, so cleanup can
+/// outlive the drain timeout. Use [`Application::shutdown_daemon`] to request shutdown and await
+/// this hook's completion from a client.
 ///
 /// Implementations may write `async fn` methods; the explicit `Send` futures keep the runtime free
 /// to drive connection callbacks on its multi-threaded executor.
@@ -144,19 +149,15 @@ impl fmt::Debug for ConnectionContext {
 #[derive(Clone)]
 pub struct StartContext {
 	address: Address,
-	cancellation: CancellationToken,
+	shutdown: Arc<ShutdownState>,
 	tracker: Arc<Tracker>,
 }
 
 impl StartContext {
-	pub(crate) fn new(
-		address: Address,
-		cancellation: CancellationToken,
-		tracker: Arc<Tracker>,
-	) -> Self {
+	pub(crate) fn new(address: Address, shutdown: Arc<ShutdownState>, tracker: Arc<Tracker>) -> Self {
 		Self {
 			address,
-			cancellation,
+			shutdown,
 			tracker,
 		}
 	}
@@ -168,17 +169,17 @@ impl StartContext {
 
 	/// The daemon's cancellation token; cancelled on a graceful shutdown.
 	pub fn cancellation_token(&self) -> &CancellationToken {
-		&self.cancellation
+		self.shutdown.cancellation_token()
 	}
 
 	/// Whether daemon shutdown has started.
 	pub fn is_cancelled(&self) -> bool {
-		self.cancellation.is_cancelled()
+		self.shutdown.is_cancelled()
 	}
 
 	/// Asks the daemon to shut down gracefully.
 	pub fn shutdown(&self) {
-		self.cancellation.cancel();
+		self.shutdown.request_shutdown();
 	}
 
 	/// Spawns work that keeps the daemon alive until it finishes.
@@ -199,7 +200,7 @@ impl fmt::Debug for StartContext {
 		formatter
 			.debug_struct("StartContext")
 			.field("address", &self.address)
-			.field("cancelled", &self.cancellation.is_cancelled())
+			.field("cancelled", &self.shutdown.is_cancelled())
 			.finish()
 	}
 }
@@ -222,6 +223,8 @@ pub struct ApplicationConfig {
 	pub(crate) spawn: SpawnPolicy,
 	pub(crate) start_timeout: Duration,
 	pub(crate) limits: Limits,
+	pub(crate) shutdown_drain: Option<Duration>,
+	pub(crate) shutdown_abort_grace: Option<Duration>,
 }
 
 impl Default for ApplicationConfig {
@@ -232,6 +235,8 @@ impl Default for ApplicationConfig {
 			spawn: SpawnPolicy::Auto,
 			start_timeout: Duration::from_secs(10),
 			limits: Limits::default(),
+			shutdown_drain: Some(Duration::from_secs(2)),
+			shutdown_abort_grace: Some(Duration::from_secs(1)),
 		}
 	}
 }
@@ -260,7 +265,8 @@ impl ApplicationConfig {
 		self
 	}
 
-	/// How long to wait for an auto-started daemon to answer.
+	/// How long to wait for a daemon to answer, including waiting for a retiring daemon to
+	/// release the address and retrying handshakes cut off during listener release or startup.
 	pub fn start_timeout(mut self, timeout: Duration) -> Self {
 		self.start_timeout = timeout;
 		self
@@ -275,6 +281,28 @@ impl ApplicationConfig {
 	/// Sets the opt-in post-handshake idle timeout (`Limits::idle`).
 	pub fn idle_timeout(mut self, idle: Duration) -> Self {
 		self.limits.idle = Some(idle);
+		self
+	}
+
+	/// How long a graceful daemon shutdown waits for tracked work and open connections before
+	/// aborting them.
+	///
+	/// The default is two seconds. `None` waits indefinitely. This is a daemon-side setting: set it
+	/// in the application's first-line [`Application::with_config`] call so the daemon process
+	/// uses it. `ApplicationLifecycle::shutdown` runs after this drain and is not bounded by it.
+	pub fn shutdown_drain(mut self, drain: Option<Duration>) -> Self {
+		self.shutdown_drain = drain;
+		self
+	}
+
+	/// How long a graceful daemon shutdown waits after aborting tracked work before proceeding to
+	/// [`ApplicationLifecycle::shutdown`].
+	///
+	/// The default is one second. `Some(Duration::ZERO)` proceeds immediately; `None` waits
+	/// indefinitely for aborted tasks to finish. Unused when [`shutdown_drain`](Self::shutdown_drain)
+	/// is `None`. This is a daemon-side setting like `shutdown_drain`.
+	pub fn shutdown_abort_grace(mut self, grace: Option<Duration>) -> Self {
+		self.shutdown_abort_grace = grace;
 		self
 	}
 }
@@ -313,8 +341,7 @@ impl<A: ApplicationRpc> Application<A> {
 	/// returning a client handle.
 	pub fn with_config(config: ApplicationConfig) -> Self {
 		if let Some(address) = std::env::var_os(DAEMON_ENV_VAR) {
-			let limits = config.limits;
-			crate::daemon::exit_as_daemon::<A>(address, limits);
+			crate::daemon::exit_as_daemon::<A>(address, config);
 		}
 		let link = Arc::new(LazyLink::<A>::new(config));
 		let proxy = Proxy::new(link.clone(), link::ROOT_HANDLE);
@@ -330,6 +357,18 @@ impl<A: ApplicationRpc> Application<A> {
 	/// The root client, also reachable through `Deref`.
 	pub fn client(&self) -> &A::Client {
 		&self.state.client
+	}
+
+	/// Requests graceful daemon shutdown and waits until its cleanup has finished.
+	///
+	/// Returns `Ok(())` when no daemon is listening at the address. If the daemon is already
+	/// shutting down — for example after [`StartContext::shutdown`], a root `stop()` method, or a
+	/// signal — this waits for the existing shutdown rather than starting another. The address
+	/// remains claimed until [`ApplicationLifecycle::shutdown`] returns; ordinary client calls
+	/// wait for the replacement within [`ApplicationConfig::start_timeout`] while this method
+	/// waits for cleanup itself without that timeout. An incompatible daemon returns an error.
+	pub async fn shutdown_daemon(&self) -> Result<(), Fault> {
+		self.state._link.shutdown_daemon().await
 	}
 }
 

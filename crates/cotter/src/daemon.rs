@@ -1,27 +1,42 @@
 //! The daemon entry: listener, accept loop, connection lifecycle, and graceful shutdown.
 
-use std::{ffi::OsString, sync::Arc, time::Duration};
+use std::{
+	ffi::OsString,
+	sync::{
+		Arc,
+		atomic::{AtomicU64, Ordering},
+	},
+	time::Duration,
+};
 
-use cotter_rpc::{Limits, accept_with, encode_error};
+use cotter_rpc::{HandshakeResponse, Limits, Object, accept_with_policy, encode_error};
 use cotter_transport::Listener;
+use tokio::task::JoinSet;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
-use tokio_util::sync::CancellationToken;
 
 use crate::{
+	ApplicationConfig,
 	app::{ApplicationRpc, ConnectionContext, ConnectionId, StartContext},
+	control::{self, ControlPart, ShutdownState},
 	task::Tracker,
 };
 
 const ACCEPT_RETRY_INITIAL: Duration = Duration::from_millis(10);
 const ACCEPT_RETRY_LIMIT: Duration = Duration::from_secs(1);
-/// How long a graceful shutdown waits for connections and tracked tasks before aborting them.
-const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a newly started daemon waits for its first completed handshake before exiting.
 const FIRST_CONNECTION_GRACE: Duration = Duration::from_secs(5);
+/// How long the retiring daemon waits for control connections to observe `Done` before closing.
+const CONTROL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConnectionKind {
+	Application,
+	Control,
+}
 
 /// Runs the daemon in a process started with `COTTER_DAEMON=<address>`, then exits the process.
-pub(crate) fn exit_as_daemon<A: ApplicationRpc>(raw: OsString, limits: Limits) -> ! {
-	let result = run_daemon_process::<A>(raw, limits);
+pub(crate) fn exit_as_daemon<A: ApplicationRpc>(raw: OsString, config: ApplicationConfig) -> ! {
+	let result = run_daemon_process::<A>(raw, config);
 	match result {
 		Ok(()) => std::process::exit(0),
 		Err(message) => {
@@ -31,11 +46,17 @@ pub(crate) fn exit_as_daemon<A: ApplicationRpc>(raw: OsString, limits: Limits) -
 	}
 }
 
-fn run_daemon_process<A: ApplicationRpc>(raw: OsString, limits: Limits) -> Result<(), String> {
+fn run_daemon_process<A: ApplicationRpc>(
+	raw: OsString,
+	config: ApplicationConfig,
+) -> Result<(), String> {
 	let text =
 		raw.into_string().map_err(|_| "the COTTER_DAEMON address is not valid UTF-8".to_owned())?;
 	let address = cotter_transport_local::parse_address(&text)
 		.map_err(|error| format!("invalid COTTER_DAEMON address {text:?}: {error}"))?;
+	let limits = config.limits;
+	let shutdown_drain = config.shutdown_drain;
+	let shutdown_abort_grace = config.shutdown_abort_grace;
 
 	// The daemon gets its own thread and runtime so `Application::new()` also works when the
 	// application's `main` is inside `#[tokio::main]`.
@@ -46,7 +67,7 @@ fn run_daemon_process<A: ApplicationRpc>(raw: OsString, limits: Limits) -> Resul
 				.enable_all()
 				.build()
 				.map_err(|error| format!("could not build the daemon runtime: {error}"))?;
-			runtime.block_on(serve_daemon::<A>(address, limits))
+			runtime.block_on(serve_daemon::<A>(address, limits, shutdown_drain, shutdown_abort_grace))
 		})
 		.map_err(|error| format!("could not start the daemon thread: {error}"))?;
 	match thread.join() {
@@ -55,18 +76,15 @@ fn run_daemon_process<A: ApplicationRpc>(raw: OsString, limits: Limits) -> Resul
 	}
 }
 
-enum Exit {
-	Shutdown,
-	Empty,
-}
-
 async fn serve_daemon<A: ApplicationRpc>(
 	address: cotter_transport::Address,
 	limits: Limits,
+	shutdown_drain: Option<Duration>,
+	shutdown_abort_grace: Option<Duration>,
 ) -> Result<(), String> {
-	let cancellation = CancellationToken::new();
+	let shutdown = Arc::new(ShutdownState::new());
 	let tracker = Tracker::new();
-	let start_ctx = StartContext::new(address.clone(), cancellation.clone(), tracker.clone());
+	let start_ctx = StartContext::new(address.clone(), shutdown.clone(), tracker.clone());
 
 	// Claim the endpoint before starting the application, so a process that loses the
 	// single-instance race exits without running application startup side effects.
@@ -81,84 +99,204 @@ async fn serve_daemon<A: ApplicationRpc>(
 			return Err(format!("application start failed: {fault}"));
 		}
 	};
-	let object = A::root_object(app.clone());
+	let root = A::root_object(app.clone());
 	let fingerprint = A::fingerprint();
+	let control_application = control::application_for(fingerprint);
+	let control_object = Arc::new(Object::new().with(Arc::new(ControlPart::new(shutdown.clone()))));
 
-	spawn_signal_watcher(cancellation.clone());
+	spawn_signal_watcher(shutdown.clone());
 
+	let cancellation = shutdown.cancellation_token().clone();
+	let next_connection = Arc::new(AtomicU64::new(0));
+	let mut background: JoinSet<()> = JoinSet::new();
 	let unserved = tracker.wait_never_served(FIRST_CONNECTION_GRACE);
 	tokio::pin!(unserved);
-	let mut next_connection = 0u64;
 	let mut backoff = ACCEPT_RETRY_INITIAL;
-	let exit = 'accept: loop {
+	'accept: loop {
+		while background.try_join_next().is_some() {}
 		if cancellation.is_cancelled() {
-			break Exit::Shutdown;
+			break 'accept;
 		}
 		tokio::select! {
 			biased;
-			_ = cancellation.cancelled() => break Exit::Shutdown,
-			_ = &mut unserved => break Exit::Empty,
-			_ = tracker.wait_done() => break Exit::Empty,
+			_ = cancellation.cancelled() => break 'accept,
+			_ = &mut unserved => break 'accept,
+			_ = tracker.wait_done() => break 'accept,
 			accepted = listener.accept() => match accepted {
 				Ok(stream) => {
 					backoff = ACCEPT_RETRY_INITIAL;
-					let id = ConnectionId::new(next_connection);
-					next_connection += 1;
-					let connection_token = cancellation.child_token();
-					let context = ConnectionContext::new(id, connection_token.clone());
-					let object = object.clone();
-					let app = app.clone();
-					let task_tracker = tracker.clone();
-					let run_token = connection_token.clone();
-					tracker.spawn(async move {
-						let stream = stream.compat();
-						let session = match accept_with(stream, object, fingerprint, limits).await {
-							Ok(session) => session,
-							Err(_fault) => return,
+					let pending = tracker.begin_work();
+					let io = stream.compat();
+					let root = root.clone();
+					let control_object = control_object.clone();
+					let app_for_handshake = app.clone();
+					let tracker_for_handshake = tracker.clone();
+					let cancellation_for_handshake = cancellation.clone();
+					let next_connection = next_connection.clone();
+					background.spawn(async move {
+						let accepted = tokio::select! {
+							biased;
+							_ = cancellation_for_handshake.cancelled() => {
+								drop(pending);
+								return;
+							}
+							result = accept_with_policy(io, limits, |peer| {
+								if peer == fingerprint {
+									HandshakeResponse::Accept {
+										application: fingerprint,
+										object: root.clone(),
+										tag: ConnectionKind::Application,
+									}
+								} else if peer == control_application {
+									HandshakeResponse::Accept {
+										application: control_application,
+										object: control_object.clone(),
+										tag: ConnectionKind::Control,
+									}
+								} else {
+									HandshakeResponse::Reject {
+										reason: format!(
+											"handshake mismatch: expected application {fingerprint:#018x}, got {peer:#018x}"
+										),
+										running: true,
+									}
+								}
+							}) => result,
 						};
-						task_tracker.mark_served();
-						app.connected(&context).await;
-						let _ = session.run(Some(run_token)).await;
-						connection_token.cancel();
-						app.disconnected(&context).await;
+						let Ok(Some(accepted)) = accepted else {
+							drop(pending);
+							return;
+						};
+						match accepted.tag {
+							ConnectionKind::Control => {
+								// Control connections are deliberately outside application work
+								// tracking and lifecycle callbacks.
+								drop(pending);
+								let _ = accepted.connection.run(None).await;
+							}
+							ConnectionKind::Application => {
+								let id = ConnectionId::new(
+									next_connection.fetch_add(1, Ordering::Relaxed),
+								);
+								let connection_token = cancellation_for_handshake.child_token();
+								let context = ConnectionContext::new(id, connection_token.clone());
+								let run_token = connection_token.clone();
+								let task_tracker = tracker_for_handshake.clone();
+								let app = app_for_handshake;
+								tracker_for_handshake.spawn(async move {
+									task_tracker.mark_served();
+									app.connected(&context).await;
+									let _ = accepted.connection.run(Some(run_token)).await;
+									connection_token.cancel();
+									app.disconnected(&context).await;
+								});
+								drop(pending);
+							}
+						}
 					});
 				}
 				Err(_error) => {
 					tokio::select! {
 						biased;
-						_ = cancellation.cancelled() => break 'accept Exit::Shutdown,
-						_ = &mut unserved => break 'accept Exit::Empty,
-						_ = tracker.wait_done() => break 'accept Exit::Empty,
+						_ = cancellation.cancelled() => break 'accept,
+						_ = &mut unserved => break 'accept,
+						_ = tracker.wait_done() => break 'accept,
 						_ = tokio::time::sleep(backoff) => {}
 					}
 					backoff = (backoff * 2).min(ACCEPT_RETRY_LIMIT);
 				}
 			}
 		}
-	};
-	// Stop listening before waiting on connections or running application cleanup, so a client
-	// arriving during shutdown cannot connect to a daemon that is no longer accepting.
-	drop(listener);
-	cancellation.cancel();
+	}
 
-	match exit {
-		Exit::Shutdown => {
-			let drained = tokio::time::timeout(SHUTDOWN_TIMEOUT, tracker.wait_empty()).await;
-			if drained.is_err() {
-				tracker.abort_all();
-				let _ = tokio::time::timeout(Duration::from_secs(1), tracker.wait_empty()).await;
+	// From here on the listener stays alive in retirement, answering new application handshakes
+	// with `ShuttingDown`, while cleanup drains and the application shutdown hook runs. Dropping
+	// the listener only after the hook returns releases the address claim.
+	shutdown.request_shutdown();
+	let cleanup = async {
+		let drained = match shutdown_drain {
+			Some(duration) => tokio::time::timeout(duration, tracker.wait_empty()).await.is_ok(),
+			None => {
+				tracker.wait_empty().await;
+				true
 			}
-			let _ = app.shutdown().await;
+		};
+		if !drained {
+			tracker.abort_all();
+			match shutdown_abort_grace {
+				Some(grace) => {
+					let _ = tokio::time::timeout(grace, tracker.wait_empty()).await;
+				}
+				None => tracker.wait_empty().await,
+			}
 		}
-		Exit::Empty => {
-			let _ = app.shutdown().await;
+		let _ = app.shutdown().await;
+	};
+	tokio::pin!(cleanup);
+
+	let mut backoff = ACCEPT_RETRY_INITIAL;
+	'retire: loop {
+		while background.try_join_next().is_some() {}
+		tokio::select! {
+			biased;
+			_ = &mut cleanup => break 'retire,
+			accepted = listener.accept() => match accepted {
+				Ok(stream) => {
+					backoff = ACCEPT_RETRY_INITIAL;
+					let io = stream.compat();
+					let control_object = control_object.clone();
+					background.spawn(async move {
+						let result = accept_with_policy(io, limits, |peer| {
+							if peer == fingerprint {
+								HandshakeResponse::ShuttingDown
+							} else if peer == control_application {
+								HandshakeResponse::Accept {
+									application: control_application,
+									object: control_object,
+									tag: (),
+								}
+							} else {
+								HandshakeResponse::Reject {
+									reason: format!(
+										"handshake mismatch: expected application {fingerprint:#018x}, got {peer:#018x}"
+									),
+									running: true,
+								}
+							}
+						})
+						.await;
+						if let Ok(Some(accepted)) = result {
+							let _ = accepted.connection.run(None).await;
+						}
+					});
+				}
+				Err(_error) => {
+					tokio::select! {
+						biased;
+						_ = &mut cleanup => break 'retire,
+						_ = tokio::time::sleep(backoff) => {}
+					}
+					backoff = (backoff * 2).min(ACCEPT_RETRY_LIMIT);
+				}
+			}
 		}
 	}
+
+	drop(listener);
+	shutdown.mark_done();
+
+	// Let control clients observe `Done` and close their connections before the process exits.
+	let _ = tokio::time::timeout(CONTROL_DRAIN_TIMEOUT, async {
+		while background.join_next().await.is_some() {}
+	})
+	.await;
+	background.abort_all();
+	while background.join_next().await.is_some() {}
 	Ok(())
 }
 
 #[cfg(unix)]
-fn spawn_signal_watcher(cancellation: CancellationToken) {
+fn spawn_signal_watcher(shutdown: Arc<ShutdownState>) {
 	tokio::spawn(async move {
 		if let Ok(mut terminate) =
 			tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -170,14 +308,14 @@ fn spawn_signal_watcher(cancellation: CancellationToken) {
 		} else {
 			let _ = tokio::signal::ctrl_c().await;
 		}
-		cancellation.cancel();
+		shutdown.request_shutdown();
 	});
 }
 
 #[cfg(not(unix))]
-fn spawn_signal_watcher(cancellation: CancellationToken) {
+fn spawn_signal_watcher(shutdown: Arc<ShutdownState>) {
 	tokio::spawn(async move {
 		let _ = tokio::signal::ctrl_c().await;
-		cancellation.cancel();
+		shutdown.request_shutdown();
 	});
 }
