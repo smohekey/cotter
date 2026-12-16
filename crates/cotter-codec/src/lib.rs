@@ -37,11 +37,11 @@
 //! plain [`to_bytes`]/[`from_bytes`] use [`NoHandles`] and reject any capability. Encoding is a
 //! scope: the context can withdraw what it granted when a message fails to encode.
 //!
-//! Not here yet: nested lists (`Vec<Vec<T>>`), because `capnp`'s public `ListReader` does not expose
-//! pointer-list elements; and schema-text constants, which are deferred beyond 0.2.0.
-//! `List(UInt8)` is not expressible, because `Vec<u8>` is `Data`. Decoding always produces owned
-//! values. The derived `Introspect` implementation is a placeholder required by `capnp`'s list
-//! machinery; dynamic reflection is not supported.
+//! Lists nest: `Vec<Vec<T>>` encodes a `List(List(T))`, and `Vec<Vec<u8>>` encodes a `List(Data)`.
+//! Not here yet: schema-text constants, which are deferred beyond 0.2.0. `List(UInt8)` is not
+//! expressible, because `Vec<u8>` is `Data`. Decoding always produces owned values. The derived
+//! `Introspect` implementation is a placeholder required by `capnp`'s list machinery; dynamic
+//! reflection is not supported.
 //!
 //! Generated code resolves its runtime crate from the consuming manifest. If `cotter` or
 //! `cotter-rpc` appears in the manifest, even under `[dev-dependencies]`, it wins resolution and
@@ -495,6 +495,9 @@ pub trait PointerValue: Field {}
 /// Most implementations encode a capnp list. `u8` is the exception: `Vec<u8>` is encoded as a
 /// capnp `Data` blob, because that is the natural wire type for bytes. `List(UInt8)` is therefore
 /// not expressible through this type; a separate wrapper would be needed if it ever is.
+///
+/// `Vec<T>` itself is an element type, so lists nest to any depth: `Vec<Vec<T>>` is a pointer list
+/// whose elements are the inner lists (or `Data`, for `Vec<Vec<u8>>`).
 pub trait VecElement: Sized + 'static {
 	/// Whether `Vec<Self>` is encoded as `Data` rather than a list of `Self`.
 	#[doc(hidden)]
@@ -506,6 +509,34 @@ pub trait VecElement: Sized + 'static {
 	/// Mixes one list element's structural wire shape into a fingerprint walk.
 	#[doc(hidden)]
 	fn fingerprint(state: &mut fingerprint::Fingerprinter);
+}
+
+/// Bridges a capnp pointer-list element back to a plain [`PointerReader`].
+struct PointerElementReader<'a>(PointerReader<'a>);
+
+impl<'a> FromPointerReader<'a> for PointerElementReader<'a> {
+	fn get_from_pointer(
+		reader: &PointerReader<'a>,
+		_default: Option<&'a [capnp::Word]>,
+	) -> Result<Self> {
+		Ok(Self(*reader))
+	}
+}
+
+/// Bridges a capnp pointer-list element back to a plain [`PointerBuilder`].
+struct PointerElementBuilder<'a>(PointerBuilder<'a>);
+
+impl<'a> FromPointerBuilder<'a> for PointerElementBuilder<'a> {
+	fn init_pointer(builder: PointerBuilder<'a>, _size: u32) -> Self {
+		Self(builder)
+	}
+
+	fn get_from_pointer(
+		builder: PointerBuilder<'a>,
+		_default: Option<&'a [capnp::Word]>,
+	) -> Result<Self> {
+		Ok(Self(builder))
+	}
 }
 
 /// Zeroes a field's storage so an inactive union member is not left behind when the caller reuses
@@ -800,6 +831,35 @@ impl<T: VecElement> Field for Vec<T> {
 }
 
 impl<T: VecElement> PointerValue for Vec<T> {}
+
+impl<T: VecElement> VecElement for Vec<T> {
+	fn encode_vec(values: &[Self], pointer: PointerBuilder<'_>, handles: &dyn Handles) -> Result<()> {
+		let mut list: capnp::any_pointer_list::Builder<'_> =
+			FromPointerBuilder::init_pointer(pointer, values.len() as u32);
+		for (index, value) in values.iter().enumerate() {
+			let element = list.reborrow().get(index as u32);
+			let PointerElementBuilder(inner) = element.get_as::<PointerElementBuilder<'_>>()?;
+			T::encode_vec(value, inner, handles)?;
+		}
+		Ok(())
+	}
+
+	fn decode_vec(pointer: &PointerReader<'_>, handles: &dyn Handles) -> Result<Vec<Self>> {
+		let list: capnp::any_pointer_list::Reader<'_> =
+			FromPointerReader::get_from_pointer(pointer, None)?;
+		let mut values = Vec::with_capacity(list.len() as usize);
+		for index in 0..list.len() {
+			let element = list.get(index);
+			let PointerElementReader(inner) = element.get_as::<PointerElementReader<'_>>()?;
+			values.push(T::decode_vec(&inner, handles)?);
+		}
+		Ok(values)
+	}
+
+	fn fingerprint(state: &mut fingerprint::Fingerprinter) {
+		<Vec<T> as Field>::fingerprint(state);
+	}
+}
 
 impl<T: PointerValue> Field for Box<T> {
 	const SPEC: Spec = Spec::Pointer;

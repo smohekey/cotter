@@ -92,6 +92,12 @@ struct Tree {
 }
 
 #[derive(Capnp)]
+struct NestedTree {
+	value: u32,
+	children: Vec<Vec<NestedTree>>,
+}
+
+#[derive(Capnp)]
 struct SmallLeaf {
 	value: u32,
 }
@@ -145,6 +151,20 @@ fn recursive_lists_terminate() {
 	let second = codec::<Tree>();
 	assert_eq!(first, second);
 	assert_ne!(first, 0);
+
+	let nested = codec::<NestedTree>();
+	assert_eq!(nested, codec::<NestedTree>());
+	assert_ne!(nested, 0);
+	assert_ne!(nested, first);
+}
+
+#[test]
+fn nested_lists_keep_depth_and_element_shape_distinct() {
+	assert_ne!(field::<Vec<u8>>(), field::<Vec<Vec<u8>>>());
+	assert_ne!(field::<Vec<u32>>(), field::<Vec<Vec<u32>>>());
+	assert_ne!(field::<Vec<Vec<u8>>>(), field::<Vec<Vec<u32>>>());
+	assert_ne!(field::<Vec<Vec<String>>>(), field::<Vec<Vec<u32>>>());
+	assert_ne!(field::<Vec<Vec<u32>>>(), field::<Vec<Vec<Vec<u32>>>>());
 }
 
 #[test]

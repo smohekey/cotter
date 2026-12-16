@@ -120,6 +120,7 @@ struct Outer {
 	handle: Handle,
 	inner: Inner,
 	list: Vec<Handle>,
+	nested: Vec<Vec<Handle>>,
 	maybe: Option<Inner>,
 }
 
@@ -188,6 +189,7 @@ fn sample() -> Outer {
 			value: 7,
 		},
 		list: vec![Handle(3), Handle(4)],
+		nested: vec![vec![Handle(6)], vec![]],
 		maybe: Some(Inner {
 			handle: Handle(5),
 			value: 9,
@@ -200,10 +202,10 @@ fn capabilities_thread_through_structs_options_and_lists() {
 	let table = Table::default();
 	let value = sample();
 	let bytes = to_bytes_with(&value, &table).expect("encode");
-	assert_eq!(table.puts(), 5, "every capability field must reach the context");
+	assert_eq!(table.puts(), 6, "every capability field must reach the context");
 	let decoded: Outer = from_bytes_with(&bytes, &table).expect("decode");
 	assert_eq!(decoded, value);
-	assert_eq!(table.takes(), 5, "every capability field must reach the context");
+	assert_eq!(table.takes(), 6, "every capability field must reach the context");
 	assert_eq!(table.rollbacks(), 0, "a successful encode commits its grants");
 }
 
@@ -228,10 +230,10 @@ fn a_missing_capability_is_skipped() {
 		..sample()
 	};
 	let bytes = to_bytes_with(&value, &table).expect("encode");
-	assert_eq!(table.puts(), 4);
+	assert_eq!(table.puts(), 5);
 	let decoded: Outer = from_bytes_with(&bytes, &table).expect("decode");
 	assert_eq!(decoded, value);
-	assert_eq!(table.takes(), 4);
+	assert_eq!(table.takes(), 5);
 }
 
 #[test]
