@@ -341,7 +341,9 @@ fn a_never_served_daemon_exits_after_its_startup_grace() {
 #[test]
 fn the_listener_closes_before_the_shutdown_hook_finishes() {
 	let address = address("listener");
-	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_MS", "1000")]);
+	// Keep this longer than the Windows named-pipe connect retry window (1s), so the post-shutdown
+	// dial cannot outlast the hook.
+	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_MS", "3000")]);
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 
 	let config = config(&address).spawn_policy(SpawnPolicy::Never);
