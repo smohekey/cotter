@@ -1,9 +1,17 @@
 //! Request streams: typed local producers and remote consumers.
 //!
-//! A streaming method returns `Result<Stream<T, E>, E>`. The service builds a local stream from
-//! a [`StreamMode`] and either returns the sender/stream pair or uses [`Stream::spawn`] to own the
-//! producer task. The proxy receives a remote [`Stream`] that yields `Ok(T)` items and ends with
-//! an optional terminal `Err(E)`.
+//! A method marked `#[stream]` returns `Result<Stream<T, E>, E>`. The service builds a local
+//! stream from a [`StreamMode`] and either returns a [`StreamSender`]/[`Stream`] pair or uses
+//! [`Stream::spawn`] to own the producer task. The proxy receives a remote [`Stream`] that yields
+//! `Ok(T)` items, at most one terminal `Err(E)`, and then `None`.
+//!
+//! The producer chooses the buffering policy: [`StreamMode::reliable`] applies credit-window
+//! backpressure, [`StreamMode::drop_oldest`] and [`StreamMode::drop_newest`] drop on a full
+//! buffer, and [`StreamMode::coalescing`] merges into the buffered tail with a caller-supplied
+//! closure. Dropping a client stream cancels the remote producer; explicit connection shutdown
+//! ends it with [`Fault::shutdown`], while connection loss ends it with `Disconnected` and never
+//! replays items. Capability fields in items use the same export/import and release machinery as
+//! ordinary call results.
 
 use std::{
 	any::Any,
@@ -43,6 +51,9 @@ impl fmt::Display for StreamClosed {
 impl std::error::Error for StreamClosed {}
 
 /// How a local stream buffers items between the producer and the connection.
+///
+/// The mode is chosen by the producer when constructing the stream. Its window is carried to the
+/// peer as the stream descriptor and must fit within [`crate::Limits::stream_window`].
 pub struct StreamMode<T> {
 	policy: Policy<T>,
 	window: u32,
@@ -511,7 +522,26 @@ enum StreamRole<T, E> {
 ///
 /// A service returns a local stream built by [`Stream::channel`] or [`Stream::spawn`]. A proxy
 /// returns a remote stream with the same type; it yields `Ok(T)` items, then at most one terminal
-/// `Err(E)`, then `None`.
+/// `Err(E)`, then `None`. The stream implements [`futures_util::Stream`] as well as an inherent
+/// `next()` helper.
+///
+/// Dropping a remote stream sends a best-effort cancellation to the producer. Reliable streams
+/// apply credit-window backpressure; lossy modes may drop or coalesce items at the producer.
+///
+/// # Example
+///
+/// ```
+/// use cotter_rpc::{Fault, Stream};
+///
+/// # #[tokio::main]
+/// # async fn main() {
+/// let (tx, mut stream) = Stream::<u32, Fault>::reliable(2);
+/// tx.send(7).await.expect("send");
+/// tx.close();
+/// assert_eq!(stream.next().await, Some(Ok(7)));
+/// assert_eq!(stream.next().await, None);
+/// # }
+/// ```
 pub struct Stream<T, E> {
 	role: StreamRole<T, E>,
 }

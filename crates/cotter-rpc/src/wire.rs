@@ -1,7 +1,9 @@
 //! Fixed prelude, envelope, and length-prefixed frames.
 //!
 //! All fixed-width integers on the wire are little-endian. The prelude is written by both sides
-//! before any capnp is parsed; a frame is one capnp message after a `u32` length prefix.
+//! before any capnp is parsed; a frame is one capnp message after a `u32` length prefix. After the
+//! handshake the frames are `Call`, `Return`, `Cancel`, `Release`, `Reject`, and the streaming
+//! frames `StreamItem`, `StreamEnd`, and `StreamCredit`.
 
 use std::io;
 

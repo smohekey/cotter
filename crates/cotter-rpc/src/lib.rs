@@ -11,14 +11,18 @@
 //! `Call`/`Return`. A dropped call sends `Cancel`; non-detached handlers are cancelled and
 //! `#[detached]` handlers continue, discarding their result. Capabilities cross the wire as `u64`
 //! handles in ordinary fields: a result can carry a [`Cap`], which the peer calls through the same
-//! connection and releases when it drops. Bidirectional capability parameters and full resource
-//! limits follow.
+//! connection and releases when it drops. Both ends can also return typed streams from methods
+//! marked `#[stream]`: a stream method has shape `Result<Stream<T, E>, E>`, and the service builds
+//! a local [`Stream`] with [`Stream::channel`] or [`Stream::spawn`]. Stream items, terminal errors,
+//! and receive-window credits travel as `StreamItem`, `StreamEnd`, and `StreamCredit` frames over
+//! the same duplex endpoint. Dropping a client stream cancels its producer; connection loss fails
+//! live streams without replay, and automatic limits cover stream count and window size.
 //!
 //! Generated code resolves the runtime and codec paths from the consuming crate's manifest. A
 //! protocol crate must depend on `cotter` or `cotter-rpc` as a normal dependency; if either
 //! appears only under `[dev-dependencies]`, it still wins resolution for the library target.
 
-pub use cotter_codec::{Handles, NoHandles, capnp, fingerprint};
+pub use cotter_codec::{Capnp, Handles, NoHandles, capnp, fingerprint};
 pub use cotter_rpc_derive::{Error, rpc};
 
 mod cap;

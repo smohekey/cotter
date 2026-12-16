@@ -217,6 +217,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cotter-example-events"
+version = "0.2.0-alpha.1"
+dependencies = [
+ "cotter",
+]
+
+[[package]]
 name = "cotter-example-greet"
 version = "0.2.0-alpha.1"
 dependencies = [

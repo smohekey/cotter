@@ -1,0 +1,79 @@
+//! The `events` example: a typed server-to-client stream.
+//!
+//! One `#[stream]` method emits a reliable stream of events and ends cleanly; a second emits the
+//! same events and ends with a terminal application error. The first also returns a startup error
+//! when asked for zero events.
+
+use cotter::rpc::{Capnp, Fault, Stream, StreamMode, rpc};
+use cotter::{ApplicationLifecycle, StartContext};
+
+/// Optional endpoint override used to isolate the example's e2e tests.
+pub const ADDRESS_ENV: &str = "COTTER_EVENTS_ADDRESS";
+
+#[derive(Capnp, Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+	pub seq: u32,
+	pub message: String,
+}
+
+#[derive(Debug, PartialEq, Eq, cotter::rpc::Error)]
+pub enum EventsError {
+	Empty,
+	Stopped,
+	#[cotter(protocol)]
+	Protocol(Fault),
+}
+
+#[rpc]
+pub trait Events {
+	/// Stream `count` events, then end cleanly. `count == 0` fails before opening a stream.
+	#[stream]
+	async fn watch(&self, count: u32) -> Result<Stream<Event, EventsError>, EventsError>;
+
+	/// Stream `count` events, then end with a terminal application error.
+	#[stream]
+	async fn fail(&self, count: u32) -> Result<Stream<Event, EventsError>, EventsError>;
+}
+
+pub struct EventsApp;
+
+impl EventsApp {
+	fn event(seq: u32) -> Event {
+		Event {
+			seq,
+			message: format!("tick {seq}"),
+		}
+	}
+}
+
+impl Events for EventsApp {
+	async fn watch(&self, count: u32) -> Result<Stream<Event, EventsError>, EventsError> {
+		if count == 0 {
+			return Err(EventsError::Empty);
+		}
+		Ok(Stream::spawn(StreamMode::reliable(4), move |tx| async move {
+			for seq in 1..=count {
+				tx.send(EventsApp::event(seq)).await.map_err(|_| EventsError::Stopped)?;
+			}
+			Ok(())
+		}))
+	}
+
+	async fn fail(&self, count: u32) -> Result<Stream<Event, EventsError>, EventsError> {
+		Ok(Stream::spawn(StreamMode::reliable(4), move |tx| async move {
+			for seq in 1..=count {
+				tx.send(EventsApp::event(seq)).await.map_err(|_| EventsError::Stopped)?;
+			}
+			Err(EventsError::Stopped)
+		}))
+	}
+}
+
+#[cotter::application(rpc = crate::Events)]
+impl ApplicationLifecycle for EventsApp {
+	type Error = EventsError;
+
+	async fn start(_ctx: &StartContext) -> Result<Self, Self::Error> {
+		Ok(EventsApp)
+	}
+}

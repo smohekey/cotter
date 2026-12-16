@@ -131,12 +131,23 @@ impl Proxy {
 		E: Error,
 	{
 		let decoder = crate::stream::stream_decoder::<T>();
-		let raw = self
-			.caller
-			.stream(self.target, interface, method, params, decoder)
-			.await
-			.map_err(decode_error::<E>)?;
+		let raw =
+			self.stream_raw(interface, method, params, decoder).await.map_err(decode_error::<E>)?;
 		Ok(Stream::from_raw(raw))
+	}
+
+	/// Starts one streaming call with a caller-prepared item decoder.
+	///
+	/// Used by the facade's lazy link to forward the generated stream call to a live connection.
+	#[doc(hidden)]
+	pub async fn stream_raw<'a>(
+		&'a self,
+		interface: u64,
+		method: u16,
+		params: Encoder<'a>,
+		decoder: StreamDecoder,
+	) -> Result<RawStream, Fault> {
+		self.caller.stream(self.target, interface, method, params, decoder).await
 	}
 
 	/// The capability context used to encode parameters and decode results.
