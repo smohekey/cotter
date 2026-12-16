@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0-alpha.2](https://github.com/smohekey/cotter/compare/cotter-codec-v0.2.0-alpha.1...cotter-codec-v0.2.0-alpha.2) - 2026-12-16
+
+### Added
+
+- *(codec)* support nested lists ([#7](https://github.com/smohekey/cotter/pull/7))
+
+### Other
+
+- *(codec)* make schema-text emission a non-goal ([#8](https://github.com/smohekey/cotter/pull/8))
+- release v0.2.0-alpha.1 ([#3](https://github.com/smohekey/cotter/pull/3))
+
 ## [0.2.0-alpha.1](https://github.com/smohekey/cotter/releases/tag/cotter-codec-v0.2.0-alpha.1) - 2026-12-15
 
 ### Added
