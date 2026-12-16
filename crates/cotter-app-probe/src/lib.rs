@@ -65,8 +65,10 @@ impl AppRoot for ProbeApp {
 	}
 
 	async fn keep_alive(&self, millis: u64) -> Result<(), AppError> {
+		println!("cotter-app-probe keep-alive started");
 		self.context.spawn(async move {
 			tokio::time::sleep(Duration::from_millis(millis)).await;
+			println!("cotter-app-probe keep-alive finished");
 		});
 		Ok(())
 	}
@@ -112,6 +114,7 @@ impl ApplicationLifecycle for ProbeApp {
 				tokio::time::sleep(Duration::from_millis(millis)).await;
 			}
 		}
+		println!("cotter-app-probe shutdown complete");
 	}
 
 	async fn connected(&self, ctx: &ConnectionContext) {

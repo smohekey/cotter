@@ -1,10 +1,35 @@
-use cotter::Application;
+use std::time::Duration;
+
+use cotter::{Application, ApplicationConfig};
 use cotter_app_probe::{AppError, AppRoot, ProbeApp};
+
+fn drain_from_env(config: ApplicationConfig) -> ApplicationConfig {
+	match std::env::var("COTTER_PROBE_SHUTDOWN_DRAIN_MS") {
+		Ok(raw) if raw == "none" => config.shutdown_drain(None),
+		Ok(raw) => {
+			let millis = raw.parse::<u64>().expect("COTTER_PROBE_SHUTDOWN_DRAIN_MS is a number");
+			config.shutdown_drain(Some(Duration::from_millis(millis)))
+		}
+		Err(_) => config,
+	}
+}
+
+fn abort_grace_from_env(config: ApplicationConfig) -> ApplicationConfig {
+	match std::env::var("COTTER_PROBE_SHUTDOWN_ABORT_GRACE_MS") {
+		Ok(raw) if raw == "none" => config.shutdown_abort_grace(None),
+		Ok(raw) => {
+			let millis = raw.parse::<u64>().expect("COTTER_PROBE_SHUTDOWN_ABORT_GRACE_MS is a number");
+			config.shutdown_abort_grace(Some(Duration::from_millis(millis)))
+		}
+		Err(_) => config,
+	}
+}
 
 fn main() {
 	// The ordering rule: create the application before parsing arguments, because the daemon
 	// child runs the server here and never returns.
-	let app = Application::<ProbeApp>::new();
+	let config = abort_grace_from_env(drain_from_env(ApplicationConfig::new()));
+	let app = Application::<ProbeApp>::with_config(config);
 	let args: Vec<String> = std::env::args().skip(1).collect();
 
 	let result = match args.first().map(String::as_str) {

@@ -1,15 +1,20 @@
 //! Process-level tests for the application face: autostart, lifetime, reconnect, and shutdown.
 
 use std::{
-	sync::Arc,
+	sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	},
 	time::{Duration, Instant},
 };
 
 use cotter::{
-	Address, Application, ApplicationConfig, SpawnPolicy, block_on, daemon_log_path, local,
-	rpc::{Fault, Object, rpc},
+	Address, Application, ApplicationConfig, ApplicationLifecycle, ApplicationRpc, SpawnPolicy,
+	StartContext, block_on, daemon_log_path, local,
+	rpc::{Fault, FaultKind, Object, rpc},
 };
 use cotter_app_probe::{AppError, AppRoot, Child, ProbeApp};
+use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 fn address(name: &str) -> Address {
 	let app = format!("cotter-app-probe-test-{}-{name}", std::process::id());
@@ -339,8 +344,8 @@ fn a_never_served_daemon_exits_after_its_startup_grace() {
 }
 
 #[test]
-fn the_listener_closes_before_the_shutdown_hook_finishes() {
-	let address = address("listener");
+fn the_address_remains_claimed_while_the_shutdown_hook_runs() {
+	let address = address("retiring");
 	// Keep this longer than the Windows named-pipe connect retry window (1s), so the post-shutdown
 	// dial cannot outlast the hook.
 	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_MS", "3000")]);
@@ -351,14 +356,350 @@ fn the_listener_closes_before_the_shutdown_hook_finishes() {
 	block_on(app.shutdown()).expect("shutdown");
 	wait_for_log(&address, "cotter-app-probe shutdown cancelled=true", Duration::from_secs(5));
 
-	assert!(
-		block_on(local::connect(&address)).is_err(),
-		"the listener must be closed while the shutdown hook is still running"
-	);
+	let error = match local::bind(&address) {
+		Ok(_) => panic!("the address must stay claimed during the hook"),
+		Err(error) => error,
+	};
+	assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+
+	let io = block_on(local::connect(&address)).expect("the retiring listener still accepts");
+	let fault = block_on(cotter::rpc::ClientConnection::connect_with(
+		io.compat(),
+		ProbeApp::fingerprint(),
+		cotter::rpc::Limits::default(),
+	))
+	.expect_err("application handshakes are rejected while retiring");
+	assert_eq!(fault.kind, FaultKind::Shutdown, "{fault:?}");
 	assert!(
 		child.try_wait().expect("try_wait").is_none(),
 		"the daemon should still be inside its shutdown hook"
 	);
+	let status = child.wait().expect("wait");
+	assert!(status.success(), "{status:?}");
+	let listener = local::bind(&address).expect("the address is released once the hook finishes");
+	drop(listener);
+}
+
+#[test]
+fn shutdown_daemon_waits_for_the_shutdown_hook() {
+	let address = address("awaithook");
+	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_MS", "600")]);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+
+	let config = config(&address).spawn_policy(SpawnPolicy::Never);
+	let app = Application::<ProbeApp>::with_config(config);
+	let started = Instant::now();
+	block_on(app.shutdown_daemon()).expect("shutdown daemon");
+	assert!(
+		started.elapsed() >= Duration::from_millis(500),
+		"shutdown_daemon returned before the hook finished: {:?}",
+		started.elapsed()
+	);
+	let log = read_log(&address);
+	assert!(log.contains("cotter-app-probe shutdown complete"), "{log:?}");
+	let status = child.wait().expect("wait");
+	assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn shutdown_daemon_after_a_root_stop_awaits_the_existing_shutdown() {
+	let address = address("awaitstop");
+	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_MS", "600")]);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+
+	let config = config(&address).spawn_policy(SpawnPolicy::Never);
+	let app = Application::<ProbeApp>::with_config(config);
+	let started = Instant::now();
+	block_on(app.shutdown()).expect("root stop");
+	block_on(app.shutdown_daemon()).expect("await shutdown");
+	assert!(
+		started.elapsed() >= Duration::from_millis(500),
+		"shutdown_daemon returned before the root-triggered hook finished: {:?}",
+		started.elapsed()
+	);
+	let log = read_log(&address);
+	let shutdown_lines =
+		log.lines().filter(|line| line.contains("cotter-app-probe shutdown cancelled=")).count();
+	assert_eq!(shutdown_lines, 1, "shutdown must run once: {log:?}");
+	let status = child.wait().expect("wait");
+	assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn shutdown_daemon_is_a_noop_when_no_daemon_is_running() {
+	let address = address("nodmn");
+	let app = open_app(&address);
+	block_on(app.shutdown_daemon()).expect("nothing to shut down");
+	assert!(block_on(local::connect(&address)).is_err(), "must not start a daemon");
+	assert!(!daemon_log_path(&address).exists(), "must not open a daemon log");
+}
+
+#[test]
+fn a_relaunch_during_shutdown_waits_for_the_old_daemon() {
+	let address = address("relaunch");
+	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_MS", "800")]);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+
+	let stopper =
+		Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	block_on(stopper.shutdown()).expect("root stop");
+	wait_for_log(&address, "cotter-app-probe shutdown cancelled=true", Duration::from_secs(5));
+
+	let relauncher = open_app(&address);
+	let started = Instant::now();
+	assert_eq!(block_on(relauncher.bump()).expect("replacement bump"), 1);
+	assert!(
+		started.elapsed() >= Duration::from_millis(300),
+		"the relaunch should wait for the old daemon's cleanup: {:?}",
+		started.elapsed()
+	);
+	let status = child.wait().expect("wait");
+	assert!(status.success(), "{status:?}");
+	let log = read_log(&address);
+	let completed = log
+		.find("cotter-app-probe shutdown complete")
+		.unwrap_or_else(|| panic!("old shutdown did not complete: {log:?}"));
+	let restarted = log
+		.rfind("cotter-app-probe started")
+		.unwrap_or_else(|| panic!("replacement did not start: {log:?}"));
+	assert!(
+		restarted > completed,
+		"the replacement must start only after the old hook finishes: {log:?}"
+	);
+	drop(relauncher);
+}
+
+#[test]
+fn an_ordinary_call_times_out_while_the_old_daemon_keeps_cleaning_up() {
+	let address = address("calltimeout");
+	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_MS", "1500")]);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+
+	let stopper =
+		Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	block_on(stopper.shutdown()).expect("root stop");
+	wait_for_log(&address, "cotter-app-probe shutdown cancelled=true", Duration::from_secs(5));
+
+	let app = Application::<ProbeApp>::with_config(
+		config(&address).spawn_policy(SpawnPolicy::Never).start_timeout(Duration::from_millis(200)),
+	);
+	let started = Instant::now();
+	let error = block_on(app.bump()).expect_err("the call must time out while retiring");
+	let AppError::Protocol(fault) = error else {
+		panic!("unexpected error: {error:?}");
+	};
+	assert_eq!(fault.kind, FaultKind::Shutdown, "{fault:?}");
+	assert!(fault.message.contains("shutting down"), "{fault:?}");
+	assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
+	let status = child.wait().expect("wait");
+	assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn an_application_call_retries_a_handshake_cut_off_by_listener_release() {
+	let address = address("appcut");
+	let listener = local::bind(&address).expect("bind");
+	let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+	let server = std::thread::spawn(move || {
+		let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+		runtime.block_on(async move {
+			use cotter::Listener;
+			let mut listener = listener;
+			listener.prepare().expect("prepare");
+			let _ = ready_tx.send(());
+			let stream = listener.accept().await.expect("accept");
+			drop(stream);
+			drop(listener);
+		});
+	});
+	ready_rx.recv().expect("listener ready");
+
+	let app = open_app(&address);
+	assert_eq!(block_on(app.bump()).expect("replacement bump"), 1);
+	server.join().expect("server thread");
+	drop(app);
+	assert!(wait_for_exit(&address, Duration::from_secs(5)));
+}
+
+#[test]
+fn a_handshake_retry_that_never_succeeds_reports_the_last_cause() {
+	let address = address("retrytimeout");
+	let listener = local::bind(&address).expect("bind");
+	let stop = Arc::new(AtomicBool::new(false));
+	let server_stop = stop.clone();
+	let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+	let server = std::thread::spawn(move || {
+		let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+		runtime.block_on(async move {
+			use cotter::Listener;
+			let mut listener = listener;
+			listener.prepare().expect("prepare");
+			let _ = ready_tx.send(());
+			while !server_stop.load(Ordering::Relaxed) {
+				tokio::select! {
+					biased;
+					_ = tokio::time::sleep(Duration::from_millis(5)) => {}
+					stream = listener.accept() => {
+						if let Ok(stream) = stream {
+							drop(stream);
+						}
+					}
+				}
+			}
+			drop(listener);
+		});
+	});
+	ready_rx.recv().expect("listener ready");
+
+	let app = Application::<ProbeApp>::with_config(
+		config(&address).spawn_policy(SpawnPolicy::Never).start_timeout(Duration::from_millis(150)),
+	);
+	let started = Instant::now();
+	let error = block_on(app.bump()).expect_err("every handshake is cut off");
+	let AppError::Protocol(fault) = error else {
+		panic!("unexpected error: {error:?}");
+	};
+	assert_eq!(fault.kind, FaultKind::Disconnected, "{fault:?}");
+	assert!(fault.message.contains("handshake"), "{fault:?}");
+	assert!(!fault.message.contains("still shutting down"), "{fault:?}");
+	assert!(
+		started.elapsed() >= Duration::from_millis(100),
+		"the retry budget was not respected: {:?}",
+		started.elapsed()
+	);
+	assert!(started.elapsed() < Duration::from_secs(2), "took {:?}", started.elapsed());
+	stop.store(true, Ordering::Relaxed);
+	server.join().expect("server thread");
+}
+
+#[test]
+fn shutdown_daemon_retries_when_listener_release_cuts_off_the_handshake() {
+	let address = address("controllost");
+	let listener = local::bind(&address).expect("bind");
+	let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+	let server = std::thread::spawn(move || {
+		let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+		runtime.block_on(async move {
+			use cotter::Listener;
+			let mut listener = listener;
+			listener.prepare().expect("prepare");
+			let _ = ready_tx.send(());
+			let stream = listener.accept().await.expect("accept");
+			drop(stream);
+			drop(listener);
+		});
+	});
+	ready_rx.recv().expect("listener ready");
+
+	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	block_on(app.shutdown_daemon()).expect("a handshake cut off by listener release is completion");
+	server.join().expect("server thread");
+}
+
+#[test]
+fn shutdown_daemon_keeps_waiting_when_its_control_connection_drops() {
+	let address = address("controldrop");
+	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_MS", "500")]);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+
+	let app = Application::<ProbeApp>::with_config(
+		config(&address).spawn_policy(SpawnPolicy::Never).idle_timeout(Duration::from_millis(5)),
+	);
+	let started = Instant::now();
+	block_on(app.shutdown_daemon()).expect("shutdown daemon");
+	assert!(
+		started.elapsed() >= Duration::from_millis(400),
+		"shutdown_daemon returned before cleanup finished: {:?}",
+		started.elapsed()
+	);
+	let log = read_log(&address);
+	assert!(log.contains("cotter-app-probe shutdown complete"), "{log:?}");
+	let status = child.wait().expect("wait");
+	assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn control_connections_bypass_the_application_lifecycle() {
+	let address = address("controlhooks");
+	let mut child = spawn_direct_daemon(&address, &[]);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+
+	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	block_on(app.shutdown_daemon()).expect("shutdown daemon");
+	let status = child.wait().expect("wait");
+	assert!(status.success(), "{status:?}");
+	let log = read_log(&address);
+	assert!(!log.contains("cotter-app-probe connected"), "{log:?}");
+	assert!(!log.contains("cotter-app-probe disconnected"), "{log:?}");
+}
+
+#[test]
+fn an_unbounded_shutdown_drain_waits_for_tracked_work() {
+	let address = address("nobound");
+	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_DRAIN_MS", "none")]);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	block_on(app.keep_alive(300)).expect("keep alive");
+	let started = Instant::now();
+	block_on(app.shutdown_daemon()).expect("shutdown daemon");
+	assert!(
+		started.elapsed() >= Duration::from_millis(250),
+		"the drain should wait for the tracked task: {:?}",
+		started.elapsed()
+	);
+	let log = read_log(&address);
+	let finished = log
+		.find("cotter-app-probe keep-alive finished")
+		.unwrap_or_else(|| panic!("tracked task did not finish: {log:?}"));
+	let shutdown = log
+		.find("cotter-app-probe shutdown cancelled=true")
+		.unwrap_or_else(|| panic!("shutdown hook did not run: {log:?}"));
+	assert!(finished < shutdown, "tracked work must finish before the hook: {log:?}");
+	let status = child.wait().expect("wait");
+	assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn an_unbounded_abort_grace_waits_for_aborted_tasks_to_unwind() {
+	let address = address("abortnone");
+	let mut child = spawn_direct_daemon(
+		&address,
+		&[("COTTER_PROBE_SHUTDOWN_DRAIN_MS", "50"), ("COTTER_PROBE_SHUTDOWN_ABORT_GRACE_MS", "none")],
+	);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	block_on(app.keep_alive(1500)).expect("keep alive");
+	let started = Instant::now();
+	block_on(app.shutdown_daemon()).expect("shutdown daemon");
+	assert!(
+		started.elapsed() < Duration::from_secs(1),
+		"aborting the sleep should let the drain finish promptly: {:?}",
+		started.elapsed()
+	);
+	let status = child.wait().expect("wait");
+	assert!(status.success(), "{status:?}");
+}
+
+#[test]
+fn a_short_shutdown_drain_aborts_tracked_work_after_the_grace() {
+	let address = address("bounded");
+	let mut child = spawn_direct_daemon(
+		&address,
+		&[("COTTER_PROBE_SHUTDOWN_DRAIN_MS", "100"), ("COTTER_PROBE_SHUTDOWN_ABORT_GRACE_MS", "0")],
+	);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	block_on(app.keep_alive(1500)).expect("keep alive");
+	let started = Instant::now();
+	block_on(app.shutdown_daemon()).expect("shutdown daemon");
+	assert!(
+		started.elapsed() < Duration::from_secs(1),
+		"the configured drain should abort the tracked task promptly: {:?}",
+		started.elapsed()
+	);
+	let log = read_log(&address);
+	assert!(log.contains("cotter-app-probe keep-alive started"), "{log:?}");
+	assert!(!log.contains("cotter-app-probe keep-alive finished"), "{log:?}");
 	let status = child.wait().expect("wait");
 	assert!(status.success(), "{status:?}");
 }
@@ -440,6 +781,37 @@ impl OtherRoot for OtherService {
 	async fn ping(&self) -> Result<u32, Fault> {
 		Ok(1)
 	}
+}
+
+#[cotter::application(rpc = crate::OtherRoot)]
+impl ApplicationLifecycle for OtherService {
+	type Error = Fault;
+
+	async fn start(_ctx: &StartContext) -> Result<Self, Self::Error> {
+		Ok(OtherService)
+	}
+}
+
+#[test]
+fn shutdown_daemon_rejects_an_incompatible_daemon() {
+	let address = address("badapp");
+	let mut child = spawn_direct_daemon(&address, &[]);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+
+	let other =
+		Application::<OtherService>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	let fault = block_on(other.shutdown_daemon())
+		.expect_err("an incompatible daemon must reject the control connection");
+	assert_eq!(fault.kind, FaultKind::IncompatibleDaemon, "{fault:?}");
+	assert!(
+		child.try_wait().expect("try_wait").is_none(),
+		"the incompatible daemon must still be running"
+	);
+
+	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	block_on(app.shutdown_daemon()).expect("the matching application can shut it down");
+	let status = child.wait().expect("wait");
+	assert!(status.success(), "{status:?}");
 }
 
 #[test]

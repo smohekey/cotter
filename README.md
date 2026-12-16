@@ -124,6 +124,18 @@ exits an unserved daemon after a short startup grace. An application that should
 between invocations holds a tracked task open until `StartContext::shutdown` or a signal
 asks the daemon to stop.
 
+On shutdown the daemon stops accepting application connections, drains tracked work and open
+connections for `ApplicationConfig::shutdown_drain` (default 2 seconds; `None` waits
+indefinitely), waits `ApplicationConfig::shutdown_abort_grace` after aborting leftovers (default
+1 second; `None` waits indefinitely), then awaits `ApplicationLifecycle::shutdown` without a
+timeout. The address remains claimed until that hook returns, so a replacement daemon cannot
+overlap the old daemon's cleanup. New application clients receive a shutting-down fault and
+ordinary calls wait for the replacement — retrying shutting-down and cut-off handshakes — within
+`start_timeout`; use `Application::shutdown_daemon()` to request shutdown and await completion
+deterministically.
+Long cleanup can live in `ApplicationLifecycle::shutdown`, or in tracked tasks with a
+sufficient (or unbounded) `shutdown_drain`.
+
 ## Errors and limits
 
 Framework failures and application errors cross the wire as a `Fault`: a custom error type
@@ -304,9 +316,12 @@ needed to build the workspace.
   inherit the marker; applications spawning cotter clients should remove it with `env_remove`.
 - **Lifetime is explicit work.** Open client connections and tasks spawned through
   `StartContext::spawn` keep the daemon alive. Applications that need state across invocations
-  hold a tracked keepalive task; `StartContext::shutdown` or a signal triggers bounded graceful
-  shutdown. The facade has no session registry, idle sweeper, or lifecycle notices; `counter` is
-  the reference pattern for building those on capabilities.
+  hold a tracked keepalive task; `StartContext::shutdown`, a signal, or
+  `Application::shutdown_daemon` starts graceful shutdown. Shutdown keeps the address claimed
+  until application cleanup finishes, and `Application::shutdown_daemon` waits for that
+  completion. Internal control connections are separate from application lifecycle callbacks.
+  The facade has no session registry, idle sweeper, or lifecycle notices; `counter` is the
+  reference pattern for building those on capabilities.
 - **Transports stay narrow.** `cotter-transport` holds `Address` and the `Listener`/`Connector`
   traits over `futures::io`; the Unix socket and Windows named-pipe crates implement them, and
   `cotter-transport-local` selects one by target. Platform details such as the single-instance

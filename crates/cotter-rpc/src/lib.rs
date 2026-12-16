@@ -27,6 +27,7 @@ pub use cotter_rpc_derive::{Error, rpc};
 
 mod cap;
 mod connection;
+mod daemon_control;
 mod error;
 mod limits;
 mod object;
@@ -37,7 +38,8 @@ mod wire;
 
 pub use cap::{Cap, CapInterface};
 pub use connection::{
-	ClientConnection, ServerConnection, accept_with, serve, serve_with, serve_with_shutdown,
+	AcceptedConnection, ClientConnection, HandshakeResponse, ServerConnection, accept_with,
+	accept_with_policy, serve, serve_with, serve_with_shutdown,
 };
 pub use error::{
 	Error, ErrorEncoder, ErrorReader, Fault, FaultKind, IncompatibleDaemon, decode_error,
@@ -54,6 +56,9 @@ pub use stream::{
 /// Runtime paths used by generated code. Not a stable API.
 #[doc(hidden)]
 pub mod __private {
+	pub use crate::daemon_control::{
+		decode_control_empty, decode_control_status, encode_control_empty, encode_control_status,
+	};
 	pub use crate::wire::{decode_envelope, decode_fault};
 	pub use cotter_codec;
 }

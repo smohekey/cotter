@@ -66,6 +66,19 @@ impl Tracker {
 		self.update(|state| state.served = true);
 	}
 
+	/// Counts pending work until the returned guard is dropped.
+	///
+	/// Used for an accepted connection while its handshake is being classified. The task can drop
+	/// the guard to stop counting once it has either spawned tracked application work or decided
+	/// the connection is a control connection and therefore untracked.
+	pub(crate) fn begin_work(self: &Arc<Self>) -> WorkGuard {
+		self.update(|state| state.work += 1);
+		WorkGuard {
+			tracker: self.clone(),
+			active: true,
+		}
+	}
+
 	/// Spawns a task that counts as work until it finishes, crashes, or is aborted.
 	pub(crate) fn spawn<F>(self: &Arc<Self>, future: F) -> JoinHandle<F::Output>
 	where
@@ -157,6 +170,20 @@ impl Tracker {
 					}
 				}
 			}
+		}
+	}
+}
+
+pub(crate) struct WorkGuard {
+	tracker: Arc<Tracker>,
+	active: bool,
+}
+
+impl Drop for WorkGuard {
+	fn drop(&mut self) {
+		if self.active {
+			self.active = false;
+			self.tracker.update(|state| state.work = state.work.saturating_sub(1));
 		}
 	}
 }

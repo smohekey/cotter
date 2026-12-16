@@ -12,8 +12,8 @@ use std::{
 };
 
 use cotter_rpc::{
-	Cap, ClientConnection, Error, Fault, FaultKind, Limits, Object, rpc, serve, serve_with,
-	serve_with_shutdown,
+	Cap, ClientConnection, Error, Fault, FaultKind, HandshakeResponse, Limits, Object,
+	accept_with_policy, rpc, serve, serve_with, serve_with_shutdown,
 };
 use tokio::{
 	io::{AsyncRead, AsyncWrite, DuplexStream},
@@ -133,6 +133,74 @@ async fn handshake_rejects_a_different_fingerprint() {
 	assert!(!incompatible.hint.is_empty());
 
 	let _ = tokio::time::timeout(Duration::from_secs(1), server).await;
+}
+
+#[tokio::test]
+async fn a_shutting_down_handshake_maps_to_shutdown() {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <EchoService as Echo>::interface_id();
+	let server = tokio::spawn(async move {
+		let accepted = accept_with_policy(server_io, Limits::default(), |peer| {
+			assert_eq!(peer, application);
+			HandshakeResponse::<()>::ShuttingDown
+		})
+		.await
+		.expect("handshake");
+		assert!(accepted.is_none());
+	});
+
+	let error = ClientConnection::connect(client_io, application)
+		.await
+		.expect_err("a retiring server rejects the handshake");
+	assert_eq!(error.kind, FaultKind::Shutdown, "{error:?}");
+	tokio::time::timeout(Duration::from_secs(1), server)
+		.await
+		.expect("server timed out")
+		.expect("server task");
+}
+
+#[tokio::test]
+async fn a_handshake_policy_can_accept_a_different_fingerprint() {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <EchoService as Echo>::interface_id();
+	let control = application ^ 0x55;
+	let object = Arc::new(Object::new().implements_echo(EchoService));
+	let server_object = object.clone();
+	let server = tokio::spawn(async move {
+		let accepted = accept_with_policy(server_io, Limits::default(), |peer| {
+			if peer == application {
+				HandshakeResponse::Accept {
+					application,
+					object: server_object.clone(),
+					tag: "app",
+				}
+			} else if peer == control {
+				HandshakeResponse::Accept {
+					application: control,
+					object: server_object.clone(),
+					tag: "control",
+				}
+			} else {
+				HandshakeResponse::Reject {
+					reason: "wrong peer".to_owned(),
+					running: true,
+				}
+			}
+		})
+		.await
+		.expect("handshake")
+		.expect("accepted");
+		assert_eq!(accepted.tag, "control");
+		let _ = accepted.connection.run(None).await;
+	});
+
+	let client = ClientConnection::connect(client_io, control).await.expect("connect");
+	assert_eq!(client.ping(7).await.expect("ping"), 7);
+	drop(client);
+	tokio::time::timeout(Duration::from_secs(1), server)
+		.await
+		.expect("server timed out")
+		.expect("server task");
 }
 
 #[tokio::test]

@@ -113,14 +113,25 @@
 //! between invocations holds a tracked task open until [`StartContext::shutdown`] or a signal
 //! asks the daemon to stop.
 //!
+//! Graceful shutdown stops accepting application connections, cancels connections and drains
+//! tracked work (bounded by [`ApplicationConfig::shutdown_drain`], default two seconds, with a
+//! configurable post-abort grace from [`ApplicationConfig::shutdown_abort_grace`]), then awaits
+//! [`ApplicationLifecycle::shutdown`] without a timeout. The address stays claimed throughout:
+//! new application handshakes receive a shutting-down fault and ordinary client calls wait for
+//! the replacement — retrying both shutting-down and cut-off handshakes — within
+//! [`ApplicationConfig::start_timeout`]. [`Application::shutdown_daemon`] requests shutdown and
+//! waits until cleanup has finished; internal control connections bypass the application
+//! lifecycle callbacks and work tracking.
+//!
 //! # Errors and limits
 //!
 //! Framework failures and application errors cross the wire as a `Fault`: a custom error type
 //! carries one `#[cotter(protocol)]` variant holding `cotter::rpc::Fault`. Fault kinds cover
 //! cancellation, disconnection, unknown interface or method, decode/encode failures, internal
-//! failures, protocol violations, re-export refusal, and incompatible daemons. Per-connection
-//! budgets and deadlines are grouped in `cotter::rpc::Limits`; [`ApplicationConfig`] overrides
-//! the address, executable, spawn policy, start timeout, limits, and opt-in idle timeout.
+//! failures, protocol violations, re-export refusal, shutdown, and incompatible daemons.
+//! Per-connection budgets and deadlines are grouped in `cotter::rpc::Limits`; [`ApplicationConfig`]
+//! overrides the address, executable, spawn policy, start timeout, limits, opt-in idle timeout,
+//! and daemon-side shutdown drain and abort grace.
 //!
 //! # Transports
 //!
@@ -135,6 +146,7 @@ pub use cotter_transport::{Address, AddressError, Connector, Listener, PipeName,
 
 mod app;
 mod block_on;
+mod control;
 mod daemon;
 mod link;
 mod task;
