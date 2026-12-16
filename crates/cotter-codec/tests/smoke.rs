@@ -182,6 +182,98 @@ fn optional_scalars_behind_an_alias_round_trip() {
 }
 
 #[derive(Capnp, PartialEq, Debug)]
+struct NestedLists {
+	matrix: Vec<Vec<u32>>,
+	rows: Vec<Vec<String>>,
+	blobs: Vec<Vec<u8>>,
+	children: Vec<Vec<Nested>>,
+	colors: Vec<Vec<Color>>,
+	optional: Option<Vec<Vec<u16>>>,
+}
+
+#[test]
+fn nested_lists_round_trip() {
+	let value = NestedLists {
+		matrix: vec![vec![1, 2, 3], vec![], vec![u32::MAX]],
+		rows: vec![vec!["a".to_owned(), String::new()], vec![], vec!["cotter".to_owned()]],
+		blobs: vec![vec![], vec![0, 1, 253, 255]],
+		children: vec![
+			vec![
+				Nested {
+					x: 1,
+					y: "one".to_owned(),
+				},
+				Nested {
+					x: 2,
+					y: "two".to_owned(),
+				},
+			],
+			vec![],
+		],
+		colors: vec![vec![Color::Red, Color::Blue], vec![]],
+		optional: Some(vec![vec![], vec![7, 8]]),
+	};
+	let bytes = to_bytes(&value).expect("encode");
+	let decoded: NestedLists = from_bytes(&bytes).expect("decode");
+	assert_eq!(decoded, value);
+}
+
+#[derive(Capnp, PartialEq, Debug)]
+struct DeepLists {
+	cube: Vec<Vec<Vec<u16>>>,
+}
+
+#[test]
+fn nested_lists_keep_empty_inners_and_depth_distinct() {
+	#[derive(Capnp, PartialEq, Debug)]
+	struct Square {
+		cells: Vec<Vec<u32>>,
+	}
+
+	let outer_empty = Square {
+		cells: vec![],
+	};
+	let one_empty_outer = Square {
+		cells: vec![vec![]],
+	};
+	let both = Square {
+		cells: vec![vec![], vec![1, 2]],
+	};
+
+	assert_ne!(to_bytes(&outer_empty).expect("encode"), to_bytes(&one_empty_outer).expect("encode"));
+	for value in [outer_empty, one_empty_outer, both] {
+		let bytes = to_bytes(&value).expect("encode");
+		let decoded: Square = from_bytes(&bytes).expect("decode");
+		assert_eq!(decoded, value);
+	}
+
+	let deep = DeepLists {
+		cube: vec![vec![vec![1, 2], vec![]], vec![], vec![vec![u16::MAX]]],
+	};
+	let bytes = to_bytes(&deep).expect("encode");
+	assert_eq!(from_bytes::<DeepLists>(&bytes).expect("decode"), deep);
+
+	let empty_nested_lists = || NestedLists {
+		matrix: vec![],
+		rows: vec![],
+		blobs: vec![],
+		children: vec![],
+		colors: vec![],
+		optional: None,
+	};
+	let some_empty = NestedLists {
+		optional: Some(vec![]),
+		..empty_nested_lists()
+	};
+	let none = empty_nested_lists();
+	let some_bytes = to_bytes(&some_empty).expect("encode");
+	let none_bytes = to_bytes(&none).expect("encode");
+	assert_ne!(some_bytes, none_bytes);
+	assert_eq!(from_bytes::<NestedLists>(&some_bytes).expect("decode"), some_empty);
+	assert_eq!(from_bytes::<NestedLists>(&none_bytes).expect("decode"), none);
+}
+
+#[derive(Capnp, PartialEq, Debug)]
 struct Empty {}
 
 #[test]

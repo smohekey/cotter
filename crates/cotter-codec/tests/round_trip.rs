@@ -9,6 +9,9 @@ use cotter_codec::{Capnp, Codec, from_bytes, to_bytes};
 #[path = "fixture/packed_capnp.rs"]
 mod packed_capnp;
 
+#[path = "fixture/nested_lists_capnp.rs"]
+mod nested_lists_capnp;
+
 #[derive(Capnp, PartialEq, Debug)]
 struct Nested {
 	x: u32,
@@ -419,5 +422,150 @@ fn pinned_optional_pointers_match_capnpc() {
 		let capnpc = capnpc_pinned_optional_text_bytes(&value);
 		assert_eq!(to_bytes(&value).expect("encode"), capnpc);
 		assert_eq!(from_bytes::<PinnedOptionalText>(&capnpc).expect("decode"), value);
+	}
+}
+
+#[derive(Capnp, PartialEq, Debug)]
+struct NestedLists {
+	matrix: Vec<Vec<u32>>,
+	rows: Vec<Vec<String>>,
+	blobs: Vec<Vec<u8>>,
+	children: Vec<Vec<Nested>>,
+	colors: Vec<Vec<Color>>,
+	deep: Vec<Vec<Vec<u16>>>,
+	blob_grid: Vec<Vec<Vec<u8>>>,
+}
+
+fn nested_capnpc_color(color: &Color) -> nested_lists_capnp::Color {
+	match color {
+		Color::Red => nested_lists_capnp::Color::Red,
+		Color::Green => nested_lists_capnp::Color::Green,
+		Color::Blue => nested_lists_capnp::Color::Blue,
+	}
+}
+
+fn capnpc_nested_lists_bytes(value: &NestedLists) -> Vec<u8> {
+	let mut message = capnp::message::Builder::new_default();
+	{
+		let mut root = message.init_root::<nested_lists_capnp::nested_lists::Builder>();
+
+		let mut matrix = root.reborrow().init_matrix(value.matrix.len() as u32);
+		for (index, row) in value.matrix.iter().enumerate() {
+			let mut list = matrix.reborrow().init(index as u32, row.len() as u32);
+			for (position, item) in row.iter().enumerate() {
+				list.set(position as u32, *item);
+			}
+		}
+
+		let mut rows = root.reborrow().init_rows(value.rows.len() as u32);
+		for (index, row) in value.rows.iter().enumerate() {
+			let mut list = rows.reborrow().init(index as u32, row.len() as u32);
+			for (position, item) in row.iter().enumerate() {
+				list.set(position as u32, capnp::text::Reader::from(item.as_str()));
+			}
+		}
+
+		let mut blobs = root.reborrow().init_blobs(value.blobs.len() as u32);
+		for (index, blob) in value.blobs.iter().enumerate() {
+			blobs.set(index as u32, blob.as_slice());
+		}
+
+		let mut children = root.reborrow().init_children(value.children.len() as u32);
+		for (index, row) in value.children.iter().enumerate() {
+			let mut list = children.reborrow().init(index as u32, row.len() as u32);
+			for (position, item) in row.iter().enumerate() {
+				let mut element = list.reborrow().get(position as u32);
+				element.set_x(item.x);
+				element.set_y(capnp::text::Reader::from(item.y.as_str()));
+			}
+		}
+
+		let mut colors = root.reborrow().init_colors(value.colors.len() as u32);
+		for (index, row) in value.colors.iter().enumerate() {
+			let mut list = colors.reborrow().init(index as u32, row.len() as u32);
+			for (position, item) in row.iter().enumerate() {
+				list.set(position as u32, nested_capnpc_color(item));
+			}
+		}
+
+		let mut deep = root.reborrow().init_deep(value.deep.len() as u32);
+		for (index, plane) in value.deep.iter().enumerate() {
+			let mut outer = deep.reborrow().init(index as u32, plane.len() as u32);
+			for (row_index, row) in plane.iter().enumerate() {
+				let mut list = outer.reborrow().init(row_index as u32, row.len() as u32);
+				for (position, item) in row.iter().enumerate() {
+					list.set(position as u32, *item);
+				}
+			}
+		}
+
+		let mut blob_grid = root.reborrow().init_blob_grid(value.blob_grid.len() as u32);
+		for (index, plane) in value.blob_grid.iter().enumerate() {
+			let mut outer = blob_grid.reborrow().init(index as u32, plane.len() as u32);
+			for (row_index, blob) in plane.iter().enumerate() {
+				outer.set(row_index as u32, blob.as_slice());
+			}
+		}
+	}
+	let mut bytes = Vec::new();
+	capnp::serialize::write_message(&mut bytes, &message).expect("serialize");
+	bytes
+}
+
+fn nested_lists_sample() -> NestedLists {
+	NestedLists {
+		matrix: vec![vec![0, 1, u32::MAX], vec![], vec![42]],
+		rows: vec![vec!["a".to_owned(), String::new()], vec![], vec!["cotter".to_owned()]],
+		blobs: vec![vec![], vec![0, 1, 2, 253, 255]],
+		children: vec![
+			vec![
+				Nested {
+					x: 1,
+					y: "one".to_owned(),
+				},
+				Nested {
+					x: 2,
+					y: String::new(),
+				},
+			],
+			vec![],
+		],
+		colors: vec![vec![Color::Red, Color::Green, Color::Blue], vec![]],
+		deep: vec![vec![vec![1, 2], vec![]], vec![], vec![vec![u16::MAX]]],
+		blob_grid: vec![vec![vec![], vec![0, 255]], vec![], vec![vec![1, 2, 3]]],
+	}
+}
+
+#[test]
+fn nested_lists_match_capnpc() {
+	let theirs = <nested_lists_capnp::nested_lists::Builder<'_> as HasStructSize>::STRUCT_SIZE;
+	let ours = <NestedLists as Codec>::STRUCT_SIZE;
+	assert_eq!((ours.data, ours.pointers), (theirs.data, theirs.pointers));
+
+	for value in [
+		nested_lists_sample(),
+		NestedLists {
+			matrix: vec![],
+			rows: vec![],
+			blobs: vec![],
+			children: vec![],
+			colors: vec![],
+			deep: vec![],
+			blob_grid: vec![],
+		},
+		NestedLists {
+			matrix: vec![vec![]],
+			rows: vec![vec![]],
+			blobs: vec![vec![]],
+			children: vec![vec![]],
+			colors: vec![vec![]],
+			deep: vec![vec![vec![]]],
+			blob_grid: vec![vec![vec![]]],
+		},
+	] {
+		let theirs = capnpc_nested_lists_bytes(&value);
+		let ours = to_bytes(&value).expect("encode");
+		assert_eq!(ours, theirs);
+		assert_eq!(from_bytes::<NestedLists>(&theirs).expect("decode"), value);
 	}
 }
