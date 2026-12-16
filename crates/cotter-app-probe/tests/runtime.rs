@@ -369,7 +369,10 @@ fn the_address_remains_claimed_while_the_shutdown_hook_runs() {
 	wait_for_log(&address, "cotter-app-probe shutdown cancelled=true", Duration::from_secs(5));
 
 	let error = match local::bind(&address) {
-		Ok(_) => panic!("the address must stay claimed during the hook"),
+		Ok(mut contender) => {
+			use cotter::Listener;
+			contender.prepare().expect_err("the address must stay claimed during the hook")
+		}
 		Err(error) => error,
 	};
 	assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
@@ -388,7 +391,11 @@ fn the_address_remains_claimed_while_the_shutdown_hook_runs() {
 	);
 	let status = child.wait().expect("wait");
 	assert!(status.success(), "{status:?}");
-	let listener = local::bind(&address).expect("the address is released once the hook finishes");
+	let mut listener = local::bind(&address).expect("bind after the hook finishes");
+	{
+		use cotter::Listener;
+		listener.prepare().expect("the address is released once the hook finishes");
+	}
 	drop(listener);
 }
 
