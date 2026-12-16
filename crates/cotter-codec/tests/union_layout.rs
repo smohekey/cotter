@@ -31,7 +31,8 @@ fn the_union_and_group_layout_matches_capnpc() {
 
 #[test]
 fn the_union_context_matches_the_layout() {
-	assert_eq!(CONTEXT.discriminant, 1);
-	assert_eq!(CONTEXT.count, 5);
-	assert_eq!(&CONTEXT.offsets[..5], &[0, 1, 0, 4, 0]);
+	let root = CONTEXT.node(0);
+	assert_eq!(root.discriminant, 1);
+	assert_eq!(root.count, 5);
+	assert_eq!(&root.offsets[..5], &[0, 1, 0, 4, 0]);
 }

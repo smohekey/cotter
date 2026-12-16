@@ -22,13 +22,18 @@
 //! inside the containing struct, so the union costs no pointer and its wire bytes match an inline
 //! capnp union.
 //!
+//! Inline unions nest recursively: a named or single-field variant may carry another inline union
+//! field marked `#[cotter(union)]`, and scalar `Option<T>` fields work inside variants as well
+//! (a pointer `Option` remains an ordinary nullable member). Layout matches `capnpc` for nested
+//! unions, including pinned local ordinals, up to the fixed nesting and context-node limits
+//! enforced at compile time.
+//!
 //! Ordinals are all-or-none: every field carries `#[cotter(ordinal = N)]`, or none does and
 //! declaration order is used. An inline union field starts a contiguous block of ordinals whose
-//! size is the enum's member count; pinned layouts are checked at compile time. A named variant's
-//! fields may carry their own local ordinals under the same rule, and an inline union needs at
-//! least two variants to be expressible as a capnp union. A union member cannot itself be an
-//! inline union: a scalar `Option` or a nested inline union in a variant is rejected, while a
-//! pointer `Option` remains an ordinary nullable member.
+//! size is its member-field span (which grows with nested unions and scalar options); pinned
+//! layouts are checked at compile time. A named variant's fields may carry their own local
+//! ordinals under the same rule, and an inline union needs at least two variants to be
+//! expressible as a capnp union.
 //!
 //! A message may carry opaque handles, which is how `cotter-rpc` represents capabilities. An
 //! encoded field asks [`Handles`] for a handle and writes it as a plain `u64`; decoding asks it to

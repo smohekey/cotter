@@ -52,10 +52,9 @@ struct Spec {
 	union: bool,
 }
 
-fn field_span(spec: &Spec) -> TokenStream2 {
+fn field_type_span(ty: &Type, union: bool) -> TokenStream2 {
 	let codec = paths::codec();
-	let ty = &spec.ty;
-	if spec.union {
+	if union {
 		quote! {
 			<#ty as #codec::union_layout::UnionField>::ORDINAL_COUNT as u32
 		}
@@ -64,6 +63,10 @@ fn field_span(spec: &Spec) -> TokenStream2 {
 			<#ty as #codec::Field>::ORDINAL_COUNT as u32
 		}
 	}
+}
+
+fn field_span(spec: &Spec) -> TokenStream2 {
+	field_type_span(&spec.ty, spec.union)
 }
 
 /// The `T` in `Option<T>`, when the type is written that way.
@@ -93,18 +96,6 @@ fn option_inner(ty: &Type) -> Option<&Type> {
 /// union slot, so `Some(None)` would decode as `None`.
 fn is_nested_option(ty: &Type) -> bool {
 	option_inner(ty).and_then(option_inner).is_some()
-}
-
-/// Rejects a union member that is itself an inline union, such as a scalar `Option`.
-fn variant_field_assert(ty: &Type) -> TokenStream2 {
-	let codec = paths::codec();
-	quote! {
-		const _: () = assert!(
-			<#ty as #codec::Field>::ORDINAL_COUNT == 1,
-			"an inline union member must occupy one ordinal: a scalar `Option` inside a variant \
-			 would be a nested union, so use a pointer option or a wrapper struct",
-		);
-	}
 }
 
 struct FieldAttrs {
@@ -315,12 +306,14 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 						&self.#ident,
 						builder,
 						&#context,
+						0,
 					)?;
 				});
 				decode.push(quote! {
 					#ident: <#ty as #codec::union_layout::UnionField>::decode_union(
 						&reader,
 						&#context,
+						0,
 					)?
 				});
 			} else {
@@ -795,19 +788,21 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 				&self,
 				builder: &mut #codec::EncodeStruct<'_>,
 				context: &#codec::union_layout::UnionContext,
+				node: u16,
 			) -> #codec::capnp::Result<()> {
 				let value: u16 = match self {
 					#(#union_disc_arms,)*
 				};
-				builder.set_data_field::<u16>(context.discriminant as usize, value);
+				builder.set_data_field::<u16>(context.node(node).discriminant as usize, value);
 				Ok(())
 			}
 
 			fn decode_union(
 				reader: &#codec::DecodeStruct<'_>,
 				context: &#codec::union_layout::UnionContext,
+				node: u16,
 			) -> #codec::capnp::Result<Self> {
-				match reader.get_data_field::<u16>(context.discriminant as usize) {
+				match reader.get_data_field::<u16>(context.node(node).discriminant as usize) {
 					#(#union_decode_arms,)*
 					other => Err(#codec::capnp::Error::failed(
 						::std::format!(
@@ -892,7 +887,8 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 	let mut decode_arms = Vec::with_capacity(variants.len());
 	let mut field_asserts = Vec::new();
 	let mut variant_fingerprints = Vec::with_capacity(variants.len());
-	let mut next_offset = 0usize;
+	let mut next_slot: u16 = 0;
+	let mut ordinal_total = quote! { 0u32 };
 
 	for (index, (ident, fields, ordinal)) in variants.iter().enumerate() {
 		let discriminant = index as u16;
@@ -906,7 +902,7 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 					state.mix(#codec::fingerprint::TAG_UNIT_VARIANT);
 					state.mix(#ordinal as u64);
 				});
-				next_offset += 1;
+				ordinal_total = quote! { #ordinal_total + 1u32 };
 			}
 			Fields::Unnamed(fields) if fields.unnamed.is_empty() => {
 				spec_items.push(quote! { #codec::union_layout::Spec::Void });
@@ -917,11 +913,11 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 					state.mix(#codec::fingerprint::TAG_UNIT_VARIANT);
 					state.mix(#ordinal as u64);
 				});
-				next_offset += 1;
+				ordinal_total = quote! { #ordinal_total + 1u32 };
 			}
 			Fields::Unnamed(fields) => {
 				let field_attributes = field_attr(&fields.unnamed[0].attrs)?;
-				if field_attributes.ordinal.is_some() || field_attributes.union {
+				if field_attributes.ordinal.is_some() {
 					return Err(Error::new_spanned(
 						&fields.unnamed[0],
 						"put `#[cotter(...)]` on the variant, not on its single field",
@@ -934,37 +930,71 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 						"options do not nest: `Option<Option<T>>` has no wire representation",
 					));
 				}
-				let start = next_offset;
-				field_asserts.push(variant_field_assert(ty));
-				variant_fingerprints.push(quote! {
-					state.mix(#codec::fingerprint::TAG_TUPLE_VARIANT);
-					state.mix(#ordinal as u64);
-					<#ty as #codec::Field>::fingerprint(state);
-				});
-				spec_items.push(quote! { <#ty as #codec::Field>::SPEC });
+				let is_union = field_attributes.union;
+				let span = field_type_span(ty, is_union);
+				let slot = next_slot;
+				next_slot += 1;
+				if is_union {
+					field_asserts.push(quote! {
+						const _: () = assert!(
+							<#ty as #codec::union_layout::UnionField>::ORDINAL_COUNT >= 2,
+							"a nested inline union needs at least two members",
+						);
+					});
+					spec_items.push(quote! {
+						#codec::union_layout::Spec::Union(
+							<#ty as #codec::union_layout::UnionField>::SPEC,
+						)
+					});
+					variant_fingerprints.push(quote! {
+						state.mix(#codec::fingerprint::TAG_TUPLE_VARIANT);
+						state.mix(#ordinal as u64);
+						<#ty as #codec::union_layout::UnionField>::fingerprint(state);
+					});
+					encode_arms.push(quote! {
+						#name::#ident(value) => {
+							let child = context.child_node(node, #slot);
+							<#ty as #codec::union_layout::UnionField>::encode_union(
+								value,
+								builder,
+								context,
+								child,
+							)?;
+						}
+					});
+					decode_arms.push(quote! {
+						#discriminant => Ok(#name::#ident(
+							<#ty as #codec::union_layout::UnionField>::decode_union(
+								&reader,
+								context,
+								context.child_node(node, #slot),
+							)?,
+						))
+					});
+				} else {
+					spec_items.push(quote! { <#ty as #codec::Field>::SPEC });
+					variant_fingerprints.push(quote! {
+						state.mix(#codec::fingerprint::TAG_TUPLE_VARIANT);
+						state.mix(#ordinal as u64);
+						<#ty as #codec::Field>::fingerprint(state);
+					});
+					encode_arms.push(quote! {
+						#name::#ident(value) => {
+							let placement = context.field_placement(node, #slot);
+							<#ty as #codec::Field>::encode(value, builder, &placement)?;
+						}
+					});
+					decode_arms.push(quote! {
+						#discriminant => Ok(#name::#ident(
+							<#ty as #codec::Field>::decode(
+								&reader,
+								&context.field_placement(node, #slot),
+							)?,
+						))
+					});
+				}
 				disc_arms.push(quote! { #name::#ident(..) => #discriminant });
-				encode_arms.push(quote! {
-					#name::#ident(value) => {
-						<#ty as #codec::Field>::encode(
-							value,
-							builder,
-							&#codec::union_layout::FieldPlacement::Offset(
-								context.offsets[#start],
-							),
-						)?;
-					}
-				});
-				decode_arms.push(quote! {
-					#discriminant => Ok(#name::#ident(
-						<#ty as #codec::Field>::decode(
-							&reader,
-							&#codec::union_layout::FieldPlacement::Offset(
-								context.offsets[#start],
-							),
-						)?,
-					))
-				});
-				next_offset += 1;
+				ordinal_total = quote! { #ordinal_total + (#span) };
 			}
 			Fields::Named(fields) if fields.named.is_empty() => {
 				spec_items.push(quote! { #codec::union_layout::Spec::Void });
@@ -975,11 +1005,10 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 					state.mix(#codec::fingerprint::TAG_UNIT_VARIANT);
 					state.mix(#ordinal as u64);
 				});
-				next_offset += 1;
+				ordinal_total = quote! { #ordinal_total + 1u32 };
 			}
 			Fields::Named(fields) => {
-				let start = next_offset;
-
+				let start_slot = next_slot;
 				let mut field_attributes = Vec::with_capacity(fields.named.len());
 				for field in fields.named.iter() {
 					if is_nested_option(&field.ty) {
@@ -989,7 +1018,6 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 						));
 					}
 					field_attributes.push(field_attr(&field.attrs)?);
-					field_asserts.push(variant_field_assert(&field.ty));
 				}
 				let field_pinned =
 					field_attributes.iter().filter(|attribute| attribute.ordinal.is_some()).count();
@@ -999,45 +1027,90 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 						"wire ordinals on a named variant's fields are all-or-none",
 					));
 				}
-				if field_attributes.iter().any(|attribute| attribute.union) {
-					return Err(Error::new_spanned(
-						fields,
-						"inline unions cannot be nested inside a named variant",
-					));
-				}
 
-				let mut ordered_fields: Vec<(usize, u32)> = fields
-					.named
-					.iter()
-					.enumerate()
-					.map(|(position, _)| {
-						(position, field_attributes[position].ordinal.unwrap_or(position as u32))
-					})
-					.collect();
-				let mut seen = BTreeSet::new();
-				for (position, ordinal) in &ordered_fields {
-					if !seen.insert(*ordinal) {
-						return Err(Error::new_spanned(
-							&fields.named[*position],
-							"duplicate ordinal on a named variant's fields",
-						));
+				let ordered_fields: Vec<(usize, TokenStream2)> = if field_pinned != 0 {
+					let mut ordered: Vec<(usize, u32)> = fields
+						.named
+						.iter()
+						.enumerate()
+						.map(|(position, _)| {
+							(position, field_attributes[position].ordinal.unwrap_or(position as u32))
+						})
+						.collect();
+					let mut seen = BTreeSet::new();
+					for (position, ordinal) in &ordered {
+						if !seen.insert(*ordinal) {
+							return Err(Error::new_spanned(
+								&fields.named[*position],
+								"duplicate ordinal on a named variant's fields",
+							));
+						}
 					}
-				}
-				for expected in 0..ordered_fields.len() as u32 {
-					if !seen.contains(&expected) {
-						return Err(Error::new_spanned(
-							fields,
-							"ordinals on a named variant's fields must be sequential with no holes",
-						));
+					ordered.sort_by_key(|(_, ordinal)| *ordinal);
+					let first_position = ordered[0].0;
+					let first_ordinal = ordered[0].1;
+					let first_ident = fields.named[first_position]
+						.ident
+						.as_ref()
+						.expect("named fields always have identifiers");
+					let first_message = format!(
+						"named variant field ordinals must start at 0: `{first_ident}` has ordinal {first_ordinal}"
+					);
+					field_asserts.push(quote! {
+						const _: () = assert!(#first_ordinal == 0, #first_message);
+					});
+					for pair in ordered.windows(2) {
+						let previous_position = pair[0].0;
+						let previous_ordinal = pair[0].1;
+						let next_position = pair[1].0;
+						let next_ordinal = pair[1].1;
+						let previous_ty = &fields.named[previous_position].ty;
+						let next_ident = fields.named[next_position]
+							.ident
+							.as_ref()
+							.expect("named fields always have identifiers");
+						let previous_ident = fields.named[previous_position]
+							.ident
+							.as_ref()
+							.expect("named fields always have identifiers");
+						let previous_span =
+							field_type_span(previous_ty, field_attributes[previous_position].union);
+						let message = format!(
+							"named variant field ordinals must form a contiguous block: `{next_ident}` has ordinal {next_ordinal}, but `{previous_ident}` (ordinal {previous_ordinal}) does not end directly before it"
+						);
+						field_asserts.push(quote! {
+							const _: () = assert!(
+								#next_ordinal == #previous_ordinal + (#previous_span),
+								#message,
+							);
+						});
 					}
-				}
-				ordered_fields.sort_by_key(|(_, ordinal)| *ordinal);
+					ordered
+						.into_iter()
+						.map(|(position, ordinal)| (position, quote! { #ordinal as u32 }))
+						.collect()
+				} else {
+					let mut current_ordinal = quote! { 0u32 };
+					let mut ordered = Vec::with_capacity(fields.named.len());
+					for (position, field) in fields.named.iter().enumerate() {
+						ordered.push((position, current_ordinal.clone()));
+						let span = field_type_span(&field.ty, field_attributes[position].union);
+						current_ordinal = quote! { #current_ordinal + (#span) };
+					}
+					ordered
+				};
 
 				let field_fingerprints = ordered_fields.iter().map(|(position, local)| {
 					let ty = &fields.named[*position].ty;
+					let is_union = field_attributes[*position].union;
+					let field_fingerprint = if is_union {
+						quote! { <#ty as #codec::union_layout::UnionField>::fingerprint(state); }
+					} else {
+						quote! { <#ty as #codec::Field>::fingerprint(state); }
+					};
 					quote! {
-						state.mix(#local as u64);
-						<#ty as #codec::Field>::fingerprint(state);
+						state.mix((#local) as u64);
+						#field_fingerprint
 					}
 				});
 				variant_fingerprints.push(quote! {
@@ -1048,45 +1121,84 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 
 				let inner_specs = ordered_fields.iter().map(|(position, _)| {
 					let ty = &fields.named[*position].ty;
-					quote! { <#ty as #codec::Field>::SPEC }
+					if field_attributes[*position].union {
+						field_asserts.push(quote! {
+							const _: () = assert!(
+								<#ty as #codec::union_layout::UnionField>::ORDINAL_COUNT >= 2,
+								"a nested inline union needs at least two members",
+							);
+						});
+						quote! {
+							#codec::union_layout::Spec::Union(
+								<#ty as #codec::union_layout::UnionField>::SPEC,
+							)
+						}
+					} else {
+						quote! { <#ty as #codec::Field>::SPEC }
+					}
 				});
 				spec_items.push(quote! {
 					#codec::union_layout::Spec::Group(&[#(#inner_specs),*])
 				});
 
-				let field_idents: Vec<Ident> = ordered_fields
+				let field_idents: Vec<Ident> = fields
+					.named
 					.iter()
-					.map(|(position, _)| {
-						fields.named[*position].ident.clone().expect("named fields always have identifiers")
-					})
+					.map(|field| field.ident.clone().expect("named fields always have identifiers"))
+					.collect();
+				let ordered_idents: Vec<Ident> = ordered_fields
+					.iter()
+					.map(|(position, _)| fields.named[*position].ident.clone().expect("named field ident"))
 					.collect();
 				let field_encodes = ordered_fields.iter().enumerate().map(|(inner, (position, _))| {
 					let ty = &fields.named[*position].ty;
-					let field_ident = &field_idents[inner];
-					let offset = start + inner;
-					quote! {
-						<#ty as #codec::Field>::encode(
-							#field_ident,
-							builder,
-							&#codec::union_layout::FieldPlacement::Offset(
-								context.offsets[#offset],
-							),
-						)?;
+					let field_ident = &ordered_idents[inner];
+					let slot = start_slot + inner as u16;
+					if field_attributes[*position].union {
+						quote! {
+							let child = context.child_node(node, #slot);
+							<#ty as #codec::union_layout::UnionField>::encode_union(
+								#field_ident,
+								builder,
+								context,
+								child,
+							)?;
+						}
+					} else {
+						quote! {
+							let placement = context.field_placement(node, #slot);
+							<#ty as #codec::Field>::encode(#field_ident, builder, &placement)?;
+						}
 					}
 				});
 				let field_decodes = ordered_fields.iter().enumerate().map(|(inner, (position, _))| {
 					let ty = &fields.named[*position].ty;
-					let field_ident = &field_idents[inner];
-					let offset = start + inner;
-					quote! {
-						#field_ident: <#ty as #codec::Field>::decode(
-							&reader,
-							&#codec::union_layout::FieldPlacement::Offset(
-								context.offsets[#offset],
-							),
-						)?
+					let field_ident = &ordered_idents[inner];
+					let slot = start_slot + inner as u16;
+					if field_attributes[*position].union {
+						quote! {
+							#field_ident: <#ty as #codec::union_layout::UnionField>::decode_union(
+								&reader,
+								context,
+								context.child_node(node, #slot),
+							)?
+						}
+					} else {
+						quote! {
+							#field_ident: <#ty as #codec::Field>::decode(
+								&reader,
+								&context.field_placement(node, #slot),
+							)?
+						}
 					}
 				});
+				let mut variant_span = quote! { 0u32 };
+				for (position, _) in &ordered_fields {
+					let span =
+						field_type_span(&fields.named[*position].ty, field_attributes[*position].union);
+					variant_span = quote! { #variant_span + (#span) };
+				}
+				ordinal_total = quote! { #ordinal_total + (#variant_span) };
 
 				disc_arms.push(quote! { #name::#ident { .. } => #discriminant });
 				encode_arms.push(quote! {
@@ -1099,12 +1211,11 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 						#(#field_decodes,)*
 					})
 				});
-				next_offset += fields.named.len();
+				next_slot += fields.named.len() as u16;
 			}
 		}
 	}
 
-	let ordinal_count = next_offset as u16;
 	let fingerprint_name = format_ident!("__cotter_fingerprint_{}", name.unraw());
 	let tokens = quote! {
 		#(#field_asserts)*
@@ -1118,7 +1229,7 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 		impl #codec::union_layout::UnionField for #name {
 			const SPEC: &'static [#codec::union_layout::Spec] =
 				&[#(#spec_items),*];
-			const ORDINAL_COUNT: u16 = #ordinal_count;
+			const ORDINAL_COUNT: u16 = (#ordinal_total) as u16;
 			fn fingerprint(state: &mut #codec::fingerprint::Fingerprinter) {
 				#fingerprint_name(state);
 			}
@@ -1127,11 +1238,13 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 				&self,
 				builder: &mut #codec::EncodeStruct<'_>,
 				context: &#codec::union_layout::UnionContext,
+				node: u16,
 			) -> #codec::capnp::Result<()> {
 				let discriminant: u16 = match self {
 					#(#disc_arms,)*
 				};
-				builder.set_data_field::<u16>(context.discriminant as usize, discriminant);
+				let discriminant_offset = context.node(node).discriminant as usize;
+				builder.set_data_field::<u16>(discriminant_offset, discriminant);
 				match self {
 					#(#encode_arms,)*
 				}
@@ -1141,8 +1254,9 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 			fn decode_union(
 				reader: &#codec::DecodeStruct<'_>,
 				context: &#codec::union_layout::UnionContext,
+				node: u16,
 			) -> #codec::capnp::Result<Self> {
-				match reader.get_data_field::<u16>(context.discriminant as usize) {
+				match reader.get_data_field::<u16>(context.node(node).discriminant as usize) {
 					#(#decode_arms,)*
 					other => Err(#codec::capnp::Error::failed(
 						::std::format!(
@@ -1260,9 +1374,13 @@ mod tests {
 
 	#[test]
 	fn named_variant_field_ordinals_must_be_contiguous() {
-		let message =
-			error("enum Payload { A, B { #[cotter(ordinal = 0)] x: u8, #[cotter(ordinal = 2)] y: u8 } }");
-		assert!(message.contains("sequential"), "{message}");
+		let input = parse_str::<DeriveInput>(
+			"enum Payload { A, B { #[cotter(ordinal = 0)] x: u8, #[cotter(ordinal = 2)] y: u8 } }",
+		)
+		.expect("parse input");
+		let tokens = expand(input).expect("expand").to_string();
+		assert!(tokens.contains("must form a contiguous block"), "{tokens}");
+		assert!(tokens.contains("`y`"), "{tokens}");
 	}
 
 	#[test]
@@ -1278,9 +1396,19 @@ mod tests {
 	}
 
 	#[test]
-	fn named_variant_fields_cannot_be_nested_unions() {
-		let message = error("enum Payload { A, B { #[cotter(union)] x: u8 } }");
-		assert!(message.contains("cannot be nested"), "{message}");
+	fn named_variant_fields_accept_nested_unions() {
+		let input = parse_str::<DeriveInput>("enum Payload { A, B { #[cotter(union)] x: u8 } }")
+			.expect("parse input");
+		let tokens = expand(input).expect("expand").to_string();
+		assert!(tokens.contains("UnionField"), "{tokens}");
+	}
+
+	#[test]
+	fn tuple_variant_fields_accept_nested_unions() {
+		let input =
+			parse_str::<DeriveInput>("enum Payload { A(#[cotter(union)] u8), B }").expect("parse input");
+		let tokens = expand(input).expect("expand").to_string();
+		assert!(tokens.contains("UnionField"), "{tokens}");
 	}
 
 	#[test]

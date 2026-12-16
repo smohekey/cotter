@@ -1,0 +1,21 @@
+error[E0277]: the trait bound `Inner: cotter_codec::Field` is not satisfied
+  --> tests/ui/nested_payload_without_marker.rs:12:17
+   |
+12 |     Value { inner: Inner },
+   |                    ^^^^^ unsatisfied trait bound
+   |
+help: the trait `cotter_codec::Field` is not implemented for `Inner`
+  --> tests/ui/nested_payload_without_marker.rs:4:1
+   |
+ 4 | enum Inner {
+   | ^^^^^^^^^^
+   = help: the following other types implement trait `cotter_codec::Field`:
+             Box<T>
+             Option<T>
+             String
+             Vec<T>
+             bool
+             f32
+             f64
+             i16
+           and $N others
