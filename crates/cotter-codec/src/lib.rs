@@ -38,10 +38,10 @@
 //! scope: the context can withdraw what it granted when a message fails to encode.
 //!
 //! Lists nest: `Vec<Vec<T>>` encodes a `List(List(T))`, and `Vec<Vec<u8>>` encodes a `List(Data)`.
-//! Not here yet: schema-text constants, which are deferred beyond 0.2.0. `List(UInt8)` is not
-//! expressible, because `Vec<u8>` is `Data`. Decoding always produces owned values. The derived
-//! `Introspect` implementation is a placeholder required by `capnp`'s list machinery; dynamic
-//! reflection is not supported.
+//! Schema-text emission is not provided: the generated Rust types carry the layout directly.
+//! `List(UInt8)` is not expressible, because `Vec<u8>` is `Data`. Decoding always produces owned
+//! values. The derived `Introspect` implementation is a placeholder required by `capnp`'s list
+//! machinery; dynamic reflection is not supported.
 //!
 //! Generated code resolves its runtime crate from the consuming manifest. If `cotter` or
 //! `cotter-rpc` appears in the manifest, even under `[dev-dependencies]`, it wins resolution and
