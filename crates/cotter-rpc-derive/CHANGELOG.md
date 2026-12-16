@@ -6,3 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
+## [0.2.0-alpha.1](https://github.com/smohekey/cotter/releases/tag/cotter-rpc-derive-v0.2.0-alpha.1) - 2026-12-15
+
+### Added
+
+- *(client)* start the daemon from the client, so one executable is enough ([#4](https://github.com/smohekey/cotter/pull/4))
+
+### Other
+
+- RPC v2: structural RPC, application runtime, and 0.2.0-alpha.1 ([#5](https://github.com/smohekey/cotter/pull/5))
+- bring the README and changelogs up to date
+- *(facade)* show the server and client shape in the crate docs
+- *(workspace)* bootstrap the cotter Rust workspace
