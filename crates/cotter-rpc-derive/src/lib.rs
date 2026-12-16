@@ -244,6 +244,7 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 					::std::result::Result::Ok(value) => {
 						#results_value
 						#codec::to_bytes_with(&results, handles)
+							.map(#rpc::Reply::Value)
 							.map_err(|error| #rpc::encode_fault(handles, error))
 					}
 					::std::result::Result::Err(error) => {
@@ -374,7 +375,7 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 				method: u16,
 				params: &'a [u8],
 				handles: &'a dyn #rpc::Handles,
-			) -> #rpc::BoxFuture<'a, ::core::result::Result<::std::vec::Vec<u8>, #rpc::Fault>> {
+			) -> #rpc::BoxFuture<'a, ::core::result::Result<#rpc::Reply, #rpc::Fault>> {
 				::std::boxed::Box::pin(async move {
 					match method {
 						#(#dispatch_arms)*

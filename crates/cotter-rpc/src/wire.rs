@@ -11,7 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Eight bytes that begin every connection.
 pub const MAGIC: &[u8; 8] = b"COTTERP2";
 /// The envelope version this crate speaks.
-pub const ENVELOPE_VERSION: u16 = 1;
+pub const ENVELOPE_VERSION: u16 = 2;
 /// No flags are defined yet.
 pub const FLAGS: u16 = 0;
 /// The default maximum size of one encoded frame, also used by [`crate::Limits`].
@@ -44,6 +44,33 @@ pub struct Call {
 	pub params: Vec<u8>,
 }
 
+/// The descriptor a streaming method returns on its initial `Return`.
+#[derive(Capnp, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamStart {
+	pub window: u32,
+}
+
+/// One streamed item. `item` is an encoded value of the stream's item type.
+#[derive(Capnp, Clone, Debug, PartialEq)]
+pub struct StreamItem {
+	pub request: u64,
+	pub item: Vec<u8>,
+}
+
+/// Ends a stream. `fault` is `Some` for a terminal error and `None` for a clean end.
+#[derive(Capnp, Clone, Debug, PartialEq)]
+pub struct StreamEnd {
+	pub request: u64,
+	pub fault: Option<super::Fault>,
+}
+
+/// Replenishes a stream's receive window.
+#[derive(Capnp, Clone, Debug, PartialEq)]
+pub struct StreamCredit {
+	pub request: u64,
+	pub credits: u32,
+}
+
 #[derive(Capnp, Clone, Debug, PartialEq)]
 pub struct Return {
 	pub request: u64,
@@ -66,6 +93,9 @@ pub enum Frame {
 	Return(Return),
 	Release(u64),
 	Cancel(u64),
+	StreamItem(StreamItem),
+	StreamEnd(StreamEnd),
+	StreamCredit(StreamCredit),
 }
 
 /// The one capnp message in a frame.

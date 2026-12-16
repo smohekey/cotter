@@ -28,6 +28,7 @@ mod limits;
 mod object;
 mod part;
 mod proxy;
+mod stream;
 mod wire;
 
 pub use cap::{Cap, CapInterface};
@@ -40,8 +41,11 @@ pub use error::{
 };
 pub use limits::Limits;
 pub use object::Object;
-pub use part::Part;
+pub use part::{Part, Reply};
 pub use proxy::{BoxFuture, CallReply, Caller, Encoder, Proxy};
+pub use stream::{
+	RawStream, Stream, StreamClosed, StreamDecoder, StreamMode, StreamReply, StreamSender,
+};
 
 /// Runtime paths used by generated code. Not a stable API.
 #[doc(hidden)]

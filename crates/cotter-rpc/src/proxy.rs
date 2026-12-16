@@ -2,9 +2,9 @@
 
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
-use cotter_codec::{Handles, NoHandles, capnp};
+use cotter_codec::{Field, Handles, NoHandles, capnp};
 
-use crate::Fault;
+use crate::{Error, Fault, RawStream, Stream, StreamDecoder, decode_error};
 
 /// A boxed, `Send` future. Generated proxies and dispatchers hand these across the boundary.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -66,6 +66,19 @@ pub trait Caller: Send + Sync {
 		params: Encoder<'a>,
 	) -> BoxFuture<'a, Result<CallReply, Fault>>;
 
+	/// Starts one streaming method call. The default reports that streams are unsupported.
+	fn stream<'a>(
+		&'a self,
+		target: u64,
+		interface: u64,
+		method: u16,
+		params: Encoder<'a>,
+		decoder: StreamDecoder,
+	) -> BoxFuture<'a, Result<RawStream, Fault>> {
+		let _ = (target, interface, method, params, decoder);
+		Box::pin(async { Err(Fault::internal("this caller does not support streams")) })
+	}
+
 	/// The capability context used to encode parameters and decode results.
 	///
 	/// In-process callers have no tables, so the default rejects capabilities.
@@ -104,6 +117,26 @@ impl Proxy {
 		params: Encoder<'a>,
 	) -> Result<CallReply, Fault> {
 		self.caller.call(self.target, interface, method, params).await
+	}
+
+	/// Starts one streaming method call and returns its client stream.
+	pub async fn stream<'a, T, E>(
+		&'a self,
+		interface: u64,
+		method: u16,
+		params: Encoder<'a>,
+	) -> Result<Stream<T, E>, E>
+	where
+		T: Field + Send + 'static,
+		E: Error,
+	{
+		let decoder = crate::stream::stream_decoder::<T>();
+		let raw = self
+			.caller
+			.stream(self.target, interface, method, params, decoder)
+			.await
+			.map_err(decode_error::<E>)?;
+		Ok(Stream::from_raw(raw))
 	}
 
 	/// The capability context used to encode parameters and decode results.
