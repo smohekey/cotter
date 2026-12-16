@@ -371,7 +371,8 @@ fn the_address_remains_claimed_while_the_shutdown_hook_runs() {
 	let error = match local::bind(&address) {
 		Ok(mut contender) => {
 			use cotter::Listener;
-			contender.prepare().expect_err("the address must stay claimed during the hook")
+			block_on(async { contender.prepare() })
+				.expect_err("the address must stay claimed during the hook")
 		}
 		Err(error) => error,
 	};
@@ -394,7 +395,7 @@ fn the_address_remains_claimed_while_the_shutdown_hook_runs() {
 	let mut listener = local::bind(&address).expect("bind after the hook finishes");
 	{
 		use cotter::Listener;
-		listener.prepare().expect("the address is released once the hook finishes");
+		block_on(async { listener.prepare() }).expect("the address is released once the hook finishes");
 	}
 	drop(listener);
 }
