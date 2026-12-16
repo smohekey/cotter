@@ -104,6 +104,8 @@ pub mod fingerprint {
 	pub const TAG_INTERFACE: u64 = 22;
 	pub const TAG_BOX: u64 = 23;
 	pub const TAG_BACKREF: u64 = 24;
+	/// A stream item shape in an interface fingerprint.
+	pub const TAG_STREAM: u64 = 25;
 	pub const TAG_NULLABLE: u64 = 0;
 	pub const TAG_INLINE: u64 = 1;
 
