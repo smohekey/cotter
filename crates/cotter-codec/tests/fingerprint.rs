@@ -184,3 +184,33 @@ fn back_references_are_deterministic() {
 
 	assert_eq!(walk(), walk());
 }
+
+#[derive(Capnp)]
+enum RenamedMessage {
+	Empty,
+	Text(String),
+}
+
+#[derive(Capnp)]
+enum NestedMessage {
+	Empty,
+	Value(#[cotter(union)] Message),
+}
+
+#[derive(Capnp)]
+enum NestedOtherMessage {
+	Empty,
+	Value(#[cotter(union)] OtherMessage),
+}
+
+#[derive(Capnp)]
+enum RenamedNestedMessage {
+	Empty,
+	Value(#[cotter(union)] RenamedMessage),
+}
+
+#[test]
+fn nested_unions_are_part_of_the_fingerprint() {
+	assert_ne!(union::<NestedMessage>(), union::<NestedOtherMessage>());
+	assert_eq!(union::<NestedMessage>(), union::<RenamedNestedMessage>());
+}
