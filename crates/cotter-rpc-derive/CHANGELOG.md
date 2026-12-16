@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0-alpha.2](https://github.com/smohekey/cotter/compare/cotter-rpc-derive-v0.2.0-alpha.1...cotter-rpc-derive-v0.2.0-alpha.2) - 2026-12-16
+
+### Other
+
+- release v0.2.0-alpha.1 ([#3](https://github.com/smohekey/cotter/pull/3))
+
 ## [0.2.0-alpha.1](https://github.com/smohekey/cotter/releases/tag/cotter-rpc-derive-v0.2.0-alpha.1) - 2026-12-15
 
 ### Added
