@@ -1,0 +1,5 @@
+# Mark releases with a semver pre-release suffix as GitHub prereleases,
+# and stable versions as production releases.
+[workspace]
+git_release_type = "auto"
+release_always = false

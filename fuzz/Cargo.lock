@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-codec"
-version = "0.2.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "capnp",
  "cotter-codec-derive",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-codec-derive"
-version = "0.2.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-rpc"
-version = "0.2.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "cotter-codec",
  "cotter-rpc-derive",
@@ -90,7 +90,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-rpc-derive"
-version = "0.2.0-alpha.1"
+version = "0.2.0"
 dependencies = [
  "convert_case",
  "proc-macro-crate",
