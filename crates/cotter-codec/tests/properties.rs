@@ -1,9 +1,9 @@
 //! Property-based round-trip and decode-robustness tests for the codec.
 
-use cotter_codec::{Capnp, from_bytes, to_bytes};
+use cotter_codec::{Codec, from_bytes, to_bytes};
 use proptest::prelude::*;
 
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 enum Choice {
 	None,
 	Number(u64),
@@ -14,7 +14,7 @@ enum Choice {
 	},
 }
 
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 struct Message {
 	id: u32,
 	small: i8,

@@ -1,12 +1,12 @@
-use cotter_codec::Capnp;
+use cotter_codec::Codec;
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum Payload {
 	A,
 	B(u8),
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct Holder {
 	value: Payload,
 }

@@ -10,7 +10,7 @@ use std::{
 };
 
 use cotter_codec::{
-	Capnp, DecodeStruct, EncodeStruct, Field,
+	Codec, DecodeStruct, EncodeStruct, Field,
 	fingerprint::Fingerprinter,
 	union_layout::{FieldPlacement, Spec},
 };
@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 const STREAM_INTERFACE: u64 = 0x5354_5245_414d;
 
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 struct Event {
 	seq: u32,
 	text: String,
@@ -49,7 +49,7 @@ impl CapInterface for DummyClient {
 	}
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct CapEvent {
 	seq: u32,
 	cap: Cap<DummyClient>,
@@ -83,14 +83,11 @@ impl Field for PanicItem {
 		&self,
 		_builder: &mut EncodeStruct<'_>,
 		_placement: &FieldPlacement,
-	) -> cotter_codec::capnp::Result<()> {
+	) -> cotter_codec::Result<()> {
 		panic!("encode panicked");
 	}
 
-	fn decode(
-		_reader: &DecodeStruct<'_>,
-		_placement: &FieldPlacement,
-	) -> cotter_codec::capnp::Result<Self> {
+	fn decode(_reader: &DecodeStruct<'_>, _placement: &FieldPlacement) -> cotter_codec::Result<Self> {
 		Ok(Self)
 	}
 

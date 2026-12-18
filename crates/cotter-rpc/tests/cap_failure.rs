@@ -3,7 +3,8 @@
 use std::sync::Arc;
 
 use cotter_rpc::__private::cotter_codec::{
-	Capnp, DecodeStruct, EncodeStruct, Field, capnp,
+	__private::{DecodeStruct, EncodeStruct, Field, capnp},
+	Codec,
 	fingerprint::Fingerprinter,
 	union_layout::{FieldPlacement, Spec},
 };
@@ -55,7 +56,7 @@ impl Drop for SessionService {
 }
 
 /// The returned value grants a capability and then fails to encode.
-#[derive(Capnp, Debug)]
+#[derive(Codec, Debug)]
 struct BrokenReturn {
 	capability: Cap<SessionClient>,
 	fails: Fails,

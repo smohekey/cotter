@@ -18,8 +18,8 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{
 	Attribute, Error, FnArg, GenericArgument, Ident, ItemTrait, LitInt, Pat, Path, Result,
-	ReturnType, TraitItem, TraitItemFn, Type, TypeParamBound, ext::IdentExt, parse_macro_input,
-	parse_quote,
+	ReturnType, Token, TraitItem, TraitItemFn, Type, TypeParamBound, ext::IdentExt,
+	parse_macro_input, parse_quote,
 };
 
 /// Derives `cotter_rpc::Error` for an application error enum.
@@ -40,8 +40,9 @@ pub fn derive_error(input: TokenStream) -> TokenStream {
 ///
 /// Methods must be `async fn(&self, ...) -> Result<T, E>` where `E: cotter::rpc::Error`. Method
 /// ordinals default to declaration order and may be pinned with `#[cotter(ordinal = N)]`.
-/// `#[detached]` opts a handler out of per-call cancellation. `#[stream]` marks a method that
-/// returns `Result<Stream<T, E>, E>`; it cannot be combined with `#[detached]`.
+/// `#[cotter(detached)]` opts a handler out of per-call cancellation. `#[cotter(stream)]` marks a
+/// method that returns `Result<Stream<T, E>, E>`; it cannot be combined with
+/// `#[cotter(detached)]`.
 //////
 /// Supertraits must be other `#[rpc]` traits, or the markers `Send`, `Sync`, and `Unpin`; other
 /// supertraits are not supported because the macro cannot distinguish them from RPC interfaces.
@@ -174,7 +175,7 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 
 		wire_structs.push(quote! {
 			#[doc(hidden)]
-			#[derive(#codec::Capnp)]
+			#[derive(#codec::Codec)]
 			struct #params_ident {
 				#(#arg_idents: #arg_types),*
 			}
@@ -183,13 +184,13 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 			if is_unit(value) {
 				wire_structs.push(quote! {
 					#[doc(hidden)]
-					#[derive(#codec::Capnp)]
+					#[derive(#codec::Codec)]
 					struct #results_ident {}
 				});
 			} else {
 				wire_structs.push(quote! {
 					#[doc(hidden)]
-					#[derive(#codec::Capnp)]
+					#[derive(#codec::Codec)]
 					struct #results_ident {
 						value: #value,
 					}
@@ -315,8 +316,8 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 	let interface_walks = interface_entries.iter().map(|(ordinal, params, results, item, error)| {
 		let results_fingerprint = match item {
 			Some(item) => quote! {
-				state.mix(#codec::fingerprint::TAG_STREAM);
-				<#item as #codec::Field>::fingerprint(&mut state);
+				state.mix(#codec::__private::fingerprint::TAG_STREAM);
+				<#item as #codec::__private::Field>::fingerprint(&mut state);
 			},
 			None => quote! {
 				<#results as #codec::Codec>::fingerprint(&mut state);
@@ -605,31 +606,47 @@ fn parse_method(function: &TraitItemFn) -> Result<RpcMethod> {
 	let (value, error) = parse_result(return_type)?;
 
 	let mut ordinal = None;
-	let mut pinned = false;
 	let mut detached = false;
+	let mut detached_attr = None;
 	let mut stream_attr = None;
 	let mut attrs = Vec::new();
 	for attribute in &function.attrs {
 		if attribute.path().is_ident("stream") {
-			if !matches!(attribute.meta, syn::Meta::Path(_)) {
-				return Err(Error::new_spanned(attribute, "`#[stream]` takes no arguments"));
-			}
-			if stream_attr.is_some() {
-				return Err(Error::new_spanned(attribute, "duplicate `#[stream]` attribute"));
-			}
-			stream_attr = Some(attribute.clone());
-			continue;
+			return Err(Error::new_spanned(attribute, "use `#[cotter(stream)]` instead of `#[stream]`"));
 		}
 		if attribute.path().is_ident("detached") {
-			detached = true;
-			continue;
+			return Err(Error::new_spanned(
+				attribute,
+				"use `#[cotter(detached)]` instead of `#[detached]`",
+			));
 		}
 		if attribute.path().is_ident("cotter") {
-			pinned = true;
 			attribute.parse_nested_meta(|meta| {
 				if meta.path.is_ident("ordinal") {
+					if ordinal.is_some() {
+						return Err(meta.error("duplicate `ordinal` method attribute"));
+					}
 					let value: LitInt = meta.value()?.parse()?;
 					ordinal = Some(value.base10_parse::<u16>()?);
+					Ok(())
+				} else if meta.path.is_ident("detached") {
+					if !meta.input.is_empty() && !meta.input.peek(Token![,]) {
+						return Err(meta.error("`detached` takes no arguments"));
+					}
+					if detached {
+						return Err(meta.error("duplicate `detached` method attribute"));
+					}
+					detached = true;
+					detached_attr = Some(attribute.clone());
+					Ok(())
+				} else if meta.path.is_ident("stream") {
+					if !meta.input.is_empty() && !meta.input.peek(Token![,]) {
+						return Err(meta.error("`stream` takes no arguments"));
+					}
+					if stream_attr.is_some() {
+						return Err(meta.error("duplicate `stream` method attribute"));
+					}
+					stream_attr = Some(attribute.clone());
 					Ok(())
 				} else {
 					Err(meta.error("unsupported `cotter` attribute on an RPC method"))
@@ -641,9 +658,10 @@ fn parse_method(function: &TraitItemFn) -> Result<RpcMethod> {
 	}
 	if detached {
 		if let Some(attribute) = &stream_attr {
+			let attribute = detached_attr.as_ref().unwrap_or(attribute);
 			return Err(Error::new_spanned(
 				attribute,
-				"`#[stream]` methods cannot also be `#[detached]`",
+				"`#[cotter(stream)]` methods cannot also be `#[cotter(detached)]`",
 			));
 		}
 	}
@@ -652,6 +670,7 @@ fn parse_method(function: &TraitItemFn) -> Result<RpcMethod> {
 		None => None,
 	};
 
+	let pinned = ordinal.is_some();
 	let ordinal = ordinal.unwrap_or(0);
 	Ok(RpcMethod {
 		ident: function.sig.ident.clone(),
@@ -672,19 +691,19 @@ fn parse_stream_item(value: &Type, method_error: &Type) -> Result<Type> {
 	let Type::Path(path) = value else {
 		return Err(Error::new_spanned(
 			value,
-			"a `#[stream]` method must return `Result<Stream<T, E>, E>`",
+			"a `#[cotter(stream)]` method must return `Result<Stream<T, E>, E>`",
 		));
 	};
 	let Some(segment) = path.path.segments.last() else {
 		return Err(Error::new_spanned(
 			value,
-			"a `#[stream]` method must return `Result<Stream<T, E>, E>`",
+			"a `#[cotter(stream)]` method must return `Result<Stream<T, E>, E>`",
 		));
 	};
 	if segment.ident != "Stream" {
 		return Err(Error::new_spanned(
 			value,
-			"a `#[stream]` method must return `Result<Stream<T, E>, E>`",
+			"a `#[cotter(stream)]` method must return `Result<Stream<T, E>, E>`",
 		));
 	}
 	let syn::PathArguments::AngleBracketed(arguments) = &segment.arguments else {
@@ -970,13 +989,13 @@ fn expand_error(input: syn::DeriveInput) -> Result<TokenStream2> {
 
 	Ok(quote! {
 		#[doc(hidden)]
-		#[derive(#codec::Capnp)]
+		#[derive(#codec::Codec)]
 		enum #wire {
 			#(#wire_variants),*
 		}
 
 		#[doc(hidden)]
-		#[derive(#codec::Capnp)]
+		#[derive(#codec::Codec)]
 		struct #payload {
 			#[cotter(union)]
 			value: #wire,
@@ -1128,7 +1147,7 @@ mod tests {
 	#[test]
 	fn stream_methods_expand_without_a_results_struct() {
 		let item = parse_str::<ItemTrait>(
-			"trait T { #[stream] async fn watch(&self, limit: u32) -> Result<Stream<u32, E>, E>; }",
+			"trait T { #[cotter(stream)] async fn watch(&self, limit: u32) -> Result<Stream<u32, E>, E>; }",
 		)
 		.expect("parse trait");
 		let tokens = expand(item).expect("stream methods expand").to_string();
@@ -1140,35 +1159,82 @@ mod tests {
 
 	#[test]
 	fn stream_methods_require_a_stream_result() {
-		let message = error("trait T { #[stream] async fn watch(&self) -> Result<u32, E>; }");
+		let message = error("trait T { #[cotter(stream)] async fn watch(&self) -> Result<u32, E>; }");
 		assert!(message.contains("Result<Stream<T, E>, E>"), "{message}");
 	}
 
 	#[test]
 	fn stream_methods_need_two_stream_arguments() {
-		let message = error("trait T { #[stream] async fn watch(&self) -> Result<Stream<u32>, E>; }");
+		let message =
+			error("trait T { #[cotter(stream)] async fn watch(&self) -> Result<Stream<u32>, E>; }");
 		assert!(message.contains("two type arguments"), "{message}");
 	}
 
 	#[test]
 	fn stream_and_detached_are_rejected() {
 		let message = error(
-			"trait T { #[stream] #[detached] async fn watch(&self) -> Result<Stream<u32, E>, E>; }",
+			"trait T { #[cotter(stream)] #[cotter(detached)] async fn watch(&self) -> Result<Stream<u32, E>, E>; }",
 		);
-		assert!(message.contains("cannot also be `#[detached]`"), "{message}");
+		assert!(message.contains("cannot also be `#[cotter(detached)]`"), "{message}");
 	}
 
 	#[test]
 	fn stream_error_must_match_the_method_error() {
-		let message =
-			error("trait T { #[stream] async fn watch(&self) -> Result<Stream<u32, Other>, E>; }");
+		let message = error(
+			"trait T { #[cotter(stream)] async fn watch(&self) -> Result<Stream<u32, Other>, E>; }",
+		);
 		assert!(message.contains("stream error type must match"), "{message}");
 	}
 
 	#[test]
 	fn stream_takes_no_arguments() {
-		let message =
-			error("trait T { #[stream(foo)] async fn watch(&self) -> Result<Stream<u32, E>, E>; }");
+		let message = error(
+			"trait T { #[cotter(stream(foo))] async fn watch(&self) -> Result<Stream<u32, E>, E>; }",
+		);
 		assert!(message.contains("takes no arguments"), "{message}");
+	}
+
+	#[test]
+	fn bare_helper_attributes_are_rejected() {
+		let message =
+			error("trait T { #[stream] async fn watch(&self) -> Result<Stream<u32, E>, E>; }");
+		assert!(message.contains("#[cotter(stream)]"), "{message}");
+		let message = error("trait T { #[detached] async fn f(&self) -> Result<(), E>; }");
+		assert!(message.contains("#[cotter(detached)]"), "{message}");
+	}
+
+	#[test]
+	fn helper_attributes_do_not_pin_the_ordinal() {
+		let item = parse_str::<ItemTrait>(
+			"trait T { #[cotter(stream)] async fn watch(&self) -> Result<Stream<u32, E>, E>; async fn f(&self) -> Result<(), E>; }",
+		)
+		.expect("parse trait");
+		expand(item).expect("helper attributes alone do not pin ordinals");
+	}
+
+	#[test]
+	fn combined_helper_attributes_expand() {
+		let item = parse_str::<ItemTrait>(
+			"trait T { #[cotter(detached, ordinal = 0)] async fn f(&self) -> Result<(), E>; }",
+		)
+		.expect("parse trait");
+		expand(item).expect("combined helper attributes expand");
+		let item = parse_str::<ItemTrait>(
+			"trait T { #[cotter(stream, ordinal = 0)] async fn watch(&self) -> Result<Stream<u32, E>, E>; }",
+		)
+		.expect("parse trait");
+		expand(item).expect("combined stream attributes expand");
+	}
+
+	#[test]
+	fn duplicate_helper_attributes_are_rejected() {
+		let message = error(
+			"trait T { #[cotter(detached)] #[cotter(detached)] async fn f(&self) -> Result<(), E>; }",
+		);
+		assert!(message.contains("duplicate `detached`"), "{message}");
+		let message = error(
+			"trait T { #[cotter(stream)] #[cotter(stream)] async fn watch(&self) -> Result<Stream<u32, E>, E>; }",
+		);
+		assert!(message.contains("duplicate `stream`"), "{message}");
 	}
 }

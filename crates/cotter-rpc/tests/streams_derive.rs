@@ -1,14 +1,14 @@
-//! Generated `#[stream]` methods: proxy, dispatch, application errors, and bidirectional streams.
+//! Generated `#[cotter(stream)]` methods: proxy, dispatch, application errors, and bidirectional streams.
 
 use std::{sync::Arc, time::Duration};
 
-use cotter_codec::Capnp;
+use cotter_codec::Codec;
 use cotter_rpc::{
 	Cap, ClientConnection, Error, Fault, Object, Proxy, Stream, StreamMode, rpc, serve,
 };
 use tokio::{io::duplex, time::timeout};
 
-#[derive(Capnp, Clone, Debug, PartialEq, Eq)]
+#[derive(Codec, Clone, Debug, PartialEq, Eq)]
 struct Event {
 	seq: u32,
 }
@@ -28,13 +28,13 @@ enum WatchError {
 
 #[rpc]
 trait Watcher {
-	#[stream]
+	#[cotter(stream)]
 	async fn watch(&self, count: u32) -> Result<Stream<Event, WatchError>, WatchError>;
 
-	#[stream]
+	#[cotter(stream)]
 	async fn startup_error(&self) -> Result<Stream<Event, WatchError>, WatchError>;
 
-	#[stream]
+	#[cotter(stream)]
 	async fn terminal_error(&self) -> Result<Stream<Event, WatchError>, WatchError>;
 }
 
@@ -102,7 +102,7 @@ async fn generated_stream_errors_map_the_application_error_type() {
 
 #[rpc]
 trait EventFeed {
-	#[stream]
+	#[cotter(stream)]
 	async fn feed(&self, count: u32) -> Result<Stream<Event, Fault>, Fault>;
 }
 
@@ -155,11 +155,11 @@ async fn a_client_implemented_interface_can_return_a_stream() {
 
 #[rpc]
 trait PinnedStream {
-	#[stream]
+	#[cotter(stream)]
 	#[cotter(ordinal = 1)]
 	async fn second(&self) -> Result<Stream<u32, Fault>, Fault>;
 
-	#[stream]
+	#[cotter(stream)]
 	#[cotter(ordinal = 0)]
 	async fn first(&self) -> Result<Stream<u32, Fault>, Fault>;
 }
@@ -172,7 +172,7 @@ fn pinned_stream_method_ordinals_are_preserved() {
 
 #[rpc]
 trait StreamShape {
-	#[stream]
+	#[cotter(stream)]
 	async fn take(&self) -> Result<Stream<u32, Fault>, Fault>;
 }
 

@@ -38,7 +38,7 @@ pub trait AppRoot {
 	async fn keep_alive(&self, millis: u64) -> Result<(), AppError>;
 	async fn shutdown(&self) -> Result<(), AppError>;
 	async fn open(&self) -> Result<Cap<ChildClient>, AppError>;
-	#[detached]
+	#[cotter(detached)]
 	async fn wedge(&self) -> Result<(), AppError>;
 }
 

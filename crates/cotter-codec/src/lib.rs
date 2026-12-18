@@ -1,7 +1,7 @@
 //! Cap'n Proto encoding for plain Rust types.
 //!
 //! `cotter-codec` uses `capnp` as the wire-format and arena crate, but the protocol is described by
-//! Rust types rather than by `.capnp` files. `#[derive(Capnp)]` computes the capnp struct layout at
+//! Rust types rather than by `.capnp` files. `#[derive(Codec)]` computes the capnp struct layout at
 //! compile time — no C++ compiler, no build script — and generates the reader/builder plumbing and
 //! the field codecs.
 //!
@@ -55,9 +55,9 @@
 //! target.
 //!
 //! ```
-//! use cotter_codec::{from_bytes, to_bytes, Capnp};
+//! use cotter_codec::{from_bytes, to_bytes, Codec};
 //!
-//! #[derive(Capnp, PartialEq, Debug)]
+//! #[derive(Codec, PartialEq, Debug)]
 //! struct Greeting {
 //!     name: String,
 //!     count: u32,
@@ -69,8 +69,21 @@
 //! assert_eq!(decoded, value);
 //! ```
 
-pub use capnp;
-pub use cotter_codec_derive::Capnp;
+pub use cotter_codec_derive::Codec;
+
+/// The error type for encoding and decoding wire values.
+pub type Error = capnp::Error;
+/// The result type for encoding and decoding wire values.
+pub type Result<T> = core::result::Result<T, Error>;
+
+/// Implementation plumbing used by generated code. Not a stable API.
+#[doc(hidden)]
+pub mod __private {
+	pub use crate::{
+		DecodeStruct, EncodeStruct, Field, PointerValue, VecElement, fingerprint, union_layout,
+	};
+	pub use capnp;
+}
 
 /// Structural fingerprints for wire types and interfaces.
 ///
@@ -212,7 +225,6 @@ use std::{
 };
 
 use capnp::{
-	Result,
 	message::Reader,
 	private::layout::{PointerBuilder, PointerReader, StructBuilder, StructReader, StructSize},
 	serialize::OwnedSegments,
@@ -266,6 +278,7 @@ impl Handles for NoHandles {
 /// A struct builder plus the capability context its fields may need.
 ///
 /// Dereferences to the capnp builder, so field code that only touches ordinary values is unchanged.
+#[doc(hidden)]
 pub struct EncodeStruct<'a> {
 	inner: StructBuilder<'a>,
 	handles: &'a dyn Handles,
@@ -307,6 +320,7 @@ impl<'a> DerefMut for EncodeStruct<'a> {
 }
 
 /// A struct reader plus the capability context its fields may need.
+#[doc(hidden)]
 pub struct DecodeStruct<'a> {
 	inner: StructReader<'a>,
 	handles: &'a dyn Handles,
@@ -475,7 +489,8 @@ impl Top {
 	}
 }
 
-/// A type that can occupy one field of a capnp struct.
+/// A type that can occupy one field of a wire struct.
+#[doc(hidden)]
 pub trait Field: Sized + 'static {
 	/// The field's wire layout: data, pointer, or the inline union an `Option<scalar>` needs.
 	#[doc(hidden)]
@@ -495,6 +510,7 @@ pub trait Field: Sized + 'static {
 
 /// A field type that is always represented by a pointer, which is what makes `Option<T>` mean
 /// "null is `None`" rather than needing a discriminant.
+#[doc(hidden)]
 pub trait PointerValue: Field {}
 
 /// A type that can be the element of a `Vec<T>` field.
@@ -505,6 +521,7 @@ pub trait PointerValue: Field {}
 ///
 /// `Vec<T>` itself is an element type, so lists nest to any depth: `Vec<Vec<T>>` is a pointer list
 /// whose elements are the inner lists (or `Data`, for `Vec<Vec<u8>>`).
+#[doc(hidden)]
 pub trait VecElement: Sized + 'static {
 	/// Whether `Vec<Self>` is encoded as `Data` rather than a list of `Self`.
 	#[doc(hidden)]
@@ -648,18 +665,25 @@ impl<T: Field> Field for Option<T> {
 	}
 }
 
-/// A type that can be the root of a capnp message.
+/// A type that can be the root of a wire message.
+///
+/// Implemented by `#[derive(Codec)]`; the hidden items are generated plumbing.
 pub trait Codec: Sized + Send + 'static {
+	#[doc(hidden)]
 	const STRUCT_SIZE: StructSize;
 
 	/// The generated builder type, so a message root can be initialized without naming it.
+	#[doc(hidden)]
 	type Init<'a>: FromPointerBuilder<'a> + Into<StructBuilder<'a>>;
 
 	/// Writes over the target struct. Like `capnpc`, this does not canonicalize the message:
 	/// inactive union members and padding keep whatever bytes the builder already held.
+	#[doc(hidden)]
 	fn encode_into(&self, builder: &mut EncodeStruct<'_>) -> Result<()>;
+	#[doc(hidden)]
 	fn decode_from(reader: DecodeStruct<'_>) -> Result<Self>;
 
+	#[doc(hidden)]
 	fn decode_root(reader: &Reader<OwnedSegments>, handles: &dyn Handles) -> Result<Self>;
 
 	/// Mixes this struct's structural wire shape into a fingerprint walk.
@@ -667,14 +691,14 @@ pub trait Codec: Sized + Send + 'static {
 	fn fingerprint(state: &mut fingerprint::Fingerprinter);
 }
 
-/// Encodes a value as one capnp message.
+/// Encodes a value as one wire message.
 ///
 /// Capabilities are rejected; use [`to_bytes_with`] when the message can carry them.
 pub fn to_bytes<T: Codec>(value: &T) -> Result<Vec<u8>> {
 	to_bytes_with(value, &NoHandles)
 }
 
-/// Encodes a value as one capnp message, resolving capabilities through `handles`.
+/// Encodes a value as one wire message, resolving capabilities through `handles`.
 ///
 /// The encode is a scope: [`Handles::begin_encode`] runs first, and a failure or panic calls
 /// [`Handles::rollback_encode`] so granted references are withdrawn.
@@ -727,14 +751,14 @@ fn encode_message<T: Codec>(value: &T, handles: &dyn Handles) -> Result<Vec<u8>>
 	Ok(bytes)
 }
 
-/// Decodes a value from one capnp message.
+/// Decodes a value from one wire message.
 ///
 /// Capabilities are rejected; use [`from_bytes_with`] when the message can carry them.
 pub fn from_bytes<T: Codec>(bytes: &[u8]) -> Result<T> {
 	from_bytes_with(bytes, &NoHandles)
 }
 
-/// Decodes a value from one capnp message, resolving capabilities through `handles`.
+/// Decodes a value from one wire message, resolving capabilities through `handles`.
 pub fn from_bytes_with<T: Codec>(bytes: &[u8], handles: &dyn Handles) -> Result<T> {
 	let mut slice = bytes;
 	let reader = capnp::serialize::read_message(&mut slice, Default::default())?;

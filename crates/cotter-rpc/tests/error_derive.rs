@@ -1,6 +1,6 @@
 //! The `Error` derive: application payloads round-trip and protocol faults stay separate.
 
-use cotter_codec::Capnp;
+use cotter_codec::Codec;
 use cotter_rpc::{Error, Fault, FaultKind, decode_error, encode_error};
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -102,7 +102,7 @@ fn single_application_variants_round_trip() {
 	);
 }
 
-#[derive(Capnp, Debug, PartialEq)]
+#[derive(Codec, Debug, PartialEq)]
 struct NotClone {
 	value: u32,
 }

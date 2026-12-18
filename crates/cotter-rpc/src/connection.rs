@@ -22,7 +22,7 @@ use std::{
 
 use futures_util::FutureExt;
 
-use cotter_codec::{Handles, capnp, from_bytes, to_bytes};
+use cotter_codec::{Error as CodecError, Handles, Result as CodecResult, from_bytes, to_bytes};
 
 use tokio::{
 	io::{AsyncRead, AsyncWrite, ReadHalf, WriteHalf, split},
@@ -952,15 +952,15 @@ impl Endpoint {
 }
 
 impl Handles for Endpoint {
-	fn put(&self, value: &(dyn Any + Send + Sync)) -> capnp::Result<u64> {
+	fn put(&self, value: &(dyn Any + Send + Sync)) -> CodecResult<u64> {
 		let Some(capability) = value.downcast_ref::<CapInner>() else {
-			return Err(capnp::Error::failed("expected a capability".to_owned()));
+			return Err(CodecError::failed("expected a capability".to_owned()));
 		};
 		let handle = match capability {
 			CapInner::Local(object) => self.export(object),
 			CapInner::Remote(_) => {
 				self.refuse();
-				return Err(capnp::Error::failed(
+				return Err(CodecError::failed(
 					"a capability received from the peer cannot be sent back".to_owned(),
 				));
 			}
@@ -973,12 +973,12 @@ impl Handles for Endpoint {
 		Ok(handle)
 	}
 
-	fn take(&self, handle: u64, expect: TypeId) -> capnp::Result<Box<dyn Any + Send + Sync>> {
+	fn take(&self, handle: u64, expect: TypeId) -> CodecResult<Box<dyn Any + Send + Sync>> {
 		if expect != TypeId::of::<CapInner>() {
-			return Err(capnp::Error::failed("capability handle has the wrong type".to_owned()));
+			return Err(CodecError::failed("capability handle has the wrong type".to_owned()));
 		}
 		let Some(me) = self.me.get().and_then(Weak::upgrade) else {
-			return Err(capnp::Error::failed("the connection closed".to_owned()));
+			return Err(CodecError::failed("the connection closed".to_owned()));
 		};
 		let release = ImportRelease {
 			endpoint: me.clone(),
@@ -1470,7 +1470,7 @@ impl Drop for ClientConnection {
 ///
 /// A reader or writer failure aborts in-flight dispatch tasks. A handler may be cancelled after
 /// side effects. A `Cancel` for a Call queued behind the in-flight semaphore is read only after a
-/// permit frees, so the handler may start briefly before cancellation is observed. `#[detached]`
+/// permit frees, so the handler may start briefly before cancellation is observed. `#[cotter(detached)]`
 /// handlers ignore cancellation entirely. A Call that reuses an in-flight request id is a
 /// protocol error: the server sends `Reject` and closes without answering it, aborting in-flight
 /// calls. A clean half-close drains in-flight handlers so the peer can still receive responses.

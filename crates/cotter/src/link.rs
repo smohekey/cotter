@@ -11,8 +11,8 @@ use std::{
 };
 
 use cotter_rpc::{
-	BoxFuture, CallReply, Caller, ClientConnection, Encoder, Fault, FaultKind, Handles, RawStream,
-	StreamDecoder, capnp,
+	BoxFuture, CallReply, Caller, ClientConnection, CodecError, CodecResult, Encoder, Fault,
+	FaultKind, Handles, RawStream, StreamDecoder,
 };
 use cotter_transport::Address;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -348,17 +348,17 @@ impl<A: ApplicationRpc> Caller for LazyLink<A> {
 }
 
 impl<A: ApplicationRpc> Handles for LazyLink<A> {
-	fn put(&self, value: &(dyn Any + Send + Sync)) -> capnp::Result<u64> {
+	fn put(&self, value: &(dyn Any + Send + Sync)) -> CodecResult<u64> {
 		match self.connection_for_handles() {
 			Some(connection) => connection.handles().put(value),
-			None => Err(capnp::Error::failed("the connection is not established".to_owned())),
+			None => Err(CodecError::failed("the connection is not established".to_owned())),
 		}
 	}
 
-	fn take(&self, handle: u64, expect: TypeId) -> capnp::Result<Box<dyn Any + Send + Sync>> {
+	fn take(&self, handle: u64, expect: TypeId) -> CodecResult<Box<dyn Any + Send + Sync>> {
 		match self.connection_for_handles() {
 			Some(connection) => connection.handles().take(handle, expect),
-			None => Err(capnp::Error::failed("the connection is not established".to_owned())),
+			None => Err(CodecError::failed("the connection is not established".to_owned())),
 		}
 	}
 

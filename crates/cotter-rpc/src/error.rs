@@ -2,10 +2,10 @@
 
 use std::{error::Error as StdError, fmt};
 
-use cotter_codec::{Capnp, from_bytes, to_bytes};
+use cotter_codec::{Codec, from_bytes, to_bytes};
 
 /// What went wrong, at the protocol level.
-#[derive(Capnp, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Codec, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FaultKind {
 	Cancelled,
 	Disconnected,
@@ -36,7 +36,7 @@ pub struct IncompatibleDaemon {
 	pub hint: String,
 }
 
-#[derive(Capnp, Clone, Debug, PartialEq, Eq)]
+#[derive(Codec, Clone, Debug, PartialEq, Eq)]
 struct IncompatibleDaemonPayload {
 	reason: String,
 	running: bool,
@@ -47,7 +47,7 @@ struct IncompatibleDaemonPayload {
 ///
 /// Framework failures use a non-`Application` kind. An application error is encoded by
 /// [`Error::encode`] into [`FaultKind::Application`] with its own payload in `app`.
-#[derive(Capnp, Clone, PartialEq, Eq, Debug)]
+#[derive(Codec, Clone, PartialEq, Eq, Debug)]
 pub struct Fault {
 	pub kind: FaultKind,
 	pub message: String,
@@ -307,10 +307,7 @@ pub fn decode_error<E: Error>(fault: Fault) -> E {
 /// Classifies a failed message encode.
 ///
 /// A capability the connection cannot forward gets its own kind; any other failure is internal.
-pub fn encode_fault(
-	handles: &dyn cotter_codec::Handles,
-	error: cotter_codec::capnp::Error,
-) -> Fault {
+pub fn encode_fault(handles: &dyn cotter_codec::Handles, error: cotter_codec::Error) -> Fault {
 	if handles.take_refusal() {
 		Fault::re_export_unsupported(error.to_string())
 	} else {

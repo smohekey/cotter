@@ -1,14 +1,14 @@
 //! The codec's own round-trip tests. Wire compatibility with `capnpc` lives in `round_trip.rs`.
 
-use cotter_codec::{Capnp, from_bytes, to_bytes};
+use cotter_codec::{Codec, from_bytes, to_bytes};
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Nested {
 	x: u32,
 	y: String,
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Message {
 	flag: bool,
 	count: u64,
@@ -20,14 +20,14 @@ struct Message {
 	names: Vec<String>,
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum Color {
 	Red,
 	Green,
 	Blue,
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Palette {
 	primary: Color,
 	others: Vec<Color>,
@@ -65,7 +65,7 @@ fn a_struct_round_trips() {
 
 #[test]
 fn a_present_option_is_distinct_from_null() {
-	#[derive(Capnp, PartialEq, Debug)]
+	#[derive(Codec, PartialEq, Debug)]
 	struct Holder {
 		text: Option<String>,
 	}
@@ -87,7 +87,7 @@ fn a_present_option_is_distinct_from_null() {
 	assert_eq!(decoded.text, None);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Blobs {
 	blob: Vec<u8>,
 	optional: Option<Vec<u8>>,
@@ -117,7 +117,7 @@ fn unit_enums_are_data_fields_and_list_elements() {
 
 #[test]
 fn ordinals_control_layout_not_declaration_order() {
-	#[derive(Capnp, PartialEq, Debug)]
+	#[derive(Codec, PartialEq, Debug)]
 	struct Ordered {
 		#[cotter(ordinal = 0)]
 		first: u8,
@@ -134,7 +134,7 @@ fn ordinals_control_layout_not_declaration_order() {
 	assert_eq!(decoded, value);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct OptionalScalars {
 	small: Option<u32>,
 	wide: Option<u64>,
@@ -163,7 +163,7 @@ fn optional_scalars_round_trip() {
 
 type OptionalCount = Option<u32>;
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct AliasedOptional {
 	value: OptionalCount,
 }
@@ -181,7 +181,7 @@ fn optional_scalars_behind_an_alias_round_trip() {
 	}
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct NestedLists {
 	matrix: Vec<Vec<u32>>,
 	rows: Vec<Vec<String>>,
@@ -218,14 +218,14 @@ fn nested_lists_round_trip() {
 	assert_eq!(decoded, value);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct DeepLists {
 	cube: Vec<Vec<Vec<u16>>>,
 }
 
 #[test]
 fn nested_lists_keep_empty_inners_and_depth_distinct() {
-	#[derive(Capnp, PartialEq, Debug)]
+	#[derive(Codec, PartialEq, Debug)]
 	struct Square {
 		cells: Vec<Vec<u32>>,
 	}
@@ -273,7 +273,7 @@ fn nested_lists_keep_empty_inners_and_depth_distinct() {
 	assert_eq!(from_bytes::<NestedLists>(&none_bytes).expect("decode"), none);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Empty {}
 
 #[test]

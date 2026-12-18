@@ -1,6 +1,6 @@
 [package]
 name = "cotter-example-events"
-description = "Streaming example: server-to-client events over cotter's #[stream] RPC methods"
+description = "Streaming example: server-to-client events over cotter's #[cotter(stream)] RPC methods"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

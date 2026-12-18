@@ -1,12 +1,12 @@
-use cotter_codec::Capnp;
+use cotter_codec::Codec;
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum Inner {
 	A,
 	B(u8),
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum Outer {
 	Empty,
 	Value { inner: Inner },
