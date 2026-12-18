@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0-alpha.5](https://github.com/smohekey/cotter/compare/cotter-derive-v0.2.0-alpha.4...cotter-derive-v0.2.0-alpha.5) - 2026-12-18
+
+### Other
+
+- [**breaking**] rename Capnp derive to Codec and normalize RPC attributes ([#17](https://github.com/smohekey/cotter/pull/17))
+
 ## [0.2.0-alpha.4](https://github.com/smohekey/cotter/compare/cotter-derive-v0.2.0-alpha.3...cotter-derive-v0.2.0-alpha.4) - 2026-12-16
 
 ### Added
