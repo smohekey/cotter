@@ -34,7 +34,7 @@ breaking release; the old runtime crates are removed.
 | `Server::exit_when_empty` / `idle_timeout` | Tracked `StartContext::spawn` work keeps the daemon alive; application-owned sweep in `counter`; opt-in `Limits::idle` / `ApplicationConfig::idle_timeout` |
 | `Sessions::exclusive` / session registry / takeover | Application-owned id map + capability per session with generation guards (see `examples/counter`) |
 | `capnp::Error` in handlers | `cotter::rpc::Fault` or your own `#[derive(cotter::rpc::Error)]` enum with one `#[cotter(protocol)] Protocol(Fault)` variant |
-| `cotter::capnp` / `cotter::capnp_rpc` re-exports | `cotter::rpc::{Handles, Object, Cap, Proxy, Fault, ...}`; `cotter::capnp` re-exports the layout crate if needed |
+| `cotter::capnp` / `cotter::capnp_rpc` re-exports | `cotter::rpc::{Handles, Object, Cap, Proxy, Fault, ...}`; the layout crate is hidden plumbing under `cotter::rpc::__private::capnp` if needed |
 
 ## Capabilities and sessions
 

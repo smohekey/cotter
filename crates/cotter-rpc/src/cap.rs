@@ -3,7 +3,8 @@
 use std::{any::TypeId, fmt, marker::PhantomData, sync::Arc};
 
 use cotter_codec::{
-	DecodeStruct, EncodeStruct, Field, Handles, VecElement, capnp,
+	__private::capnp,
+	DecodeStruct, EncodeStruct, Field, Handles, VecElement,
 	fingerprint::{Fingerprinter, TAG_INTERFACE},
 	union_layout::{FieldPlacement, Spec},
 };
@@ -142,18 +143,18 @@ impl<T: CapInterface + 'static> Field for Cap<T> {
 		&self,
 		builder: &mut EncodeStruct<'_>,
 		placement: &FieldPlacement,
-	) -> capnp::Result<()> {
+	) -> cotter_codec::Result<()> {
 		let handle = builder.handles().put(&self.inner)?;
 		builder.set_data_field::<u64>(placement.as_offset()? as usize, handle);
 		Ok(())
 	}
 
-	fn decode(reader: &DecodeStruct<'_>, placement: &FieldPlacement) -> capnp::Result<Self> {
+	fn decode(reader: &DecodeStruct<'_>, placement: &FieldPlacement) -> cotter_codec::Result<Self> {
 		let raw = reader.get_data_field::<u64>(placement.as_offset()? as usize);
 		let value = reader.handles().take(raw, TypeId::of::<CapInner>())?;
-		let inner = value
-			.downcast::<CapInner>()
-			.map_err(|_| capnp::Error::failed("capability handle has the wrong type".to_owned()))?;
+		let inner = value.downcast::<CapInner>().map_err(|_| {
+			cotter_codec::Error::failed("capability handle has the wrong type".to_owned())
+		})?;
 		Ok(Self::from_inner(*inner))
 	}
 
@@ -168,7 +169,7 @@ impl<T: CapInterface + 'static> VecElement for Cap<T> {
 		values: &[Self],
 		pointer: capnp::private::layout::PointerBuilder<'_>,
 		handles: &dyn Handles,
-	) -> capnp::Result<()> {
+	) -> cotter_codec::Result<()> {
 		let mut list: capnp::primitive_list::Builder<'_, u64> =
 			capnp::traits::FromPointerBuilder::init_pointer(pointer, values.len() as u32);
 		for (index, value) in values.iter().enumerate() {
@@ -180,16 +181,16 @@ impl<T: CapInterface + 'static> VecElement for Cap<T> {
 	fn decode_vec(
 		pointer: &capnp::private::layout::PointerReader<'_>,
 		handles: &dyn Handles,
-	) -> capnp::Result<Vec<Self>> {
+	) -> cotter_codec::Result<Vec<Self>> {
 		let list: capnp::primitive_list::Reader<'_, u64> =
 			capnp::traits::FromPointerReader::get_from_pointer(pointer, None)?;
 		let mut values = Vec::with_capacity(list.len() as usize);
 		for index in 0..list.len() {
 			let raw = list.get(index);
 			let value = handles.take(raw, TypeId::of::<CapInner>())?;
-			let inner = value
-				.downcast::<CapInner>()
-				.map_err(|_| capnp::Error::failed("capability handle has the wrong type".to_owned()))?;
+			let inner = value.downcast::<CapInner>().map_err(|_| {
+				cotter_codec::Error::failed("capability handle has the wrong type".to_owned())
+			})?;
 			values.push(Self::from_inner(*inner));
 		}
 		Ok(values)

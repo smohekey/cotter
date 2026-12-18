@@ -1,6 +1,6 @@
-use cotter_codec::Capnp;
+use cotter_codec::Codec;
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum Payload {
 	Empty,
 	Text(Option<Option<String>>),

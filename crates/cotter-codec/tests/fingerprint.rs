@@ -3,7 +3,7 @@
 use std::any::TypeId;
 
 use cotter_codec::{
-	Capnp, Codec, Field,
+	Codec, Field,
 	fingerprint::{self, Fingerprinter},
 	union_layout::UnionField,
 };
@@ -20,13 +20,13 @@ fn union<T: UnionField>() -> u64 {
 	fingerprint::union::<T>()
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct Pair {
 	a: u32,
 	b: String,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct Renamed {
 	left: u32,
 	right: String,
@@ -34,13 +34,13 @@ struct Renamed {
 
 type Alias = Pair;
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct Wider {
 	a: u64,
 	b: String,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct Pinned {
 	#[cotter(ordinal = 1)]
 	a: u32,
@@ -48,71 +48,71 @@ struct Pinned {
 	b: String,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum Small {
 	One,
 	Two,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum SameShape {
 	Alpha,
 	Beta,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum Many {
 	One,
 	Two,
 	Three,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct OptionalPair {
 	a: Option<u32>,
 	b: Option<String>,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum Message {
 	Empty,
 	Text(String),
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum OtherMessage {
 	Empty,
 	Text(u64),
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct Tree {
 	value: u32,
 	children: Vec<Tree>,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct NestedTree {
 	value: u32,
 	children: Vec<Vec<NestedTree>>,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct SmallLeaf {
 	value: u32,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct WideLeaf {
 	value: u64,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct BoxedSmall {
 	leaf: Box<SmallLeaf>,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct BoxedWide {
 	leaf: Box<WideLeaf>,
 }
@@ -185,25 +185,25 @@ fn back_references_are_deterministic() {
 	assert_eq!(walk(), walk());
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum RenamedMessage {
 	Empty,
 	Text(String),
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum NestedMessage {
 	Empty,
 	Value(#[cotter(union)] Message),
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum NestedOtherMessage {
 	Empty,
 	Value(#[cotter(union)] OtherMessage),
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum RenamedNestedMessage {
 	Empty,
 	Value(#[cotter(union)] RenamedMessage),

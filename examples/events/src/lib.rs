@@ -1,16 +1,16 @@
 //! The `events` example: a typed server-to-client stream.
 //!
-//! One `#[stream]` method emits a reliable stream of events and ends cleanly; a second emits the
+//! One `#[cotter(stream)]` method emits a reliable stream of events and ends cleanly; a second emits the
 //! same events and ends with a terminal application error. The first also returns a startup error
 //! when asked for zero events.
 
-use cotter::rpc::{Capnp, Fault, Stream, StreamMode, rpc};
+use cotter::rpc::{Codec, Fault, Stream, StreamMode, rpc};
 use cotter::{ApplicationLifecycle, StartContext};
 
 /// Optional endpoint override used to isolate the example's e2e tests.
 pub const ADDRESS_ENV: &str = "COTTER_EVENTS_ADDRESS";
 
-#[derive(Capnp, Clone, Debug, PartialEq, Eq)]
+#[derive(Codec, Clone, Debug, PartialEq, Eq)]
 pub struct Event {
 	pub seq: u32,
 	pub message: String,
@@ -27,11 +27,11 @@ pub enum EventsError {
 #[rpc]
 pub trait Events {
 	/// Stream `count` events, then end cleanly. `count == 0` fails before opening a stream.
-	#[stream]
+	#[cotter(stream)]
 	async fn watch(&self, count: u32) -> Result<Stream<Event, EventsError>, EventsError>;
 
 	/// Stream `count` events, then end with a terminal application error.
-	#[stream]
+	#[cotter(stream)]
 	async fn fail(&self, count: u32) -> Result<Stream<Event, EventsError>, EventsError>;
 }
 

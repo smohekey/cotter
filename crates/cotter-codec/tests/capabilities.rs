@@ -9,7 +9,7 @@ use std::{
 };
 
 use cotter_codec::{
-	Capnp, DecodeStruct, EncodeStruct, Field, Handles,
+	Codec, DecodeStruct, EncodeStruct, Field, Handles,
 	fingerprint::{Fingerprinter, TAG_U64},
 	from_bytes_with, to_bytes, to_bytes_with,
 	union_layout::{FieldPlacement, Spec},
@@ -49,7 +49,7 @@ impl Field for Handle {
 impl cotter_codec::VecElement for Handle {
 	fn encode_vec(
 		values: &[Self],
-		pointer: cotter_codec::capnp::private::layout::PointerBuilder<'_>,
+		pointer: cotter_codec::__private::capnp::private::layout::PointerBuilder<'_>,
 		handles: &dyn Handles,
 	) -> capnp::Result<()> {
 		let mut list: capnp::primitive_list::Builder<'_, u64> =
@@ -61,7 +61,7 @@ impl cotter_codec::VecElement for Handle {
 	}
 
 	fn decode_vec(
-		pointer: &cotter_codec::capnp::private::layout::PointerReader<'_>,
+		pointer: &cotter_codec::__private::capnp::private::layout::PointerReader<'_>,
 		handles: &dyn Handles,
 	) -> capnp::Result<Vec<Self>> {
 		let list: capnp::primitive_list::Reader<'_, u64> =
@@ -103,19 +103,19 @@ impl Field for Fails {
 	fn fingerprint(_state: &mut Fingerprinter) {}
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct Broken {
 	handle: Handle,
 	fails: Fails,
 }
 
-#[derive(Capnp, Clone, Copy, Debug, PartialEq)]
+#[derive(Codec, Clone, Copy, Debug, PartialEq)]
 struct Inner {
 	handle: Handle,
 	value: u32,
 }
 
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 struct Outer {
 	handle: Handle,
 	inner: Inner,

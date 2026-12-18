@@ -9,10 +9,10 @@
 //! length-prefixed capnp envelopes: a `Hello`/`Welcome` handshake negotiates the root interface
 //! fingerprint, the server exports the root object as handle 1, and a request table resolves
 //! `Call`/`Return`. A dropped call sends `Cancel`; non-detached handlers are cancelled and
-//! `#[detached]` handlers continue, discarding their result. Capabilities cross the wire as `u64`
+//! `#[cotter(detached)]` handlers continue, discarding their result. Capabilities cross the wire as `u64`
 //! handles in ordinary fields: a result can carry a [`Cap`], which the peer calls through the same
 //! connection and releases when it drops. Both ends can also return typed streams from methods
-//! marked `#[stream]`: a stream method has shape `Result<Stream<T, E>, E>`, and the service builds
+//! marked `#[cotter(stream)]`: a stream method has shape `Result<Stream<T, E>, E>`, and the service builds
 //! a local [`Stream`] with [`Stream::channel`] or [`Stream::spawn`]. Stream items, terminal errors,
 //! and receive-window credits travel as `StreamItem`, `StreamEnd`, and `StreamCredit` frames over
 //! the same duplex endpoint. Dropping a client stream cancels its producer; connection loss fails
@@ -22,7 +22,9 @@
 //! protocol crate must depend on `cotter` or `cotter-rpc` as a normal dependency; if either
 //! appears only under `[dev-dependencies]`, it still wins resolution for the library target.
 
-pub use cotter_codec::{Capnp, Handles, NoHandles, capnp, fingerprint};
+pub use cotter_codec::{
+	Codec, Error as CodecError, Handles, NoHandles, Result as CodecResult, fingerprint,
+};
 pub use cotter_rpc_derive::{Error, rpc};
 
 mod cap;
@@ -61,4 +63,5 @@ pub mod __private {
 	};
 	pub use crate::wire::{decode_envelope, decode_fault};
 	pub use cotter_codec;
+	pub use cotter_codec::__private::capnp;
 }

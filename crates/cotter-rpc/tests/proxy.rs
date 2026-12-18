@@ -165,7 +165,7 @@ fn pinned_method_ordinals_are_preserved() {
 
 #[rpc]
 trait Detached {
-	#[detached]
+	#[cotter(detached)]
 	async fn wait(&self) -> Result<(), Fault>;
 }
 

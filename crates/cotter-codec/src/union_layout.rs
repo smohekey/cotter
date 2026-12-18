@@ -11,7 +11,7 @@
 //! `MAX_UNION_CONTEXT_NODES` union nodes. Exceeding any limit or the nesting depth is a
 //! compile-time error rather than a silently different layout.
 
-use capnp::Result;
+use crate::Result;
 use capnp::private::layout::StructSize;
 
 use crate::{DecodeStruct, EncodeStruct, Holes, Top};

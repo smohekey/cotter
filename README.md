@@ -100,7 +100,7 @@ client can call it through the same connection:
   reference sends a best-effort `Release`, and the server drops the object.
 - A capability received from the peer can be called, but encoding it back is refused with
   `ReExportUnsupported`; there is no promise pipelining in this version.
-- Dropping a call cancels its handler unless the method is marked `#[detached]`.
+- Dropping a call cancels its handler unless the method is marked `#[cotter(detached)]`.
 
 Applications that want sessions implement them on top of capabilities: an id map, attachment
 objects with generation guards, an application-defined takeover policy, a sweep, and a
@@ -157,12 +157,12 @@ implementations.
 
 ## Streams
 
-Methods marked `#[stream]` return a typed stream that runs over the same connection:
+Methods marked `#[cotter(stream)]` return a typed stream that runs over the same connection:
 
 ```rust
-use cotter::rpc::{Capnp, Fault, Error, Stream, StreamMode, rpc};
+use cotter::rpc::{Codec, Fault, Error, Stream, StreamMode, rpc};
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct Event {
     seq: u32,
     message: String,
@@ -177,7 +177,7 @@ enum EventsError {
 
 #[rpc]
 trait Events {
-    #[stream]
+    #[cotter(stream)]
     async fn watch(&self, count: u32) -> Result<Stream<Event, EventsError>, EventsError>;
 }
 ```
@@ -233,9 +233,9 @@ platform `cfg`s.
 | `cotter` | `crates/cotter` | Facade: `Application`, lifecycle, lazy link, daemon spawn/entry, `block_on`, transport re-exports, RPC re-exports. |
 | `cotter-derive` | `crates/cotter-derive` | `#[cotter::application(rpc = crate::Root)]` bridge. |
 | `cotter-rpc` | `crates/cotter-rpc` | Wire envelope, handshake, framing, capability tables, stream runtime, `Limits`, proxies and dispatch, error boundary. |
-| `cotter-rpc-derive` | `crates/cotter-rpc-derive` | `#[rpc]` trait rewrite, `#[stream]` methods, clients, dispatch parts, fingerprints, `#[derive(Error)]`. |
+| `cotter-rpc-derive` | `crates/cotter-rpc-derive` | `#[rpc]` trait rewrite, `#[cotter(stream)]` methods, clients, dispatch parts, fingerprints, `#[derive(Error)]`. |
 | `cotter-codec` | `crates/cotter-codec` | Cap'n Proto layout and encoding for plain Rust types, fingerprints, capability encode/decode context. |
-| `cotter-codec-derive` | `crates/cotter-codec-derive` | `#[derive(Capnp)]`. |
+| `cotter-codec-derive` | `crates/cotter-codec-derive` | `#[derive(Codec)]`. |
 | `cotter-transport` | `crates/cotter-transport` | `Address`, and the runtime-neutral `Listener`/`Connector` traits over `futures::io`. |
 | `cotter-transport-unix` | `crates/cotter-transport-unix` | Unix domain sockets: bind under a `.lock` file, dial, default address, `0600`. |
 | `cotter-transport-named-pipe` | `crates/cotter-transport-named-pipe` | Windows named pipes: name claimed on first accept, one instance per client. |
@@ -251,7 +251,7 @@ The examples are the end-to-end applications:
 - `examples/greet/` — the minimal one-shot application: one root trait, `Application::new()`,
   `Deref`, `block_on`, and no daemon left behind. Run it with
   `cargo run -p cotter-example-greet -- cotter`.
-- `examples/events/` — a minimal `#[stream]` application: reliable server-to-client events, a
+- `examples/events/` — a minimal `#[cotter(stream)]` application: reliable server-to-client events, a
   startup error, and a terminal stream error. Try:
   `cargo run -p cotter-example-events -- watch 3`,
   `cargo run -p cotter-example-events -- watch 0`, or
@@ -287,7 +287,7 @@ needed to build the workspace.
 - **Bidirectional, no re-export or promise pipelining.** Both ends dispatch inbound calls and can
   pass callbacks; a capability received from the peer cannot be encoded back
   (`ReExportUnsupported`). Client methods are async and return owned values.
-- **Streams are first-class.** `#[stream]` methods return `Result<Stream<T, E>, E>`; items and
+- **Streams are first-class.** `#[cotter(stream)]` methods return `Result<Stream<T, E>, E>`; items and
   terminal errors travel as dedicated stream frames with a producer-selected credit window or
   lossy/coalescing policy. A stream is tied to its connection: cancellation, shutdown, and
   disconnect have explicit outcomes, with no replay or reconnect magic.

@@ -7,7 +7,7 @@
 
 use std::io;
 
-use cotter_codec::{Capnp, from_bytes, to_bytes};
+use cotter_codec::{Codec, from_bytes, to_bytes};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Eight bytes that begin every connection.
@@ -19,25 +19,25 @@ pub const FLAGS: u16 = 0;
 /// The default maximum size of one encoded frame, also used by [`crate::Limits`].
 pub const MAX_FRAME: usize = 16 * 1024 * 1024;
 
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 pub struct Hello {
 	pub envelope_version: u16,
 	pub application: u64,
 }
 
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 pub struct Welcome {
 	pub application: u64,
 	pub root: u64,
 }
 
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 pub struct Reject {
 	pub reason: String,
 	pub running: bool,
 }
 
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 pub struct Call {
 	pub request: u64,
 	pub target: u64,
@@ -47,46 +47,46 @@ pub struct Call {
 }
 
 /// The descriptor a streaming method returns on its initial `Return`.
-#[derive(Capnp, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Codec, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamStart {
 	pub window: u32,
 }
 
 /// One streamed item. `item` is an encoded value of the stream's item type.
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 pub struct StreamItem {
 	pub request: u64,
 	pub item: Vec<u8>,
 }
 
 /// Ends a stream. `fault` is `Some` for a terminal error and `None` for a clean end.
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 pub struct StreamEnd {
 	pub request: u64,
 	pub fault: Option<super::Fault>,
 }
 
 /// Replenishes a stream's receive window.
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 pub struct StreamCredit {
 	pub request: u64,
 	pub credits: u32,
 }
 
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 pub struct Return {
 	pub request: u64,
 	#[cotter(union)]
 	pub outcome: Outcome,
 }
 
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 pub enum Outcome {
 	Ok(Vec<u8>),
 	Err(super::Fault),
 }
 
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 pub enum Frame {
 	Hello(Hello),
 	Welcome(Welcome),
@@ -102,7 +102,7 @@ pub enum Frame {
 }
 
 /// The one capnp message in a frame.
-#[derive(Capnp, Clone, Debug, PartialEq)]
+#[derive(Codec, Clone, Debug, PartialEq)]
 pub struct Envelope {
 	#[cotter(union)]
 	pub frame: Frame,
@@ -129,9 +129,9 @@ pub enum WireError {
 	#[error("frame write timed out")]
 	TimedOut,
 	#[error("frame encode failed: {0}")]
-	Encode(crate::capnp::Error),
+	Encode(cotter_codec::Error),
 	#[error("frame decode failed: {0}")]
-	Decode(crate::capnp::Error),
+	Decode(cotter_codec::Error),
 }
 
 impl WireError {

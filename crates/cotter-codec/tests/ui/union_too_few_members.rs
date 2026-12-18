@@ -1,11 +1,11 @@
-use cotter_codec::Capnp;
+use cotter_codec::Codec;
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum One {
 	Only,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct Holder {
 	#[cotter(union)]
 	flag: One,

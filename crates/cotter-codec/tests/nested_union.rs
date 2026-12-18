@@ -4,9 +4,9 @@
 mod nested_union_capnp;
 
 use capnp::traits::HasStructSize;
-use cotter_codec::{Capnp, Codec, from_bytes, to_bytes};
+use cotter_codec::{Codec, from_bytes, to_bytes};
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum ItemKind {
 	Thinking,
 	Reply,
@@ -16,7 +16,7 @@ enum ItemKind {
 	},
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum EventKind {
 	Text {
 		id: u64,
@@ -33,7 +33,7 @@ enum EventKind {
 	},
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Event {
 	before: u16,
 	#[cotter(union)]
@@ -137,7 +137,7 @@ fn event_nested_union_matches_capnpc() {
 	}
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum Inner {
 	A(u16),
 	B {
@@ -146,13 +146,13 @@ enum Inner {
 	},
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum Outer {
 	Nested(#[cotter(union)] Inner),
 	Other(u64),
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Direct {
 	#[cotter(union)]
 	value: Outer,
@@ -216,7 +216,7 @@ fn direct_tuple_variant_nested_union_matches_capnpc() {
 
 type MaybeU32 = Option<u32>;
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum MaybeVariant {
 	Named {
 		always: u16,
@@ -226,7 +226,7 @@ enum MaybeVariant {
 	Other(u64),
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Options {
 	#[cotter(union)]
 	value: MaybeVariant,
@@ -302,7 +302,7 @@ fn scalar_options_inside_variants_match_capnpc() {
 	}
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum PinnedEventKind {
 	Text {
 		#[cotter(ordinal = 0)]
@@ -324,7 +324,7 @@ enum PinnedEventKind {
 	},
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct PinnedEvent {
 	#[cotter(ordinal = 0)]
 	before: u16,
@@ -366,7 +366,7 @@ fn pinned_nested_union_matches_capnpc() {
 	assert_eq!(from_bytes::<PinnedEvent>(&theirs).expect("decode"), value);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Events {
 	items: Vec<Event>,
 }
@@ -397,7 +397,7 @@ fn nested_union_structs_work_in_struct_lists() {
 	assert_eq!(from_bytes::<Events>(&bytes).expect("decode"), value);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum DeepInner {
 	A(u16),
 	B {
@@ -405,7 +405,7 @@ enum DeepInner {
 	},
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum DeepVariant {
 	Left {
 		#[cotter(union)]
@@ -414,7 +414,7 @@ enum DeepVariant {
 	Right(u64),
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Deep {
 	#[cotter(union)]
 	value: DeepVariant,

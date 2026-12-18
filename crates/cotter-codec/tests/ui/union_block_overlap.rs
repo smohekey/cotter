@@ -1,12 +1,12 @@
-use cotter_codec::Capnp;
+use cotter_codec::Codec;
 
-#[derive(Capnp)]
+#[derive(Codec)]
 enum Flag {
 	A,
 	B,
 }
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct Overlap {
 	#[cotter(ordinal = 0)]
 	before: u8,

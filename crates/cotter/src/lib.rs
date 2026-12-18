@@ -89,7 +89,7 @@
 //!   reference sends a best-effort `Release`, and the server drops the object.
 //! - A capability received from the peer can be called, but encoding it back is refused with
 //!   `ReExportUnsupported`; there is no promise pipelining in this version.
-//! - Dropping a call cancels its handler unless the method is marked `#[detached]`.
+//! - Dropping a call cancels its handler unless the method is marked `#[cotter(detached)]`.
 //!
 //! Applications that want sessions implement them on top of capabilities: an id map, attachment
 //! objects with generation guards, an application-defined takeover policy, a sweep, and a
@@ -143,7 +143,6 @@
 //! implementations.
 
 pub use cotter_derive::application;
-pub use cotter_rpc::capnp;
 pub use cotter_transport::{Address, AddressError, Connector, Listener, PipeName, UnixSocketPath};
 
 mod app;

@@ -2,7 +2,7 @@
 
 use std::{fmt, future::Future, pin::Pin, sync::Arc};
 
-use cotter_codec::{Field, Handles, NoHandles, capnp};
+use cotter_codec::{Field, Handles, NoHandles, Result as CodecResult};
 
 use crate::{Error, Fault, RawStream, Stream, StreamDecoder, decode_error};
 
@@ -13,7 +13,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 ///
 /// The connection invokes it after the in-flight permit and write slot are acquired, so a call
 /// abandoned before it is sent never grants capability references.
-pub type Encoder<'a> = Box<dyn FnOnce(&dyn Handles) -> capnp::Result<Vec<u8>> + Send + 'a>;
+pub type Encoder<'a> = Box<dyn FnOnce(&dyn Handles) -> CodecResult<Vec<u8>> + Send + 'a>;
 
 /// The raw reply bytes plus the capability context that produced them.
 ///

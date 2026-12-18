@@ -4,9 +4,9 @@
 mod union_capnp;
 
 use capnp::traits::HasStructSize;
-use cotter_codec::{Capnp, Codec, from_bytes, to_bytes};
+use cotter_codec::{Codec, from_bytes, to_bytes};
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum Kind {
 	None,
 	Count(u64),
@@ -17,7 +17,7 @@ enum Kind {
 	},
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Holder {
 	before: u16,
 	#[cotter(union)]
@@ -91,7 +91,7 @@ fn the_derived_union_matches_capnpc_for_every_variant() {
 	}
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Holders {
 	items: Vec<Holder>,
 }
@@ -105,7 +105,7 @@ fn union_structs_work_in_struct_lists() {
 	assert_eq!(from_bytes::<Holders>(&bytes).expect("decode"), value);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct PinnedHolder {
 	#[cotter(ordinal = 0)]
 	before: u16,
@@ -130,13 +130,13 @@ fn pinned_union_block_ordinals_are_accepted() {
 	assert_eq!(from_bytes::<PinnedHolder>(&ours).expect("decode"), value);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum Flag {
 	Off,
 	On,
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Switch {
 	#[cotter(union)]
 	flag: Flag,
@@ -153,21 +153,21 @@ fn a_unit_enum_can_be_a_union_field() {
 	assert_eq!(from_bytes::<Switch>(&bytes).expect("decode"), value);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum First {
 	None,
 	Value(u32),
 	Text(String),
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum Second {
 	None2,
 	Byte(u8),
 	Blob(Vec<u8>),
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct TwoUnions {
 	#[cotter(ordinal = 0)]
 	before: u16,
@@ -248,7 +248,7 @@ fn two_inline_unions_match_capnpc() {
 	}
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct AutoTwoUnions {
 	before: u16,
 	#[cotter(union)]
@@ -290,7 +290,7 @@ fn auto_union_block_ordinals_include_following_fields() {
 	}
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum ReorderedKind {
 	#[cotter(ordinal = 3)]
 	Pair {
@@ -305,7 +305,7 @@ enum ReorderedKind {
 	None,
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct ReorderedHolder {
 	before: u16,
 	#[cotter(union)]
@@ -368,7 +368,7 @@ fn explicit_variant_ordinals_match_capnpc() {
 	}
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum OrderedKind {
 	None,
 	Pair {
@@ -379,7 +379,7 @@ enum OrderedKind {
 	},
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct OrderedHolder {
 	before: u16,
 	#[cotter(union)]
@@ -433,7 +433,7 @@ fn named_variant_field_ordinals_match_capnpc() {
 	}
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Maybe {
 	before: u16,
 	maybe: Option<u32>,
@@ -458,7 +458,7 @@ fn capnpc_maybe_bytes(value: &Maybe) -> Vec<u8> {
 	bytes
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct PinnedMaybe {
 	#[cotter(ordinal = 0)]
 	before: u16,
@@ -544,13 +544,13 @@ fn none_clears_a_previous_scalar_option() {
 	);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum OptionalMember {
 	Empty,
 	Text(Option<String>),
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct MemberHolder {
 	#[cotter(union)]
 	payload: OptionalMember,

@@ -637,7 +637,7 @@ async fn dropping_a_call_cancels_the_handler() {
 
 #[rpc]
 trait Detached {
-	#[detached]
+	#[cotter(detached)]
 	async fn persist(&self) -> Result<(), Fault>;
 	async fn probe(&self) -> Result<(), Fault>;
 }

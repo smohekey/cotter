@@ -1,6 +1,6 @@
-use cotter_codec::Capnp;
+use cotter_codec::Codec;
 
-#[derive(Capnp)]
+#[derive(Codec)]
 struct Nested {
 	value: Option<Option<String>>,
 }

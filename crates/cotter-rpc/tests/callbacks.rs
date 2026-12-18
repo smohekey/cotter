@@ -19,7 +19,7 @@ use tokio::{
 trait Callback {
 	async fn double(&self, value: u32) -> Result<u32, Fault>;
 	async fn slow(&self) -> Result<(), Fault>;
-	#[detached]
+	#[cotter(detached)]
 	async fn persist(&self) -> Result<(), Fault>;
 	async fn produce(&self) -> Result<Cap<CallbackClient>, Fault>;
 }

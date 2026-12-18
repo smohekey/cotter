@@ -1,23 +1,23 @@
 //! Hidden codec helpers for the facade's internal daemon-control protocol.
 
-use cotter_codec::{Capnp, Handles, capnp, from_bytes_with, to_bytes_with};
+use cotter_codec::{Codec, Handles, from_bytes_with, to_bytes_with};
 
 /// Empty parameters and results for control methods.
-#[derive(Capnp)]
+#[derive(Codec)]
 pub struct ControlEmpty {}
 
 /// Result of a control status query.
-#[derive(Capnp)]
+#[derive(Codec)]
 pub struct ControlStatusResult {
 	pub status: u8,
 	pub instance: u64,
 }
 
-pub fn encode_control_empty(handles: &dyn Handles) -> capnp::Result<Vec<u8>> {
+pub fn encode_control_empty(handles: &dyn Handles) -> cotter_codec::Result<Vec<u8>> {
 	to_bytes_with(&ControlEmpty {}, handles)
 }
 
-pub fn decode_control_empty(bytes: &[u8], handles: &dyn Handles) -> capnp::Result<()> {
+pub fn decode_control_empty(bytes: &[u8], handles: &dyn Handles) -> cotter_codec::Result<()> {
 	let _: ControlEmpty = from_bytes_with(bytes, handles)?;
 	Ok(())
 }
@@ -26,7 +26,7 @@ pub fn encode_control_status(
 	status: u8,
 	instance: u64,
 	handles: &dyn Handles,
-) -> capnp::Result<Vec<u8>> {
+) -> cotter_codec::Result<Vec<u8>> {
 	to_bytes_with(
 		&ControlStatusResult {
 			status,
@@ -36,7 +36,10 @@ pub fn encode_control_status(
 	)
 }
 
-pub fn decode_control_status(bytes: &[u8], handles: &dyn Handles) -> capnp::Result<(u8, u64)> {
+pub fn decode_control_status(
+	bytes: &[u8],
+	handles: &dyn Handles,
+) -> cotter_codec::Result<(u8, u64)> {
 	let result: ControlStatusResult = from_bytes_with(bytes, handles)?;
 	Ok((result.status, result.instance))
 }

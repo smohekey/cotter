@@ -1,6 +1,6 @@
 //! Request streams: typed local producers and remote consumers.
 //!
-//! A method marked `#[stream]` returns `Result<Stream<T, E>, E>`. The service builds a local
+//! A method marked `#[cotter(stream)]` returns `Result<Stream<T, E>, E>`. The service builds a local
 //! stream from a [`StreamMode`] and either returns a [`StreamSender`]/[`Stream`] pair or uses
 //! [`Stream::spawn`] to own the producer task. The proxy receives a remote [`Stream`] that yields
 //! `Ok(T)` items, at most one terminal `Err(E)`, and then `None`.
@@ -25,7 +25,8 @@ use std::{
 };
 
 use cotter_codec::{
-	DecodeStruct, EncodeStruct, Field, Handles, capnp,
+	__private::capnp,
+	DecodeStruct, EncodeStruct, Field, Handles,
 	union_layout::{field_placement, struct_size},
 };
 use futures_util::{FutureExt, Stream as FuturesStream, future::poll_fn};
@@ -518,7 +519,7 @@ enum StreamRole<T, E> {
 	Remote(RawStream),
 }
 
-/// A typed stream returned by a `#[stream]` RPC method.
+/// A typed stream returned by a `#[cotter(stream)]` RPC method.
 ///
 /// A service returns a local stream built by [`Stream::channel`] or [`Stream::spawn`]. A proxy
 /// returns a remote stream with the same type; it yields `Ok(T)` items, then at most one terminal
@@ -812,7 +813,7 @@ impl<'a, T: Field> capnp::traits::FromPointerBuilder<'a> for FieldRoot<'a, T> {
 	fn get_from_pointer(
 		builder: capnp::private::layout::PointerBuilder<'a>,
 		_default: Option<&'a [capnp::Word]>,
-	) -> capnp::Result<Self> {
+	) -> cotter_codec::Result<Self> {
 		Ok(Self {
 			builder,
 			_marker: std::marker::PhantomData,
@@ -826,12 +827,12 @@ impl<'a> capnp::traits::FromPointerReader<'a> for FieldRootReader<'a> {
 	fn get_from_pointer(
 		reader: &capnp::private::layout::PointerReader<'a>,
 		_default: Option<&'a [capnp::Word]>,
-	) -> capnp::Result<Self> {
+	) -> cotter_codec::Result<Self> {
 		Ok(Self(*reader))
 	}
 }
 
-fn encode_item_inner<T: Field>(value: &T, handles: &dyn Handles) -> capnp::Result<Vec<u8>> {
+fn encode_item_inner<T: Field>(value: &T, handles: &dyn Handles) -> cotter_codec::Result<Vec<u8>> {
 	let specs = [<T as Field>::SPEC];
 	let size = struct_size(&specs);
 	let placement = field_placement(&specs, 0);
@@ -847,7 +848,7 @@ fn encode_item_inner<T: Field>(value: &T, handles: &dyn Handles) -> capnp::Resul
 	Ok(bytes)
 }
 
-fn encode_item<T: Field>(value: &T, handles: &dyn Handles) -> capnp::Result<Vec<u8>> {
+fn encode_item<T: Field>(value: &T, handles: &dyn Handles) -> cotter_codec::Result<Vec<u8>> {
 	handles.begin_encode();
 	let scope = EncodeScope {
 		handles,
@@ -862,7 +863,10 @@ fn encode_item<T: Field>(value: &T, handles: &dyn Handles) -> capnp::Result<Vec<
 	}
 }
 
-pub(crate) fn decode_item<T: Field>(bytes: &[u8], handles: &dyn Handles) -> capnp::Result<T> {
+pub(crate) fn decode_item<T: Field>(
+	bytes: &[u8],
+	handles: &dyn Handles,
+) -> cotter_codec::Result<T> {
 	let mut slice = bytes;
 	let reader = capnp::serialize::read_message(&mut slice, Default::default())?;
 	let root: FieldRootReader<'_> = reader.get_root()?;

@@ -4,7 +4,7 @@
 //! and each side must read the other's messages.
 
 use capnp::traits::HasStructSize;
-use cotter_codec::{Capnp, Codec, from_bytes, to_bytes};
+use cotter_codec::{Codec, from_bytes, to_bytes};
 
 #[path = "fixture/packed_capnp.rs"]
 mod packed_capnp;
@@ -12,20 +12,20 @@ mod packed_capnp;
 #[path = "fixture/nested_lists_capnp.rs"]
 mod nested_lists_capnp;
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Nested {
 	x: u32,
 	y: String,
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 enum Color {
 	Red,
 	Green,
 	Blue,
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Packed {
 	bool_a: bool,
 	u8_a: u8,
@@ -224,7 +224,7 @@ fn empty_lists_and_text_match_capnpc() {
 	assert_eq!(from_bytes::<Packed>(&ours).expect("decode"), value);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct ManyBools {
 	b0: bool,
 	b1: bool,
@@ -292,7 +292,7 @@ fn an_absent_pointer_is_none() {
 	assert_eq!(from_bytes::<Packed>(&ours).expect("decode").note, None);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Ordered {
 	#[cotter(ordinal = 1)]
 	a: u8,
@@ -329,7 +329,7 @@ fn ordinal_order_matches_capnpc() {
 	assert_eq!(our_bytes, their_bytes);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct Linked {
 	value: u32,
 	next: Option<Box<Linked>>,
@@ -376,7 +376,7 @@ fn boxed_recursive_structs_match_capnpc() {
 	assert_eq!(from_bytes::<Linked>(&capnpc_linked_bytes(&value)).expect("decode"), value);
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct PinnedOptionalText {
 	#[cotter(ordinal = 0)]
 	before: u16,
@@ -425,7 +425,7 @@ fn pinned_optional_pointers_match_capnpc() {
 	}
 }
 
-#[derive(Capnp, PartialEq, Debug)]
+#[derive(Codec, PartialEq, Debug)]
 struct NestedLists {
 	matrix: Vec<Vec<u32>>,
 	rows: Vec<Vec<String>>,
