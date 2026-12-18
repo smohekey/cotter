@@ -27,7 +27,7 @@ format.
 
 ```toml
 [dependencies]
-cotter = "0.2.0-alpha.1"
+cotter = "0.2.0"
 ```
 
 The facade is the only dependency an application needs. Applications that define their
@@ -212,7 +212,7 @@ cargo run -p cotter-example-events -- fail 2
 
 ## Status
 
-`0.2.0-alpha.1` is the RPC v2 rewrite. Cap'n Proto is still the layout and serialization format, but
+`0.2.0` is the RPC v2 rewrite. Cap'n Proto is still the layout and serialization format, but
 cotter no longer uses `capnp-rpc`: the protocol state machine, structural RPC layer, and
 application runtime are written in Rust. Applications declare their protocol as ordinary traits
 and never author a `.capnp` schema or run the Cap'n Proto compiler.

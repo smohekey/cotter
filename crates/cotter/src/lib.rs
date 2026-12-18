@@ -16,7 +16,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! cotter = "0.2.0-alpha.1"
+//! cotter = "0.2.0"
 //! ```
 //!
 //! The facade is the only dependency an application needs. Applications that define their

@@ -1,6 +1,6 @@
-# Migrating to cotter 0.2.0-alpha.1
+# Migrating to cotter 0.2.0
 
-`0.2.0-alpha.1` replaces the Cap'n Proto RPC layer (`capnp-rpc`, `cotter-proto`, `cotter-core`,
+`0.2.0` replaces the Cap'n Proto RPC layer (`capnp-rpc`, `cotter-proto`, `cotter-core`,
 `cotter-client`, `cotter-server`) with a Rust-native protocol and application face. This is a
 breaking release; the old runtime crates are removed.
 
