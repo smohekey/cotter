@@ -11,22 +11,47 @@ use std::io;
 use cotter_transport::Address;
 
 #[cfg(windows)]
+pub use cotter_transport_named_pipe::{PipeIdentity, connect_with_policy};
+#[cfg(windows)]
 pub use cotter_transport_named_pipe::{PipeListener as Listener, bind, connect};
 #[cfg(unix)]
 pub use cotter_transport_unix::{SocketListener as Listener, bind, connect};
 
-/// The address an application should use when the caller has no opinion.
-///
-/// Prefers `XDG_RUNTIME_DIR` on Unix and the pipe namespace on Windows. The application name is
-/// validated, because it becomes a file name or a pipe name rather than a free-form string.
+/// Binds the local transport with the requested Windows pipe policy.
+pub fn bind_with_policy(address: &Address, _restricted: bool) -> io::Result<Listener> {
+	#[cfg(windows)]
+	if _restricted {
+		return cotter_transport_named_pipe::bind_restricted(address);
+	}
+	bind(address)
+}
+
+/// Dials a Unix socket. The named-pipe policy only applies on Windows.
+#[cfg(unix)]
+pub async fn connect_with_policy(
+	address: &Address,
+	_restricted: bool,
+) -> io::Result<impl futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + use<>> {
+	connect(address).await
+}
+
+/// The standard private endpoint for an application.
 pub fn default_address(app: &str) -> io::Result<Address> {
+	application_address(app, None)
+}
+
+/// Resolves an application endpoint for the current account.
+///
+/// On Unix this uses a verified runtime directory, falling back to a private home directory
+/// with the supplied name. On Windows the pipe is scoped to the account and desktop session.
+pub fn application_address(app: &str, _home_directory: Option<&str>) -> io::Result<Address> {
 	#[cfg(unix)]
 	{
-		cotter_transport_unix::default_address(app)
+		cotter_transport_unix::application_address(app, _home_directory)
 	}
 	#[cfg(windows)]
 	{
-		cotter_transport_named_pipe::default_address(app)
+		cotter_transport_named_pipe::application_address(app)
 	}
 }
 

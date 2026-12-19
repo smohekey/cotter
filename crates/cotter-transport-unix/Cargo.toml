@@ -13,8 +13,10 @@ repository.workspace = true
 cotter-transport.workspace = true
 futures-io.workspace = true
 fs4.workspace = true
+nix = { version = "0.31", features = ["user"] }
 tokio = { workspace = true, features = ["net"] }
 tokio-util.workspace = true
 
 [target.'cfg(unix)'.dev-dependencies]
+tempfile = "3"
 tokio = { workspace = true, features = ["macros", "rt"] }

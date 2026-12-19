@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 cotter-transport.workspace = true
+futures-io.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 cotter-transport-unix.workspace = true
