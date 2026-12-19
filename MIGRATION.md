@@ -1,4 +1,23 @@
-# Migrating to cotter 0.2.0
+# Migrating Cotter applications
+
+## From 0.2 to the application roles
+
+- Move shared configuration and the RPC binding to an `Application` implementation.
+  Rename the lazy `Application<A>` client handle to `Client<A>`.
+- Put foreground argument parsing and command execution in `ApplicationClient::main`.
+  Use `#[cotter::main] async fn main()` to call the application's `run().await`.
+- Replace `ApplicationLifecycle::start` with `ApplicationServer::init`, which prepares the
+  RPC service and its main-thread state. Register tracked tasks with `ServerInitContext::spawn`
+  so Cotter starts them after the instance claims its endpoint. Move connection and shutdown
+  hooks to `ApplicationServer`. GUI daemons can drive their loop from `ApplicationServer::main`.
+- Stop the old daemon with the old binary before upgrading. Windows pipe names now include
+  the account SID and session ID. On Unix, a verified private `XDG_RUNTIME_DIR` keeps the
+  existing socket path. Otherwise the socket moves to a private directory in the account home
+  (by default `.cotter-<application name>`). Ensure that home supports Unix sockets and the
+  path fits the system limit. Explicit addresses are still available through
+  `ApplicationConfig::address`.
+
+## From 0.1 to Cotter 0.2
 
 `0.2.0` replaces the Cap'n Proto RPC layer (`capnp-rpc`, `cotter-proto`, `cotter-core`,
 `cotter-client`, `cotter-server`) with a Rust-native protocol and application face. This is a

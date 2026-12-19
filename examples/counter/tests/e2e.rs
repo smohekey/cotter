@@ -5,7 +5,7 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use cotter::{Address, Application, ApplicationConfig, block_on, daemon_log_path, local};
+use cotter::{Address, ApplicationConfig, Client, block_on, daemon_log_path, local};
 use cotter_example_counter::{ADDRESS_ENV, CounterApp, CounterError, CounterRoot, Session};
 
 fn address(name: &str) -> Address {
@@ -15,12 +15,12 @@ fn address(name: &str) -> Address {
 	address
 }
 
-fn open_app(address: &Address) -> Application<CounterApp> {
+fn open_app(address: &Address) -> Client<CounterApp> {
 	let config = ApplicationConfig::new()
 		.address(address.clone())
 		.executable(env!("CARGO_BIN_EXE_counter"))
 		.start_timeout(Duration::from_secs(10));
-	Application::with_config(config)
+	Client::with_config(config)
 }
 
 fn wait_for_exit(address: &Address, timeout: Duration) -> bool {
@@ -37,7 +37,7 @@ fn wait_for_exit(address: &Address, timeout: Duration) -> bool {
 }
 
 fn attach_when_free(
-	app: &Application<CounterApp>,
+	app: &Client<CounterApp>,
 	id: u64,
 ) -> cotter::rpc::Cap<cotter_example_counter::SessionClient> {
 	let deadline = Instant::now() + Duration::from_secs(2);

@@ -9,15 +9,15 @@ use std::{
 };
 
 use cotter::{
-	Address, Application, ApplicationConfig, ApplicationLifecycle, ApplicationRpc, SpawnPolicy,
-	StartContext, block_on, daemon_log_path, local,
+	Address, Application, ApplicationConfig, ApplicationRpc, Client, SpawnPolicy, block_on,
+	daemon_log_path, local,
 	rpc::{Fault, FaultKind, Object, rpc},
 };
 use cotter_app_probe::{AppError, AppRoot, Child, ProbeApp};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 fn address(name: &str) -> Address {
-	let app = format!("cotter-app-probe-test-{}-{name}", std::process::id());
+	let app = format!("cotter-probe-{}-{name}", std::process::id());
 	let address = local::default_address(&app).expect("valid application name");
 	let _ = std::fs::remove_file(daemon_log_path(&address));
 	address
@@ -30,8 +30,8 @@ fn config(address: &Address) -> ApplicationConfig {
 		.start_timeout(Duration::from_secs(10))
 }
 
-fn open_app(address: &Address) -> Application<ProbeApp> {
-	Application::with_config(config(address))
+fn open_app(address: &Address) -> Client<ProbeApp> {
+	Client::with_config(config(address))
 }
 
 fn read_log(address: &Address) -> String {
@@ -105,6 +105,32 @@ fn block_on_reuses_one_link_across_calls() {
 	assert!(log.contains("cotter-app-probe connected 0"), "{log:?}");
 	assert!(log.contains("cotter-app-probe disconnected 0"), "{log:?}");
 	assert!(log.contains("cotter-app-probe shutdown"), "{log:?}");
+}
+
+#[test]
+fn daemon_retires_when_the_application_main_thread_is_blocked() {
+	let address = address("blocked-main");
+	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_BLOCK_MAIN", "1")]);
+	wait_for_log(&address, "cotter-app-probe blocking main", Duration::from_secs(5));
+
+	let app = open_app(&address);
+	assert_eq!(block_on(app.bump()).expect("RPC worker still handles requests"), 1);
+	let shutdown =
+		block_on(async { tokio::time::timeout(Duration::from_secs(8), app.shutdown_daemon()).await });
+	let deadline = Instant::now() + Duration::from_secs(5);
+	let exit = loop {
+		if let Some(status) = child.try_wait().expect("poll daemon exit") {
+			break Some(status);
+		}
+		if Instant::now() >= deadline {
+			let _ = child.kill();
+			let _ = child.wait();
+			break None;
+		}
+		std::thread::sleep(Duration::from_millis(20));
+	};
+	shutdown.expect("shutdown deadline").expect("shutdown RPC");
+	assert!(exit.expect("daemon must exit with main blocked").success());
 }
 
 #[test]
@@ -259,7 +285,7 @@ fn a_daemon_that_exits_early_is_reported_with_its_output() {
 		.address(address.clone())
 		.executable(env!("CARGO_BIN_EXE_broken_app"))
 		.start_timeout(Duration::from_secs(10));
-	let app = Application::<ProbeApp>::with_config(config);
+	let app = Client::<ProbeApp>::with_config(config);
 	let started = Instant::now();
 	let error = block_on(app.bump()).expect_err("a broken daemon cannot serve");
 	let AppError::Protocol(fault) = error else {
@@ -283,7 +309,7 @@ fn a_daemon_that_exits_early_is_reported_with_its_output() {
 fn an_idle_policy_closes_the_link_and_the_next_call_reconnects() {
 	let address = address("idle");
 	let config = config(&address).idle_timeout(Duration::from_millis(100));
-	let app = Application::<ProbeApp>::with_config(config);
+	let app = Client::<ProbeApp>::with_config(config);
 	assert_eq!(block_on(app.bump()).expect("bump"), 1);
 
 	// Let the client's idle deadline close the connection; the daemon runs out of work and exits,
@@ -364,7 +390,7 @@ fn the_address_remains_claimed_while_the_shutdown_hook_runs() {
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 
 	let config = config(&address).spawn_policy(SpawnPolicy::Never);
-	let app = Application::<ProbeApp>::with_config(config);
+	let app = Client::<ProbeApp>::with_config(config);
 	block_on(app.shutdown()).expect("shutdown");
 	wait_for_log(&address, "cotter-app-probe shutdown cancelled=true", Duration::from_secs(5));
 
@@ -407,7 +433,7 @@ fn shutdown_daemon_waits_for_the_shutdown_hook() {
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 
 	let config = config(&address).spawn_policy(SpawnPolicy::Never);
-	let app = Application::<ProbeApp>::with_config(config);
+	let app = Client::<ProbeApp>::with_config(config);
 	let started = Instant::now();
 	block_on(app.shutdown_daemon()).expect("shutdown daemon");
 	assert!(
@@ -428,7 +454,7 @@ fn shutdown_daemon_after_a_root_stop_awaits_the_existing_shutdown() {
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 
 	let config = config(&address).spawn_policy(SpawnPolicy::Never);
-	let app = Application::<ProbeApp>::with_config(config);
+	let app = Client::<ProbeApp>::with_config(config);
 	let started = Instant::now();
 	block_on(app.shutdown()).expect("root stop");
 	block_on(app.shutdown_daemon()).expect("await shutdown");
@@ -460,8 +486,7 @@ fn a_relaunch_during_shutdown_waits_for_the_old_daemon() {
 	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_MS", "800")]);
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 
-	let stopper =
-		Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	let stopper = Client::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
 	block_on(stopper.shutdown()).expect("root stop");
 	wait_for_log(&address, "cotter-app-probe shutdown cancelled=true", Duration::from_secs(5));
 
@@ -495,12 +520,11 @@ fn an_ordinary_call_times_out_while_the_old_daemon_keeps_cleaning_up() {
 	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_MS", "1500")]);
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 
-	let stopper =
-		Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	let stopper = Client::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
 	block_on(stopper.shutdown()).expect("root stop");
 	wait_for_log(&address, "cotter-app-probe shutdown cancelled=true", Duration::from_secs(5));
 
-	let app = Application::<ProbeApp>::with_config(
+	let app = Client::<ProbeApp>::with_config(
 		config(&address).spawn_policy(SpawnPolicy::Never).start_timeout(Duration::from_millis(200)),
 	);
 	let started = Instant::now();
@@ -571,7 +595,7 @@ fn a_handshake_retry_that_never_succeeds_reports_the_last_cause() {
 	});
 	ready_rx.recv().expect("listener ready");
 
-	let app = Application::<ProbeApp>::with_config(
+	let app = Client::<ProbeApp>::with_config(
 		config(&address).spawn_policy(SpawnPolicy::Never).start_timeout(Duration::from_millis(150)),
 	);
 	let started = Instant::now();
@@ -611,7 +635,7 @@ fn shutdown_daemon_retries_when_listener_release_cuts_off_the_handshake() {
 	});
 	ready_rx.recv().expect("listener ready");
 
-	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	let app = Client::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
 	block_on(app.shutdown_daemon()).expect("a handshake cut off by listener release is completion");
 	server.join().expect("server thread");
 }
@@ -624,7 +648,7 @@ fn shutdown_daemon_returns_when_the_daemon_dies_during_cleanup() {
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 	let pid = child.id();
 
-	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	let app = Client::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
 	let waiter = std::thread::spawn(move || block_on(app.shutdown_daemon()));
 	wait_for_log(&address, "cotter-app-probe shutdown cancelled=true", Duration::from_secs(5));
 
@@ -644,7 +668,7 @@ fn shutdown_daemon_keeps_waiting_when_its_control_connection_drops() {
 	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_MS", "500")]);
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 
-	let app = Application::<ProbeApp>::with_config(
+	let app = Client::<ProbeApp>::with_config(
 		config(&address).spawn_policy(SpawnPolicy::Never).idle_timeout(Duration::from_millis(5)),
 	);
 	let started = Instant::now();
@@ -666,7 +690,7 @@ fn control_connections_bypass_the_application_lifecycle() {
 	let mut child = spawn_direct_daemon(&address, &[]);
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 
-	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	let app = Client::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
 	block_on(app.shutdown_daemon()).expect("shutdown daemon");
 	let status = child.wait().expect("wait");
 	assert!(status.success(), "{status:?}");
@@ -680,7 +704,7 @@ fn an_unbounded_shutdown_drain_waits_for_tracked_work() {
 	let address = address("nobound");
 	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_DRAIN_MS", "none")]);
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
-	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	let app = Client::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
 	block_on(app.keep_alive(300)).expect("keep alive");
 	let started = Instant::now();
 	block_on(app.shutdown_daemon()).expect("shutdown daemon");
@@ -709,7 +733,7 @@ fn an_unbounded_abort_grace_waits_for_aborted_tasks_to_unwind() {
 		&[("COTTER_PROBE_SHUTDOWN_DRAIN_MS", "50"), ("COTTER_PROBE_SHUTDOWN_ABORT_GRACE_MS", "none")],
 	);
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
-	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	let app = Client::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
 	block_on(app.keep_alive(1500)).expect("keep alive");
 	let started = Instant::now();
 	block_on(app.shutdown_daemon()).expect("shutdown daemon");
@@ -730,7 +754,7 @@ fn a_short_shutdown_drain_aborts_tracked_work_after_the_grace() {
 		&[("COTTER_PROBE_SHUTDOWN_DRAIN_MS", "100"), ("COTTER_PROBE_SHUTDOWN_ABORT_GRACE_MS", "0")],
 	);
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
-	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	let app = Client::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
 	block_on(app.keep_alive(1500)).expect("keep alive");
 	let started = Instant::now();
 	block_on(app.shutdown_daemon()).expect("shutdown daemon");
@@ -762,7 +786,7 @@ fn a_panicking_connected_hook_does_not_wedge_the_daemon() {
 	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_PANIC", "connected")]);
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 	let config = config(&address).spawn_policy(SpawnPolicy::Never);
-	let app = Application::<ProbeApp>::with_config(config);
+	let app = Client::<ProbeApp>::with_config(config);
 	assert!(block_on(app.value()).is_err(), "the panicked connection task should fail the call");
 	let status = child.wait().expect("wait");
 	assert!(status.success(), "the daemon should exit cleanly after the task panic: {status:?}");
@@ -776,7 +800,7 @@ fn a_panicking_disconnected_hook_does_not_wedge_the_daemon() {
 	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_PANIC", "disconnected")]);
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 	let config = config(&address).spawn_policy(SpawnPolicy::Never);
-	let app = Application::<ProbeApp>::with_config(config);
+	let app = Client::<ProbeApp>::with_config(config);
 	assert_eq!(block_on(app.value()).expect("value"), 0);
 	drop(app);
 	let status = child.wait().expect("wait");
@@ -791,7 +815,7 @@ fn a_panicking_shutdown_hook_exits_nonzero() {
 	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_PANIC", "shutdown")]);
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 	let config = config(&address).spawn_policy(SpawnPolicy::Never);
-	let app = Application::<ProbeApp>::with_config(config);
+	let app = Client::<ProbeApp>::with_config(config);
 	let _ = block_on(app.shutdown());
 	let status = child.wait().expect("wait");
 	assert!(!status.success(), "a panicking shutdown hook must fail the daemon process");
@@ -803,7 +827,7 @@ fn a_panicking_shutdown_hook_exits_nonzero() {
 fn spawn_policy_never_does_not_start_a_daemon() {
 	let address = address("never");
 	let config = config(&address).spawn_policy(SpawnPolicy::Never);
-	let app = Application::<ProbeApp>::with_config(config);
+	let app = Client::<ProbeApp>::with_config(config);
 	let error = block_on(app.bump()).expect_err("nothing is listening");
 	let AppError::Protocol(fault) = error else {
 		panic!("unexpected error: {error:?}");
@@ -826,12 +850,8 @@ impl OtherRoot for OtherService {
 }
 
 #[cotter::application(rpc = crate::OtherRoot)]
-impl ApplicationLifecycle for OtherService {
+impl Application for OtherService {
 	type Error = Fault;
-
-	async fn start(_ctx: &StartContext) -> Result<Self, Self::Error> {
-		Ok(OtherService)
-	}
 }
 
 #[test]
@@ -841,7 +861,7 @@ fn shutdown_daemon_rejects_an_incompatible_daemon() {
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 
 	let other =
-		Application::<OtherService>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+		Client::<OtherService>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
 	let fault = block_on(other.shutdown_daemon())
 		.expect_err("an incompatible daemon must reject the control connection");
 	assert_eq!(fault.kind, FaultKind::IncompatibleDaemon, "{fault:?}");
@@ -850,7 +870,7 @@ fn shutdown_daemon_rejects_an_incompatible_daemon() {
 		"the incompatible daemon must still be running"
 	);
 
-	let app = Application::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
+	let app = Client::<ProbeApp>::with_config(config(&address).spawn_policy(SpawnPolicy::Never));
 	block_on(app.shutdown_daemon()).expect("the matching application can shut it down");
 	let status = child.wait().expect("wait");
 	assert!(status.success(), "{status:?}");
@@ -878,7 +898,7 @@ fn an_incompatible_daemon_is_reported_with_reason_running_and_hint() {
 	ready_rx.recv().expect("listener ready");
 
 	let config = config(&address).spawn_policy(SpawnPolicy::Never);
-	let app = Application::<ProbeApp>::with_config(config);
+	let app = Client::<ProbeApp>::with_config(config);
 	let error = block_on(app.bump()).expect_err("the fingerprint mismatch must be rejected");
 	let AppError::Protocol(fault) = error else {
 		panic!("unexpected error: {error:?}");
@@ -994,7 +1014,7 @@ fn shutdown_is_bounded_when_a_handler_wedges() {
 	}
 
 	let config = config(&address).spawn_policy(SpawnPolicy::Never);
-	let app = Application::<ProbeApp>::with_config(config);
+	let app = Client::<ProbeApp>::with_config(config);
 	let caller = app.clone();
 	let wedge = std::thread::spawn(move || block_on(caller.wedge()));
 	wait_for_log(&address, "cotter-app-probe wedge started", Duration::from_secs(5));

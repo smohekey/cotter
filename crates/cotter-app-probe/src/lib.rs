@@ -9,7 +9,7 @@ use std::{
 };
 
 use cotter::{
-	ApplicationLifecycle, ConnectionContext, StartContext,
+	Application, ApplicationServer, ConnectionContext, ServerContext, ServerInitContext,
 	rpc::{Cap, Fault, Object, rpc},
 };
 
@@ -52,7 +52,7 @@ impl Child for ChildService {
 
 pub struct ProbeApp {
 	value: AtomicU64,
-	context: StartContext,
+	context: ServerContext,
 }
 
 impl AppRoot for ProbeApp {
@@ -90,20 +90,51 @@ impl AppRoot for ProbeApp {
 }
 
 #[cotter::application(rpc = crate::AppRoot)]
-impl ApplicationLifecycle for ProbeApp {
+impl Application for ProbeApp {
 	type Error = AppError;
 
-	async fn start(ctx: &StartContext) -> Result<Self, Self::Error> {
+	fn config() -> cotter::ApplicationConfig {
+		client::config()
+	}
+}
+
+mod client;
+
+impl ApplicationServer for ProbeApp {
+	type MainState = std::rc::Rc<std::thread::ThreadId>;
+
+	fn init(ctx: &mut ServerInitContext) -> Result<(Self, Self::MainState), Self::Error> {
 		panic_if_requested("start");
-		println!(
-			"cotter-app-probe started pid={} daemon_env={}",
-			std::process::id(),
-			std::env::var_os(cotter::DAEMON_ENV_VAR).is_some()
-		);
-		Ok(Self {
-			value: AtomicU64::new(0),
-			context: ctx.clone(),
-		})
+		let context = ctx.server().clone();
+		let entry_thread = std::thread::current().id();
+		assert_eq!(std::thread::current().name(), Some("main"));
+		ctx.spawn(async move {
+			assert_ne!(std::thread::current().id(), entry_thread);
+			println!(
+				"cotter-app-probe started pid={} daemon_env={}",
+				std::process::id(),
+				std::env::var_os(cotter::DAEMON_ENV_VAR).is_some()
+			);
+		});
+		Ok((
+			Self {
+				value: AtomicU64::new(0),
+				context,
+			},
+			std::rc::Rc::new(entry_thread),
+		))
+	}
+
+	async fn main(ctx: &ServerContext, entry_thread: Self::MainState) -> Result<(), Self::Error> {
+		assert_eq!(*entry_thread, std::thread::current().id());
+		if std::env::var_os("COTTER_PROBE_BLOCK_MAIN").is_some() {
+			println!("cotter-app-probe blocking main");
+			loop {
+				std::thread::park();
+			}
+		}
+		ctx.cancellation_token().cancelled().await;
+		Ok(())
 	}
 
 	async fn shutdown(&self) {

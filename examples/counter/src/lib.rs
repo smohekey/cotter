@@ -20,7 +20,7 @@ use std::{
 };
 
 use cotter::rpc::{Cap, Fault, Object, rpc};
-use cotter::{ApplicationLifecycle, StartContext};
+use cotter::{Application, ApplicationServer, ServerInitContext};
 
 /// The optional environment variable that overrides the counter example's address.
 pub const ADDRESS_ENV: &str = "COTTER_COUNTER_ADDRESS";
@@ -85,7 +85,7 @@ impl CounterState {
 
 pub struct CounterApp {
 	state: Arc<CounterState>,
-	context: StartContext,
+	context: cotter::ServerContext,
 }
 
 struct SessionHandle {
@@ -227,18 +227,31 @@ impl CounterRoot for CounterApp {
 }
 
 #[cotter::application(rpc = crate::CounterRoot)]
-impl ApplicationLifecycle for CounterApp {
+impl Application for CounterApp {
 	type Error = CounterError;
 
-	async fn start(ctx: &StartContext) -> Result<Self, Self::Error> {
-		// Tracked work keeps the daemon (and the counters) alive between one-shot invocations.
-		let cancellation = ctx.cancellation_token().clone();
+	fn config() -> cotter::ApplicationConfig {
+		client::config()
+	}
+}
+mod client;
+
+impl ApplicationServer for CounterApp {
+	type MainState = ();
+
+	fn init(ctx: &mut ServerInitContext) -> Result<(Self, ()), Self::Error> {
+		let server = ctx.server().clone();
+		let cancellation = server.cancellation_token().clone();
+		// Tracked work keeps the counters alive between invocations.
 		ctx.spawn(async move {
 			cancellation.cancelled().await;
 		});
-		Ok(Self {
-			state: Arc::new(CounterState::new()),
-			context: ctx.clone(),
-		})
+		Ok((
+			Self {
+				state: Arc::new(CounterState::new()),
+				context: server,
+			},
+			(),
+		))
 	}
 }

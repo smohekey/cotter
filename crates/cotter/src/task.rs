@@ -18,7 +18,7 @@ use tokio::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LifecycleState {
-	/// Open connections plus tasks spawned through `StartContext::spawn`.
+	/// Open connections plus tasks spawned through `ServerContext::spawn`.
 	pub work: usize,
 	/// Whether at least one connection has completed the handshake.
 	pub served: bool,

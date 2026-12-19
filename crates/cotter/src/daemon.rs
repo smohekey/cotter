@@ -2,21 +2,22 @@
 
 use std::{
 	ffi::OsString,
+	panic::{AssertUnwindSafe, catch_unwind},
 	sync::{
 		Arc,
-		atomic::{AtomicU64, Ordering},
+		atomic::{AtomicBool, AtomicU64, Ordering},
 	},
 	time::Duration,
 };
 
 use cotter_rpc::{HandshakeResponse, Object, accept_with_policy, encode_error};
 use cotter_transport::Listener;
-use tokio::task::JoinSet;
+use tokio::{sync::oneshot, task::JoinSet};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use crate::{
-	ApplicationConfig,
-	app::{ApplicationRpc, ConnectionContext, ConnectionId, StartContext},
+	ApplicationConfig, ApplicationServer,
+	app::{ConnectionContext, ConnectionId, InitialTask, ServerContext, ServerInitContext},
 	control::{self, ControlPart, ShutdownState},
 	task::Tracker,
 };
@@ -34,19 +35,8 @@ enum ConnectionKind {
 	Control,
 }
 
-/// Runs the daemon in a process started with `COTTER_DAEMON=<address>`, then exits the process.
-pub(crate) fn exit_as_daemon<A: ApplicationRpc>(raw: OsString, config: ApplicationConfig) -> ! {
-	let result = run_daemon_process::<A>(raw, config);
-	match result {
-		Ok(()) => std::process::exit(0),
-		Err(message) => {
-			eprintln!("cotter: {message}");
-			std::process::exit(1);
-		}
-	}
-}
-
-fn run_daemon_process<A: ApplicationRpc>(
+/// Prepares the application on the entry thread and hosts it alongside the RPC worker.
+pub(crate) async fn run<A: ApplicationServer>(
 	raw: OsString,
 	config: ApplicationConfig,
 ) -> Result<(), String> {
@@ -54,59 +44,85 @@ fn run_daemon_process<A: ApplicationRpc>(
 		raw.into_string().map_err(|_| "the COTTER_DAEMON address is not valid UTF-8".to_owned())?;
 	let address = cotter_transport_local::parse_address(&text)
 		.map_err(|error| format!("invalid COTTER_DAEMON address {text:?}: {error}"))?;
+	let shutdown = Arc::new(ShutdownState::new());
+	let ctx = ServerContext::new(address, shutdown.clone());
+	let mut init = ServerInitContext::new(ctx.clone());
+	let (app, main_state) = A::init(&mut init).map_err(|error| {
+		format!("application initialization failed: {}", encode_error::<A::Error>(error))
+	})?;
+	let tasks = init.into_tasks();
 
-	// The daemon gets its own thread and runtime so `Application::new()` also works when the
-	// application's `main` is inside `#[tokio::main]`.
-	let thread = std::thread::Builder::new()
+	let (ready, started) = oneshot::channel();
+	let main_failed = Arc::new(AtomicBool::new(false));
+	let worker_failure = main_failed.clone();
+	let worker_ctx = ctx.clone();
+	let worker = std::thread::Builder::new()
 		.name("cotter-daemon".to_owned())
-		.spawn(move || -> Result<(), String> {
-			let runtime = tokio::runtime::Builder::new_multi_thread()
-				.enable_all()
-				.build()
-				.map_err(|error| format!("could not build the daemon runtime: {error}"))?;
-			runtime.block_on(serve_daemon::<A>(address, config))
+		.spawn(move || {
+			let result = catch_unwind(AssertUnwindSafe(|| {
+				let runtime = tokio::runtime::Builder::new_multi_thread()
+					.enable_all()
+					.build()
+					.map_err(|error| format!("could not build the daemon runtime: {error}"))?;
+				runtime.block_on(serve_daemon(app, worker_ctx, shutdown, config, tasks, ready))
+			}))
+			.unwrap_or_else(|_| Err("the daemon worker panicked".to_owned()));
+			// The worker owns process exit so a stalled application loop cannot prevent
+			// retirement after the shutdown control exchange and endpoint release.
+			if let Err(error) = result {
+				eprintln!("cotter: {error}");
+				std::process::exit(1);
+			}
+			std::process::exit(i32::from(worker_failure.load(Ordering::Acquire)));
 		})
-		.map_err(|error| format!("could not start the daemon thread: {error}"))?;
-	match thread.join() {
-		Ok(result) => result,
-		Err(_) => Err("the daemon thread panicked".to_owned()),
+		.map_err(|error| format!("could not start the daemon worker: {error}"))?;
+
+	if started.await.is_ok() {
+		if let Err(error) = A::main(&ctx, main_state).await {
+			eprintln!("cotter: application main failed: {}", encode_error::<A::Error>(error));
+			main_failed.store(true, Ordering::Release);
+		}
+		ctx.shutdown();
 	}
+	worker.join().map_err(|_| "the daemon worker panicked".to_owned())
 }
 
-async fn serve_daemon<A: ApplicationRpc>(
-	address: cotter_transport::Address,
+async fn serve_daemon<A: ApplicationServer>(
+	app: A,
+	ctx: ServerContext,
+	shutdown: Arc<ShutdownState>,
 	config: ApplicationConfig,
+	tasks: Vec<InitialTask>,
+	ready: oneshot::Sender<()>,
 ) -> Result<(), String> {
 	let ApplicationConfig {
 		limits,
 		shutdown_drain,
 		shutdown_abort_grace,
-		restricted_named_pipe,
 		..
 	} = config;
-	let shutdown = Arc::new(ShutdownState::new());
-	let tracker = Tracker::new();
-	let start_ctx = StartContext::new(address.clone(), shutdown.clone(), tracker.clone());
 
-	// Claim the endpoint before starting the application, so a process that loses the
-	// single-instance race exits without running application startup side effects.
-	let mut listener = cotter_transport_local::bind_with_policy(&address, restricted_named_pipe)
+	// Claim the endpoint before activating any application code registered for the winning
+	// daemon. The main-thread loop starts only once the worker is ready to serve.
+	let address = ctx.address();
+	let mut listener = cotter_transport_local::bind_application(address)
 		.map_err(|error| format!("cannot bind {address}: {error}"))?;
 	listener.prepare().map_err(|error| format!("cannot prepare {address}: {error}"))?;
 
-	let app = match A::start(&start_ctx).await {
-		Ok(app) => Arc::new(app),
-		Err(error) => {
-			let fault = encode_error::<A::Error>(error);
-			return Err(format!("application start failed: {fault}"));
-		}
-	};
+	let tracker = Tracker::new();
+	ctx.set_tracker(tracker.clone());
+	for task in tasks {
+		tracker.spawn(task);
+	}
+
+	let app = Arc::new(app);
 	let root = A::root_object(app.clone());
 	let fingerprint = A::fingerprint();
 	let control_application = control::application_for(fingerprint);
 	let control_object = Arc::new(Object::new().with(Arc::new(ControlPart::new(shutdown.clone()))));
 
 	spawn_signal_watcher(shutdown.clone());
+	let _ = ready.send(());
 
 	let cancellation = shutdown.cancellation_token().clone();
 	let next_connection = Arc::new(AtomicU64::new(0));

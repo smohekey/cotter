@@ -1,10 +1,9 @@
-//! A Rust framework for terminal applications split into a long-lived local daemon and
-//! attachable CLI or TUI clients.
+//! A Rust framework for applications split into a local daemon and foreground clients.
 //!
 //! A cotter application is one codebase that runs in two roles. The daemon holds the state that
 //! matters — a counter, a board, a running job — and owns the local socket or named pipe clients
 //! reach it through. Each client invocation is a normal process that calls the application's root
-//! interface through [`Application`]; the daemon is started on demand and the same application
+//! interface through [`Client`]; the daemon is started on demand and the same application
 //! code serves it.
 //!
 //! The RPC layer is written in Rust, not in a `.capnp` schema. An application declares ordinary
@@ -16,7 +15,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! cotter = "0.2.0"
+//! cotter = "0.3.0-alpha.1"
 //! ```
 //!
 //! The facade is the only dependency an application needs. Applications that define their
@@ -25,58 +24,70 @@
 //!
 //! # Shape
 //!
-//! An application has a root `#[rpc]` trait, a service type that implements it, and an
-//! `ApplicationLifecycle` implementation bridged by `#[cotter::application]`:
+//! Implement the shared [`Application`] trait and the two invocation roles on the type
+//! that implements the root RPC interface.
 //!
-//! ```text
-//! use cotter::{Application, ApplicationLifecycle, StartContext, block_on};
-//! use cotter::rpc::{Fault, rpc};
+//! ```rust,no_run
+//! use std::process::ExitCode;
 //!
-//! #[derive(Debug, cotter::rpc::Error)]
-//! enum GreetError {
-//!     Empty,
-//!     #[cotter(protocol)]
-//!     Protocol(Fault),
-//! }
+//! use cotter::{
+//!     Application, ApplicationClient, ApplicationServer, ClientContext, ServerInitContext,
+//!     SpawnPolicy,
+//!     rpc::{Fault, rpc},
+//! };
 //!
 //! #[rpc]
 //! trait Greet {
-//!     async fn greet(&self, name: String) -> Result<String, GreetError>;
+//!     async fn greet(&self, name: String) -> Result<String, Fault>;
 //! }
 //!
 //! struct GreetApp;
 //!
 //! impl Greet for GreetApp {
-//!     async fn greet(&self, name: String) -> Result<String, GreetError> {
-//!         if name.is_empty() {
-//!             return Err(GreetError::Empty);
-//!         }
+//!     async fn greet(&self, name: String) -> Result<String, Fault> {
 //!         Ok(format!("Hello, {name}!"))
 //!     }
 //! }
 //!
 //! #[cotter::application(rpc = crate::Greet)]
-//! impl ApplicationLifecycle for GreetApp {
-//!     type Error = GreetError;
+//! impl Application for GreetApp {
+//!     type Error = Fault;
+//! }
 //!
-//!     async fn start(_ctx: &StartContext) -> Result<Self, GreetError> {
-//!         Ok(GreetApp)
+//! impl ApplicationClient for GreetApp {
+//!     async fn main(ctx: ClientContext<Self>) -> ExitCode {
+//!         let name = std::env::args().nth(1).unwrap_or_else(|| "world".to_owned());
+//!         let app = ctx.client(SpawnPolicy::Auto);
+//!         match app.greet(name).await {
+//!             Ok(message) => {
+//!                 println!("{message}");
+//!                 ExitCode::SUCCESS
+//!             }
+//!             Err(error) => {
+//!                 eprintln!("{error}");
+//!                 ExitCode::FAILURE
+//!             }
+//!         }
 //!     }
 //! }
 //!
-//! fn main() {
-//!     // The ordering rule: create the application before parsing arguments. In the daemon
-//!     // child started by another invocation this serves and never returns.
-//!     let app = Application::<GreetApp>::new();
-//!     let name = std::env::args().nth(1).unwrap_or_else(|| "world".to_owned());
-//!     println!("{}", block_on(app.greet(name)).unwrap());
+//! impl ApplicationServer for GreetApp {
+//!     type MainState = ();
+//!
+//!     fn init(_: &mut ServerInitContext) -> Result<(Self, ()), Fault> {
+//!         Ok((Self, ()))
+//!     }
+//! }
+//!
+//! #[cotter::main]
+//! async fn main() -> ExitCode {
+//!     GreetApp::run().await
 //! }
 //! ```
 //!
-//! [`Application`] performs no I/O when created. Its first method call dials the daemon, starts
-//! one by re-executing the current binary if nothing is listening, and completes the handshake.
-//! Clones share the same lazy link; a link that dies fails in-flight calls with a disconnected
-//! error and is re-established before the next call.
+//! [`Client`] performs no I/O when created. Its first method call dials the daemon, starts
+//! one by re-executing the current binary if allowed, and completes the handshake. Clones
+//! share the link. A disconnected link is re-established before the next call.
 //!
 //! # Capabilities
 //!
@@ -97,32 +108,30 @@
 //!
 //! # One executable
 //!
-//! [`Application::new`] must be the first thing `main` does, before argument parsing. When another
-//! invocation starts the daemon, it re-executes the same binary with the
-//! [`DAEMON_ENV_VAR`] environment variable carrying the address; the daemon runs on its own
-//! thread and runtime, serves until its work is done, and exits the process. Later invocations
-//! find it already running. The daemon's output goes to [`daemon_log_path`], beside the socket.
+//! [`Application::run`] selects the role before any application argument parsing. The child
+//! receives its address through [`DAEMON_ENV_VAR`]. Cotter calls [`ApplicationServer::init`]
+//! on the process main thread, then starts the RPC worker and claims the endpoint. When the
+//! worker is ready, [`ApplicationServer::main`] can drive a main-thread event loop. Its default
+//! waits for shutdown. The daemon output goes to [`daemon_log_path`].
 //!
-//! The daemon marker is inherited by subprocesses the application spawns. If an application
-//! launches another cotter client from a handler, remove `COTTER_DAEMON` from that child with
-//! `Command::env_remove(cotter::DAEMON_ENV_VAR)`.
+//! Subprocesses inherit the daemon marker. An application launching another Cotter client from
+//! its daemon should remove the marker with `Command::env_remove(cotter::DAEMON_ENV_VAR)`.
 //!
-//! Work is open client connections plus tasks spawned through [`StartContext::spawn`]. The
-//! daemon exits when that set becomes empty after at least one connection has been served, and
-//! exits an unserved daemon after a short startup grace. An application that should retain state
-//! between invocations holds a tracked task open until [`StartContext::shutdown`] or a signal
-//! asks the daemon to stop.
+//! Open connections and tasks spawned through [`ServerContext::spawn`] keep the daemon alive.
+//! Use [`ServerInitContext::spawn`] to register tasks for the instance that wins the endpoint.
+//! The daemon retires when its work empties after a served connection, or after the startup
+//! grace passes without a connection. A tracked task can keep state alive between invocations.
 //!
 //! Graceful shutdown stops accepting application connections, cancels connections and drains
 //! tracked work (bounded by [`ApplicationConfig::shutdown_drain`], default two seconds, with a
 //! configurable post-abort grace from [`ApplicationConfig::shutdown_abort_grace`]), then awaits
-//! [`ApplicationLifecycle::shutdown`] without a timeout. The address stays claimed throughout:
+//! [`ApplicationServer::shutdown`] without a timeout. The address stays claimed throughout:
 //! new application handshakes receive a shutting-down fault and ordinary client calls wait for
 //! the replacement — retrying both shutting-down and cut-off handshakes — within
-//! [`ApplicationConfig::start_timeout`]. [`Application::shutdown_daemon`] requests shutdown and
+//! [`ApplicationConfig::start_timeout`]. [`Client::shutdown_daemon`] requests shutdown and
 //! waits until cleanup has finished; internal control connections bypass the application
 //! lifecycle callbacks and work tracking. Long cleanup belongs in
-//! [`ApplicationLifecycle::shutdown`] (unbounded while the address is held) or tracked tasks with
+//! [`ApplicationServer::shutdown`] (unbounded while the address is held) or tracked tasks with
 //! a sufficient or unbounded [`ApplicationConfig::shutdown_drain`].
 //!
 //! # Errors and limits
@@ -140,12 +149,12 @@
 //! [`local`] picks Unix domain sockets or Windows named pipes for the current target. The
 //! transport traits live in `cotter-transport` over `futures::io`, so the runtime stays above
 //! them; `cotter-transport-unix` and `cotter-transport-named-pipe` hold the platform
-//! implementations.
+//! implementations. On Unix the default endpoint is in a verified runtime directory or in
+//! a private directory in the account home. On Windows each account and session has its own
+//! pipe, and Cotter verifies the server's identity before using it.
 
-pub use cotter_derive::application;
+pub use cotter_derive::{application, main};
 pub use cotter_transport::{Address, AddressError, Connector, Listener, PipeName, UnixSocketPath};
-#[cfg(windows)]
-pub use cotter_transport_local::PipeIdentity;
 
 mod app;
 mod block_on;
@@ -155,8 +164,9 @@ mod link;
 mod task;
 
 pub use app::{
-	Application, ApplicationConfig, ApplicationLifecycle, ApplicationRpc, ConnectionContext,
-	ConnectionId, DAEMON_ENV_VAR, SpawnPolicy, StartContext,
+	Application, ApplicationClient, ApplicationConfig, ApplicationRpc, ApplicationServer, Client,
+	ClientContext, ConnectionContext, ConnectionId, DAEMON_ENV_VAR, ServerContext, ServerInitContext,
+	SpawnPolicy,
 };
 pub use block_on::block_on;
 pub use link::daemon_log_path;
@@ -168,6 +178,7 @@ pub use cotter_rpc::rpc;
 /// Runtime paths used by generated code. Not a stable API.
 #[doc(hidden)]
 pub mod __private {
+	pub use crate::block_on::entry;
 	pub use cotter_rpc::__private::cotter_codec;
 }
 
@@ -181,7 +192,8 @@ pub mod local {
 /// The imports a typical application needs.
 pub mod prelude {
 	pub use crate::{
-		Address, Application, ApplicationConfig, ApplicationLifecycle, ApplicationRpc,
-		ConnectionContext, ConnectionId, SpawnPolicy, StartContext, block_on, rpc,
+		Address, Application, ApplicationClient, ApplicationConfig, ApplicationServer, Client,
+		ClientContext, ConnectionContext, ConnectionId, ServerContext, ServerInitContext, SpawnPolicy,
+		rpc,
 	};
 }

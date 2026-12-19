@@ -163,7 +163,7 @@ dependencies = [
 
 [[package]]
 name = "cotter"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter-derive",
  "cotter-rpc",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-app-probe"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter",
  "tokio",
@@ -185,7 +185,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-codec"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "capnp",
  "cotter-codec-derive",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-codec-derive"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-derive"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "convert_case",
  "proc-macro-crate",
@@ -216,7 +216,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-example-counter"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "clap",
  "cotter",
@@ -224,21 +224,21 @@ dependencies = [
 
 [[package]]
 name = "cotter-example-events"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter",
 ]
 
 [[package]]
 name = "cotter-example-greet"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter",
 ]
 
 [[package]]
 name = "cotter-facade-probe"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter",
  "cotter-codec",
@@ -246,7 +246,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-rpc"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter-codec",
  "cotter-rpc-derive",
@@ -259,7 +259,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-rpc-derive"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "convert_case",
  "proc-macro-crate",
@@ -270,14 +270,14 @@ dependencies = [
 
 [[package]]
 name = "cotter-rpc-probe"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter-rpc",
 ]
 
 [[package]]
 name = "cotter-transport"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "futures-io",
  "thiserror",
@@ -285,7 +285,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-transport-local"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter-transport",
  "cotter-transport-named-pipe",
@@ -297,7 +297,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-transport-named-pipe"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter-transport",
  "futures-io",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-transport-unix"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter-transport",
  "fs4",

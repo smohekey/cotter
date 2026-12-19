@@ -5,7 +5,7 @@
 //! when asked for zero events.
 
 use cotter::rpc::{Codec, Fault, Stream, StreamMode, rpc};
-use cotter::{ApplicationLifecycle, StartContext};
+use cotter::{Application, ApplicationServer, ServerInitContext};
 
 /// Optional endpoint override used to isolate the example's e2e tests.
 pub const ADDRESS_ENV: &str = "COTTER_EVENTS_ADDRESS";
@@ -70,10 +70,20 @@ impl Events for EventsApp {
 }
 
 #[cotter::application(rpc = crate::Events)]
-impl ApplicationLifecycle for EventsApp {
+impl Application for EventsApp {
 	type Error = EventsError;
 
-	async fn start(_ctx: &StartContext) -> Result<Self, Self::Error> {
-		Ok(EventsApp)
+	fn config() -> cotter::ApplicationConfig {
+		client::config()
+	}
+}
+mod client;
+
+impl ApplicationServer for EventsApp {
+	type MainState = ();
+
+	fn init(ctx: &mut ServerInitContext) -> Result<(Self, ()), Self::Error> {
+		let _ = ctx;
+		Ok((Self, ()))
 	}
 }
