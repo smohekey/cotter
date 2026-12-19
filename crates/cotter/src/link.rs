@@ -129,7 +129,9 @@ impl<A: ApplicationRpc> LazyLink<A> {
 		limits: cotter_rpc::Limits,
 	) -> Result<Option<ClientConnection>, Fault> {
 		loop {
-			match cotter_transport_local::connect(address).await {
+			match cotter_transport_local::connect_with_policy(address, self.config.restricted_named_pipe)
+				.await
+			{
 				Ok(io) => {
 					match ClientConnection::connect_with(io.compat(), control_application, limits).await {
 						Ok(connection) => return Ok(Some(connection)),
@@ -187,7 +189,9 @@ impl<A: ApplicationRpc> LazyLink<A> {
 		let deadline = tokio::time::Instant::now() + self.config.start_timeout;
 
 		loop {
-			match cotter_transport_local::connect(&address).await {
+			match cotter_transport_local::connect_with_policy(&address, self.config.restricted_named_pipe)
+				.await
+			{
 				Ok(io) => match ClientConnection::connect_with_counter(
 					io.compat(),
 					application,
@@ -274,7 +278,9 @@ impl<A: ApplicationRpc> LazyLink<A> {
 		let mut exited: Option<(std::process::ExitStatus, tokio::time::Instant)> = None;
 		let mut last_cause: Option<HandshakeRetry> = None;
 		loop {
-			match cotter_transport_local::connect(address).await {
+			match cotter_transport_local::connect_with_policy(address, self.config.restricted_named_pipe)
+				.await
+			{
 				Ok(io) => match ClientConnection::connect_with_counter(
 					io.compat(),
 					application,

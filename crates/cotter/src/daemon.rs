@@ -9,7 +9,7 @@ use std::{
 	time::Duration,
 };
 
-use cotter_rpc::{HandshakeResponse, Limits, Object, accept_with_policy, encode_error};
+use cotter_rpc::{HandshakeResponse, Object, accept_with_policy, encode_error};
 use cotter_transport::Listener;
 use tokio::task::JoinSet;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -54,9 +54,6 @@ fn run_daemon_process<A: ApplicationRpc>(
 		raw.into_string().map_err(|_| "the COTTER_DAEMON address is not valid UTF-8".to_owned())?;
 	let address = cotter_transport_local::parse_address(&text)
 		.map_err(|error| format!("invalid COTTER_DAEMON address {text:?}: {error}"))?;
-	let limits = config.limits;
-	let shutdown_drain = config.shutdown_drain;
-	let shutdown_abort_grace = config.shutdown_abort_grace;
 
 	// The daemon gets its own thread and runtime so `Application::new()` also works when the
 	// application's `main` is inside `#[tokio::main]`.
@@ -67,7 +64,7 @@ fn run_daemon_process<A: ApplicationRpc>(
 				.enable_all()
 				.build()
 				.map_err(|error| format!("could not build the daemon runtime: {error}"))?;
-			runtime.block_on(serve_daemon::<A>(address, limits, shutdown_drain, shutdown_abort_grace))
+			runtime.block_on(serve_daemon::<A>(address, config))
 		})
 		.map_err(|error| format!("could not start the daemon thread: {error}"))?;
 	match thread.join() {
@@ -78,17 +75,22 @@ fn run_daemon_process<A: ApplicationRpc>(
 
 async fn serve_daemon<A: ApplicationRpc>(
 	address: cotter_transport::Address,
-	limits: Limits,
-	shutdown_drain: Option<Duration>,
-	shutdown_abort_grace: Option<Duration>,
+	config: ApplicationConfig,
 ) -> Result<(), String> {
+	let ApplicationConfig {
+		limits,
+		shutdown_drain,
+		shutdown_abort_grace,
+		restricted_named_pipe,
+		..
+	} = config;
 	let shutdown = Arc::new(ShutdownState::new());
 	let tracker = Tracker::new();
 	let start_ctx = StartContext::new(address.clone(), shutdown.clone(), tracker.clone());
 
 	// Claim the endpoint before starting the application, so a process that loses the
 	// single-instance race exits without running application startup side effects.
-	let mut listener = cotter_transport_local::bind(&address)
+	let mut listener = cotter_transport_local::bind_with_policy(&address, restricted_named_pipe)
 		.map_err(|error| format!("cannot bind {address}: {error}"))?;
 	listener.prepare().map_err(|error| format!("cannot prepare {address}: {error}"))?;
 

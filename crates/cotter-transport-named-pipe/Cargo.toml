@@ -13,3 +13,4 @@ cotter-transport.workspace = true
 futures-io.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+windows-sys = { version = "0.61", features = ["Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Threading"] }

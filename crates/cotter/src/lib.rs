@@ -151,6 +151,8 @@
 
 pub use cotter_derive::application;
 pub use cotter_transport::{Address, AddressError, Connector, Listener, PipeName, UnixSocketPath};
+#[cfg(windows)]
+pub use cotter_transport_local::PipeIdentity;
 
 mod app;
 mod block_on;

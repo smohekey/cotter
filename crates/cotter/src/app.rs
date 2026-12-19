@@ -225,6 +225,7 @@ pub struct ApplicationConfig {
 	pub(crate) limits: Limits,
 	pub(crate) shutdown_drain: Option<Duration>,
 	pub(crate) shutdown_abort_grace: Option<Duration>,
+	pub(crate) restricted_named_pipe: bool,
 }
 
 impl Default for ApplicationConfig {
@@ -237,6 +238,7 @@ impl Default for ApplicationConfig {
 			limits: Limits::default(),
 			shutdown_drain: Some(Duration::from_secs(2)),
 			shutdown_abort_grace: Some(Duration::from_secs(1)),
+			restricted_named_pipe: true,
 		}
 	}
 }
@@ -250,6 +252,14 @@ impl ApplicationConfig {
 	/// Uses `address` instead of the application's default address.
 	pub fn address(mut self, address: Address) -> Self {
 		self.address = Some(address);
+		self
+	}
+
+	/// Restricts a Windows pipe to the daemon's account and verifies the server account
+	/// and session on the client connection before any RPC traffic. Use this on both ends.
+	#[cfg(windows)]
+	pub fn restrict_named_pipe(mut self) -> Self {
+		self.restricted_named_pipe = true;
 		self
 	}
 

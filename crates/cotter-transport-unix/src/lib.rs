@@ -76,7 +76,7 @@ pub async fn connect(
 /// server that tries to bind the same address fails before touching the socket, so two instances
 /// cannot fight over one name.
 pub struct InstanceLock {
-	_file: File,
+	file: File,
 	path: PathBuf,
 }
 
@@ -92,7 +92,7 @@ impl InstanceLock {
 
 		match FileExt::try_lock(&file) {
 			Ok(()) => Ok(Self {
-				_file: file,
+				file,
 				path,
 			}),
 			Err(_) => Err(io::Error::new(
@@ -100,6 +100,13 @@ impl InstanceLock {
 				format!("another cotter server holds {}", path.display()),
 			)),
 		}
+	}
+}
+
+impl Drop for InstanceLock {
+	fn drop(&mut self) {
+		// Release the advisory lock even when a concurrent fork transiently holds the file.
+		let _ = FileExt::unlock(&self.file);
 	}
 }
 
@@ -121,47 +128,22 @@ pub fn bind_unlocked(address: &Address) -> io::Result<SocketListener> {
 	SocketListener::new(socket_path(address)?, None)
 }
 
-/// The address an application should use when the caller has no opinion.
+mod endpoint;
+
+/// Resolves a private per-application Unix socket.
 ///
-/// Prefers `XDG_RUNTIME_DIR`, which is per-user and private to the session, and falls back to the
-/// temporary directory. The socket lives inside a per-application directory created `0700`, so it
-/// is unreachable to other local users from the moment it exists — the `0600` [`bind`] applies is
-/// then belt-and-braces rather than the only thing standing between them and a connection.
-///
-/// An address that does not fit the platform's socket path limit, or a name that is empty or
-/// contains a separator, is rejected here rather than failing later at `bind`.
+/// Uses a trusted private runtime directory, or a private directory in the effective account's
+/// home. The default home directory name is `.cotter-<app>`.
 pub fn default_address(app: &str) -> io::Result<Address> {
-	let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
-	resolve_address(app, runtime_dir).map(Address::from)
+	application_address(app, None)
 }
 
-fn resolve_address(app: &str, runtime_dir: Option<PathBuf>) -> io::Result<UnixSocketPath> {
-	let base = runtime_dir.unwrap_or_else(std::env::temp_dir);
-	let path = address_path(app, &base).map_err(invalid_address)?;
-
-	let dir = path.as_path().parent().expect("an address has a parent directory");
-	std::fs::create_dir_all(dir)?;
-	std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-
-	Ok(path)
-}
-
-/// The address itself, without touching the filesystem, so it can be tested apart from the
-/// directory it will live in.
-fn address_path(app: &str, base: &Path) -> Result<UnixSocketPath, cotter_transport::AddressError> {
-	if app.is_empty() {
-		return Err(cotter_transport::AddressError::Empty);
-	}
-	// The name becomes a directory name; a separator would let it escape the base directory.
-	if app.contains(['/', '\\']) {
-		return Err(cotter_transport::AddressError::Separator);
-	}
-
-	UnixSocketPath::new(base.join(app).join("daemon.sock"))
-}
-
-fn invalid_address(error: cotter_transport::AddressError) -> io::Error {
-	io::Error::new(io::ErrorKind::InvalidInput, error)
+/// Resolves a private Unix socket with an optional account-home directory override.
+///
+/// The override is one directory name relative to the account home. It is ignored when a
+/// trusted runtime directory is available.
+pub fn application_address(app: &str, home_directory: Option<&str>) -> io::Result<Address> {
+	endpoint::address(app, home_directory)
 }
 
 impl SocketListener {
@@ -219,7 +201,7 @@ mod tests {
 
 	use cotter_transport::{Address, Listener, UnixSocketPath};
 
-	use super::{address_path, bind, bind_unlocked, connect, default_address};
+	use super::{InstanceLock, bind, bind_unlocked, connect, default_address};
 
 	fn temp_path(name: &str) -> PathBuf {
 		let dir = std::env::temp_dir().join(format!("cotter-transport-unix-{}", std::process::id()));
@@ -283,26 +265,21 @@ mod tests {
 	}
 
 	#[test]
+	fn dropping_the_lock_releases_it_with_an_inherited_file_reference() {
+		let path = socket("inherited-lock.sock");
+		let lock = InstanceLock::acquire(path.as_path()).expect("lock");
+		let inherited = lock.file.try_clone().expect("duplicate lock file");
+		drop(lock);
+		let _new_owner = InstanceLock::acquire(path.as_path()).expect("lock released");
+		drop(inherited);
+	}
+
+	#[test]
 	fn the_socket_is_owner_only() {
 		let path = socket("perm.sock");
 		let _bound = bind(&Address::from(path.clone())).expect("bind");
 		let mode = std::fs::metadata(path.as_path()).expect("metadata").permissions().mode();
 		assert_eq!(mode & 0o777, 0o600);
-	}
-
-	#[test]
-	fn builds_the_path_inside_a_per_application_directory() {
-		let runtime = PathBuf::from("/run/user/1234");
-		let resolved = address_path("app", &runtime).expect("resolved");
-		assert_eq!(resolved.as_path(), PathBuf::from("/run/user/1234/app/daemon.sock"));
-	}
-
-	#[test]
-	fn refuses_an_application_name_that_would_escape() {
-		let base = std::env::temp_dir();
-		assert!(address_path("", &base).is_err());
-		assert!(address_path("../other", &base).is_err());
-		assert!(address_path("a/b", &base).is_err());
 	}
 
 	#[test]

@@ -17,14 +17,15 @@
 //! Pipes are created with the default Windows security descriptor: it grants full control to the
 //! owner, administrators and LocalSystem, and lets other local users open the pipe **read-only**.
 //! That is not the guarantee the Unix transport gives — its socket is `0600` inside a `0700`
-//! directory — so on a multi-user machine another account can connect and read what the server
-//! sends on that connection. Closing it needs a security descriptor on `CreateNamedPipe`, which
-//! tokio does not expose.
+//! directory. The restricted listener sets an account-specific security descriptor instead.
 //!
 //! Remote clients are refused: `PIPE_REJECT_REMOTE_CLIENTS` is on, which is also tokio's default.
 #![cfg(windows)]
 
 use std::io;
+
+mod identity;
+pub use identity::PipeIdentity;
 
 use cotter_transport::{Address, Connector, Listener, PipeName};
 
@@ -57,6 +58,7 @@ use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 /// A bound named pipe.
 pub struct PipeListener {
 	name: String,
+	owner: Option<PipeIdentity>,
 	/// Whether this listener has already created an instance, which is what claimed the name.
 	claimed: bool,
 	pending: Option<NamedPipeServer>,
@@ -120,7 +122,11 @@ impl PipeListener {
 			options.first_pipe_instance(true);
 		}
 
-		match options.create(&self.name) {
+		let result = match &self.owner {
+			Some(owner) => owner.create_pipe(&options, &self.name),
+			None => options.create(&self.name),
+		};
+		match result {
 			Ok(server) => {
 				self.claimed = true;
 				Ok(server)
@@ -148,20 +154,34 @@ impl Connector for NamedPipes {
 	type Connection = Compat<NamedPipeClient>;
 
 	async fn connect(address: &Address) -> io::Result<Self::Connection> {
-		let name = match address {
-			Address::NamedPipe(name) => name.to_string(),
-			Address::UnixSocket(_) => return Err(wrong_address()),
-		};
+		connect_pipe(address, None).await
+	}
+}
 
-		let deadline = tokio::time::Instant::now() + CONNECT_RETRY_WINDOW;
-		loop {
-			match ClientOptions::new().open(&name) {
-				Ok(client) => return Ok(client.compat()),
-				Err(error) if is_waitable(&error) && tokio::time::Instant::now() < deadline => {
-					tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+async fn connect_pipe(
+	address: &Address,
+	expected: Option<&PipeIdentity>,
+) -> io::Result<Compat<NamedPipeClient>> {
+	let name = match address {
+		Address::NamedPipe(name) => name.to_string(),
+		Address::UnixSocket(_) => return Err(wrong_address()),
+	};
+
+	let deadline = tokio::time::Instant::now() + CONNECT_RETRY_WINDOW;
+	loop {
+		match ClientOptions::new().open(&name) {
+			Ok(client) => {
+				if let Some(expected) = expected {
+					expected
+						.verify(&client)
+						.map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
 				}
-				Err(error) => return Err(error),
+				return Ok(client.compat());
 			}
+			Err(error) if is_waitable(&error) && tokio::time::Instant::now() < deadline => {
+				tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+			}
+			Err(error) => return Err(error),
 		}
 	}
 }
@@ -176,6 +196,18 @@ pub async fn connect(
 	<NamedPipes as Connector>::connect(address).await
 }
 
+/// Dials a pipe, optionally verifying the current account and session before returning its stream.
+pub async fn connect_with_policy(
+	address: &Address,
+	restricted: bool,
+) -> io::Result<impl futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + use<>> {
+	let expected = restricted
+		.then(PipeIdentity::current)
+		.transpose()
+		.map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
+	connect_pipe(address, expected.as_ref()).await
+}
+
 /// Binds a pipe name. The name is claimed on the first `accept`, not here, because creating a pipe
 /// instance needs a reactor.
 pub fn bind(address: &Address) -> io::Result<PipeListener> {
@@ -186,9 +218,17 @@ pub fn bind(address: &Address) -> io::Result<PipeListener> {
 
 	Ok(PipeListener {
 		name,
+		owner: None,
 		claimed: false,
 		pending: None,
 	})
+}
+
+/// Binds a pipe with the current account as its owner and sole DACL entry.
+pub fn bind_restricted(address: &Address) -> io::Result<PipeListener> {
+	let mut listener = bind(address)?;
+	listener.owner = Some(PipeIdentity::current()?);
+	Ok(listener)
 }
 
 /// The address an application should use when the caller has no opinion.
@@ -196,6 +236,13 @@ pub fn default_address(app: &str) -> io::Result<Address> {
 	PipeName::new(app)
 		.map(Address::from)
 		.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
+/// Derives an endpoint for the current account and desktop session.
+pub fn application_address(app: &str) -> io::Result<Address> {
+	PipeName::new(app).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+	let identity = PipeIdentity::current()?;
+	default_address(&format!("{app}-session-{}-{}", identity.session(), identity.sid()))
 }
 
 /// Whether a failed dial is worth retrying: the server is between instances, or has not made one
@@ -213,12 +260,25 @@ fn wrong_address() -> io::Error {
 
 #[cfg(test)]
 mod tests {
+	use std::io;
+
 	use cotter_transport::{Address, Listener};
 
-	use super::{bind, connect};
+	use super::{PipeIdentity, application_address, bind, connect};
 
 	fn address(name: &str) -> Address {
 		Address::named_pipe(format!("cotter-test-{}-{}", std::process::id(), name)).expect("valid")
+	}
+
+	#[test]
+	fn application_endpoint_includes_the_current_account_and_session() -> io::Result<()> {
+		let identity = PipeIdentity::current()?;
+		assert!(identity.sid().starts_with("S-1-"));
+		assert_eq!(
+			application_address("example")?.to_string(),
+			format!(r"\\.\pipe\example-session-{}-{}", identity.session(), identity.sid())
+		);
+		Ok(())
 	}
 
 	#[tokio::test]
