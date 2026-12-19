@@ -1,9 +1,9 @@
 //! Derives for the `cotter` application face.
 //!
 //! `#[cotter::application(rpc = crate::Root)]` is placed on an
-//! `impl ApplicationLifecycle for App` block and generates the bridge from the application type
+//! `impl Application for App` block and generates the bridge from the application type
 //! to its root `#[rpc]` interface: the root client type, the structural fingerprint, root object
-//! construction, and the default address.
+//! construction, and the endpoint name.
 //!
 //! The `rpc` path must include the module path to the trait (for example `crate::api::Root`, not
 //! an imported or aliased `Root`), because the derive resolves the generated client type and
@@ -13,13 +13,15 @@ use convert_case::{Case, Casing};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use syn::{Error, Ident, ItemImpl, LitStr, Path, ext::IdentExt, parse_macro_input, parse_quote};
+use syn::{
+	Error, Ident, ItemFn, ItemImpl, LitStr, Path, ext::IdentExt, parse_macro_input, parse_quote,
+};
 
-/// Connects an `ApplicationLifecycle` implementation to its root `#[rpc]` trait.
+/// Connects an `Application` implementation to its root `#[rpc]` trait.
 ///
 /// ```ignore
 /// #[cotter::application(rpc = crate::Root)]
-/// impl ApplicationLifecycle for MyApp { ... }
+/// impl Application for MyApp { ... }
 /// ```
 ///
 /// `rpc` must be a full path to the trait, including its module (for example `crate::api::Root`),
@@ -69,16 +71,16 @@ fn expand(rpc: Path, name: Option<LitStr>, item: ItemImpl) -> syn::Result<TokenS
 	let Some((_, trait_path, _)) = &item.trait_ else {
 		return Err(Error::new_spanned(
 			&item,
-			"`#[application]` belongs on an `impl ApplicationLifecycle for MyApp` block",
+			"`#[application]` belongs on an `impl Application for MyApp` block",
 		));
 	};
 	let Some(trait_last) = trait_path.segments.last() else {
-		return Err(Error::new_spanned(trait_path, "expected `ApplicationLifecycle`"));
+		return Err(Error::new_spanned(trait_path, "expected `Application`"));
 	};
-	if trait_last.ident.unraw() != "ApplicationLifecycle" {
+	if trait_last.ident.unraw() != "Application" {
 		return Err(Error::new_spanned(
 			trait_path,
-			"`#[application]` belongs on an `impl ApplicationLifecycle for MyApp` block",
+			"`#[application]` belongs on an `impl Application for MyApp` block",
 		));
 	}
 	if item.unsafety.is_some() || item.defaultness.is_some() {
@@ -107,14 +109,7 @@ fn expand(rpc: Path, name: Option<LitStr>, item: ItemImpl) -> syn::Result<TokenS
 	let mut object_ext_path = rpc.clone();
 	object_ext_path.segments.last_mut().expect("checked above").ident = object_ext_ident;
 
-	let cotter: Path = match proc_macro_crate::crate_name("cotter") {
-		Ok(proc_macro_crate::FoundCrate::Itself) => parse_quote!(::cotter),
-		Ok(proc_macro_crate::FoundCrate::Name(name)) => {
-			let ident = Ident::new(&name, proc_macro2::Span::call_site());
-			parse_quote!(::#ident)
-		}
-		Err(_) => parse_quote!(::cotter),
-	};
+	let cotter = cotter_path();
 
 	let name_literal = name.unwrap_or_else(|| {
 		LitStr::new(
@@ -153,11 +148,50 @@ fn expand(rpc: Path, name: Option<LitStr>, item: ItemImpl) -> syn::Result<TokenS
 				)
 			}
 
-			fn default_address() -> ::std::io::Result<#cotter::Address> {
-				#cotter::local::default_address(#name_literal)
+			fn name() -> &'static str {
+				#name_literal
 			}
 		}
 	})
+}
+
+/// Runs an async entry point on the process main thread using Cotter's entry runtime.
+///
+/// The runtime starts no scheduler workers. An application's daemon initialization can
+/// therefore prepare thread-affine state before Cotter creates the daemon worker runtime.
+#[proc_macro_attribute]
+pub fn main(args: TokenStream, input: TokenStream) -> TokenStream {
+	let mut function = parse_macro_input!(input as ItemFn);
+	if !args.is_empty() {
+		return Error::new_spanned(&function.sig, "#[cotter::main] takes no arguments")
+			.to_compile_error()
+			.into();
+	}
+	let sig = &mut function.sig;
+	if sig.ident != "main"
+		|| sig.asyncness.take().is_none()
+		|| !sig.inputs.is_empty()
+		|| !sig.generics.params.is_empty()
+	{
+		return Error::new_spanned(sig, "#[cotter::main] requires an async fn main()")
+			.to_compile_error()
+			.into();
+	}
+	let cotter = cotter_path();
+	let body = function.block;
+	function.block = Box::new(parse_quote!({ #cotter::__private::entry(async move #body) }));
+	quote!(#function).into()
+}
+
+fn cotter_path() -> Path {
+	match proc_macro_crate::crate_name("cotter") {
+		Ok(proc_macro_crate::FoundCrate::Itself) => parse_quote!(::cotter),
+		Ok(proc_macro_crate::FoundCrate::Name(name)) => {
+			let ident = Ident::new(&name, proc_macro2::Span::call_site());
+			parse_quote!(::#ident)
+		}
+		Err(_) => parse_quote!(::cotter),
+	}
 }
 
 #[cfg(test)]
@@ -167,7 +201,7 @@ mod tests {
 
 	fn expand_with(rpc: &str) -> syn::Result<proc_macro2::TokenStream> {
 		let rpc: Path = parse_str(rpc).expect("valid path");
-		let item: ItemImpl = parse_str("impl cotter::ApplicationLifecycle for App {}").expect("impl");
+		let item: ItemImpl = parse_str("impl cotter::Application for App {}").expect("impl");
 		expand(rpc, None, item)
 	}
 

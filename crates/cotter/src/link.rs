@@ -31,7 +31,7 @@ const EXIT_GRACE: Duration = Duration::from_secs(2);
 /// How often it retries while waiting.
 const RETRY_DELAY: Duration = Duration::from_millis(20);
 
-/// The client-side lazy link behind [`Application`](crate::Application)'s root client.
+/// The client-side lazy link behind [`Client`](crate::Client)'s root client.
 pub(crate) struct LazyLink<A: ApplicationRpc> {
 	config: ApplicationConfig,
 	state: Mutex<Option<Arc<ClientConnection>>>,
@@ -129,9 +129,7 @@ impl<A: ApplicationRpc> LazyLink<A> {
 		limits: cotter_rpc::Limits,
 	) -> Result<Option<ClientConnection>, Fault> {
 		loop {
-			match cotter_transport_local::connect_with_policy(address, self.config.restricted_named_pipe)
-				.await
-			{
+			match cotter_transport_local::connect_application(address).await {
 				Ok(io) => {
 					match ClientConnection::connect_with(io.compat(), control_application, limits).await {
 						Ok(connection) => return Ok(Some(connection)),
@@ -176,9 +174,10 @@ impl<A: ApplicationRpc> LazyLink<A> {
 	fn resolved_address(&self) -> Result<Address, Fault> {
 		match &self.config.address {
 			Some(address) => Ok(address.clone()),
-			None => A::default_address().map_err(|error| {
-				Fault::disconnected(format!("could not determine the default daemon address: {error}"))
-			}),
+			None => cotter_transport_local::application_address(A::name(), A::HOME_RUNTIME_DIRECTORY)
+				.map_err(|error| {
+					Fault::disconnected(format!("could not determine the default daemon address: {error}"))
+				}),
 		}
 	}
 
@@ -189,9 +188,7 @@ impl<A: ApplicationRpc> LazyLink<A> {
 		let deadline = tokio::time::Instant::now() + self.config.start_timeout;
 
 		loop {
-			match cotter_transport_local::connect_with_policy(&address, self.config.restricted_named_pipe)
-				.await
-			{
+			match cotter_transport_local::connect_application(&address).await {
 				Ok(io) => match ClientConnection::connect_with_counter(
 					io.compat(),
 					application,
@@ -278,9 +275,7 @@ impl<A: ApplicationRpc> LazyLink<A> {
 		let mut exited: Option<(std::process::ExitStatus, tokio::time::Instant)> = None;
 		let mut last_cause: Option<HandshakeRetry> = None;
 		loop {
-			match cotter_transport_local::connect_with_policy(address, self.config.restricted_named_pipe)
-				.await
-			{
+			match cotter_transport_local::connect_application(address).await {
 				Ok(io) => match ClientConnection::connect_with_counter(
 					io.compat(),
 					application,

@@ -11,28 +11,34 @@ use std::io;
 use cotter_transport::Address;
 
 #[cfg(windows)]
-pub use cotter_transport_named_pipe::{PipeIdentity, connect_with_policy};
-#[cfg(windows)]
 pub use cotter_transport_named_pipe::{PipeListener as Listener, bind, connect};
 #[cfg(unix)]
 pub use cotter_transport_unix::{SocketListener as Listener, bind, connect};
 
-/// Binds the local transport with the requested Windows pipe policy.
-pub fn bind_with_policy(address: &Address, _restricted: bool) -> io::Result<Listener> {
-	#[cfg(windows)]
-	if _restricted {
-		return cotter_transport_named_pipe::bind_restricted(address);
+/// Binds an application endpoint with the current account's access policy.
+pub fn bind_application(address: &Address) -> io::Result<Listener> {
+	#[cfg(unix)]
+	{
+		bind(address)
 	}
-	bind(address)
+	#[cfg(windows)]
+	{
+		cotter_transport_named_pipe::bind_restricted(address)
+	}
 }
 
-/// Dials a Unix socket. The named-pipe policy only applies on Windows.
-#[cfg(unix)]
-pub async fn connect_with_policy(
+/// Dials an application endpoint, authenticating Windows pipe servers before RPC.
+pub async fn connect_application(
 	address: &Address,
-	_restricted: bool,
 ) -> io::Result<impl futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + use<>> {
-	connect(address).await
+	#[cfg(unix)]
+	{
+		connect(address).await
+	}
+	#[cfg(windows)]
+	{
+		cotter_transport_named_pipe::connect_with_policy(address, true).await
+	}
 }
 
 /// The standard private endpoint for an application.
