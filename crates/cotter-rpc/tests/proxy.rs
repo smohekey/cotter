@@ -1,9 +1,13 @@
 //! Client proxies, dispatch parts, and composed objects, without a socket.
 
-use std::sync::Arc;
+use std::sync::{
+	Arc,
+	atomic::{AtomicU64, Ordering},
+};
 
 use cotter_rpc::{
-	BoxFuture, Caller, Encoder, Fault, FaultKind, Object, Proxy, Reply, encode_fault, rpc,
+	BoxFuture, CallReply, CallTarget, Caller, Encoder, Fault, FaultKind, Object, Proxy, Reply,
+	ResponseFuture, SentCall, encode_fault, rpc,
 };
 
 #[rpc]
@@ -36,25 +40,39 @@ impl Counter for CounterService {
 
 struct LocalCaller {
 	object: Arc<Object>,
+	next: AtomicU64,
 }
 
 impl Caller for LocalCaller {
-	fn call<'a>(
-		&'a self,
-		_target: u64,
+	fn allocate_request(&self) -> u64 {
+		self.next.fetch_add(1, Ordering::Relaxed)
+	}
+
+	fn send_call(
+		self: Arc<Self>,
+		_request: u64,
+		_target: CallTarget,
 		interface: u64,
 		method: u16,
-		params: Encoder<'a>,
-	) -> BoxFuture<'a, Result<cotter_rpc::CallReply, Fault>> {
-		let object = self.object.clone();
-		let handles = self.handles();
+		params: Encoder,
+		_status: Arc<cotter_rpc::CallStatus>,
+		_detached: bool,
+	) -> BoxFuture<'static, Result<SentCall, Fault>> {
 		Box::pin(async move {
+			let handles = &cotter_rpc::NoHandles;
 			let bytes = params(handles).map_err(|error| encode_fault(handles, error))?;
-			let reply = object.dispatch(interface, method, &bytes, handles).await?;
-			let Reply::Value(bytes) = reply else {
-				return Err(Fault::internal("expected a value reply"));
+			let reply = self.object.dispatch(interface, method, &bytes, handles).await?;
+			let bytes = match reply {
+				Reply::Value(bytes) => bytes,
+				Reply::Promised(reply) => reply.bytes().to_vec(),
+				Reply::Stream(_) => return Err(Fault::internal("expected a value reply")),
 			};
-			Ok(cotter_rpc::CallReply::new(bytes, Arc::new(cotter_rpc::NoHandles)))
+			let response: ResponseFuture =
+				Box::pin(async move { Ok(CallReply::new(bytes, Arc::new(cotter_rpc::NoHandles))) });
+			Ok(SentCall {
+				response,
+				caller: self,
+			})
 		})
 	}
 }
@@ -63,6 +81,7 @@ fn local(object: Arc<Object>) -> Proxy {
 	Proxy::new(
 		Arc::new(LocalCaller {
 			object,
+			next: AtomicU64::new(0),
 		}),
 		1,
 	)

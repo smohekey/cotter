@@ -1,0 +1,5 @@
+error: enum variants `Http` and `HTTP` both generate pipeline accessor `http`; rename one variant
+ --> tests/ui/enum_accessor_collision.rs:6:2
+  |
+6 |     HTTP(u32),
+  |     ^^^^

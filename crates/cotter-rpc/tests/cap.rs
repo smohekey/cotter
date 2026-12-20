@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use cotter_rpc::{BoxFuture, Caller, Cap, CapInterface, Encoder, Fault, Proxy, rpc};
+use cotter_rpc::{
+	BoxFuture, CallTarget, Caller, Cap, CapInterface, Encoder, Fault, Proxy, SentCall, rpc,
+};
 
 #[rpc]
 trait Session {
@@ -60,13 +62,20 @@ fn a_client_type_carries_its_interface_identity() {
 struct UnusedCaller;
 
 impl Caller for UnusedCaller {
-	fn call<'a>(
-		&'a self,
-		_target: u64,
+	fn allocate_request(&self) -> u64 {
+		0
+	}
+
+	fn send_call(
+		self: Arc<Self>,
+		_request: u64,
+		_target: CallTarget,
 		_interface: u64,
 		_method: u16,
-		_params: Encoder<'a>,
-	) -> BoxFuture<'a, Result<cotter_rpc::CallReply, Fault>> {
+		_params: Encoder,
+		_status: Arc<cotter_rpc::CallStatus>,
+		_detached: bool,
+	) -> BoxFuture<'static, Result<SentCall, Fault>> {
 		Box::pin(async { Err(Fault::internal("unused")) })
 	}
 }
@@ -74,6 +83,6 @@ impl Caller for UnusedCaller {
 #[test]
 fn a_client_newtype_derefs_to_its_proxy() {
 	let proxy = Proxy::new(Arc::new(UnusedCaller), 7);
-	let client = SessionClient::new(proxy);
+	let client = SessionClient::from(proxy);
 	assert_eq!(client.target(), 7);
 }

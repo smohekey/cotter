@@ -6,7 +6,7 @@ use std::{
 };
 
 use cotter::{Address, Application, ApplicationConfig, block_on, daemon_log_path, local};
-use cotter_example_counter::{ADDRESS_ENV, CounterApp, CounterError, CounterRoot, Session};
+use cotter_example_counter::{ADDRESS_ENV, CounterApp, CounterError};
 
 fn address(name: &str) -> Address {
 	let app = format!("cotter-counter-test-{}-{name}", std::process::id());
@@ -58,7 +58,7 @@ fn a_session_capability_persists_across_one_shot_invocations() {
 	let app = open_app(&address);
 
 	let session = block_on(app.create()).expect("create");
-	let client = session.client().expect("remote session");
+	let client = &session;
 	let id = block_on(client.id()).expect("id");
 	assert_eq!(id, 1);
 	assert_eq!(block_on(client.bump(2)).expect("bump"), 2);
@@ -69,7 +69,7 @@ fn a_session_capability_persists_across_one_shot_invocations() {
 	// The tracked keepalive task holds the daemon open after the first client goes away.
 	let other = open_app(&address);
 	let session = attach_when_free(&other, id);
-	let client = session.client().expect("remote session");
+	let client = &session;
 	assert_eq!(block_on(client.value()).expect("value"), 5);
 	drop(session);
 
@@ -85,7 +85,7 @@ fn takeover_replaces_the_generation_and_stale_handles_are_refused() {
 	let app = open_app(&address);
 
 	let first = block_on(app.create()).expect("create");
-	let first_client = first.client().expect("remote session");
+	let first_client = &first;
 	let id = block_on(first_client.id()).expect("id");
 	assert_eq!(block_on(first_client.bump(1)).expect("bump"), 1);
 
@@ -95,7 +95,7 @@ fn takeover_replaces_the_generation_and_stale_handles_are_refused() {
 	));
 
 	let second = block_on(app.attach(id, true)).expect("takeover");
-	let second_client = second.client().expect("remote session");
+	let second_client = &second;
 	assert_eq!(block_on(first_client.bump(1)), Err(CounterError::Stale(id)));
 	assert_eq!(block_on(second_client.bump(2)).expect("bump"), 3);
 
@@ -115,7 +115,7 @@ fn detach_releases_the_attachment_and_sweep_forgets_idle_sessions() {
 	let app = open_app(&address);
 
 	let session = block_on(app.create()).expect("create");
-	let client = session.client().expect("remote session");
+	let client = &session;
 	let id = block_on(client.id()).expect("id");
 	assert_eq!(block_on(client.bump(4)).expect("bump"), 4);
 
@@ -124,7 +124,7 @@ fn detach_releases_the_attachment_and_sweep_forgets_idle_sessions() {
 
 	// A detached session can be attached again; the old capability becomes stale.
 	let next = block_on(app.attach(id, false)).expect("reattach detached");
-	let next_client = next.client().expect("remote session");
+	let next_client = &next;
 	assert_eq!(block_on(client.bump(1)), Err(CounterError::Stale(id)));
 	assert_eq!(block_on(next_client.value()).expect("value"), 4);
 

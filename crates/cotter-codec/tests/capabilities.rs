@@ -9,6 +9,9 @@ use std::{
 };
 
 use cotter_codec::{
+	__private::pipeline::{
+		NoPipeline, Pipeline, PipelineContext, PromisePath, PromisePathError, PromisedOp,
+	},
 	Codec, DecodeStruct, EncodeStruct, Field, Handles,
 	fingerprint::{Fingerprinter, TAG_U64},
 	from_bytes_with, to_bytes, to_bytes_with,
@@ -101,6 +104,48 @@ impl Field for Fails {
 	}
 
 	fn fingerprint(_state: &mut Fingerprinter) {}
+}
+
+impl Pipeline for Handle {
+	type View = NoPipeline;
+
+	fn pipeline(_context: &PipelineContext) -> Self::View {
+		NoPipeline
+	}
+}
+
+impl PromisePath for Handle {
+	fn resolve_promise(
+		&self,
+		path: &[PromisedOp],
+	) -> Result<Option<Box<dyn Any + Send + Sync>>, PromisePathError> {
+		if path.is_empty() {
+			Ok(None)
+		} else {
+			Err(PromisePathError::InvalidPath)
+		}
+	}
+}
+
+impl Pipeline for Fails {
+	type View = NoPipeline;
+
+	fn pipeline(_context: &PipelineContext) -> Self::View {
+		NoPipeline
+	}
+}
+
+impl PromisePath for Fails {
+	fn resolve_promise(
+		&self,
+		path: &[PromisedOp],
+	) -> Result<Option<Box<dyn Any + Send + Sync>>, PromisePathError> {
+		if path.is_empty() {
+			Ok(None)
+		} else {
+			Err(PromisePathError::InvalidPath)
+		}
+	}
 }
 
 #[derive(Codec)]

@@ -62,6 +62,7 @@ dependencies = [
 name = "cotter-codec-derive"
 version = "0.2.0"
 dependencies = [
+ "convert_case",
  "proc-macro-crate",
  "proc-macro2",
  "quote",

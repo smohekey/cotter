@@ -1,0 +1,5 @@
+error: enum variant `SELF` generates invalid pipeline accessor `self`; rename the variant
+ --> tests/ui/enum_accessor_invalid.rs:5:2
+  |
+5 |     SELF(u32),
+  |     ^^^^

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use cotter::{Application, ApplicationConfig};
-use cotter_app_probe::{AppError, AppRoot, ProbeApp};
+use cotter_app_probe::{AppError, ProbeApp};
 
 fn drain_from_env(config: ApplicationConfig) -> ApplicationConfig {
 	match std::env::var("COTTER_PROBE_SHUTDOWN_DRAIN_MS") {

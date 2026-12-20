@@ -9,10 +9,11 @@
 //! `cotter-codec` is used only when neither runtime is present. A dev-dependency-only entry
 //! resolves for tests but is missing from the library target.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 mod paths;
 
+use convert_case::{Case, Casing};
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
@@ -143,6 +144,7 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 		attributes.push(field_attr(&field.attrs)?);
 	}
 	let pinned = attributes.iter().filter(|attribute| attribute.ordinal.is_some()).count();
+	let ordinals_pinned = pinned != 0;
 	if pinned != 0 && pinned != attributes.len() {
 		return Err(Error::new_spanned(
 			&input.ident,
@@ -344,6 +346,7 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 		(setup, encode, decode, struct_size)
 	};
 
+	let pipeline = pipeline_struct(name, fields, &specs, ordinals_pinned, &codec);
 	let tokens = quote! {
 		#setup
 
@@ -572,6 +575,8 @@ fn expand_struct(input: &DeriveInput, data: &syn::DataStruct) -> Result<TokenStr
 			type Reader<'a> = #reader<'a>;
 			type Builder<'a> = #builder<'a>;
 		}
+
+		#pipeline
 	};
 
 	Ok(tokens)
@@ -816,7 +821,8 @@ fn expand_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2
 		}
 	};
 
-	Ok(quote! { #tokens #union_tokens })
+	let pipeline = pipeline_unit_enum(name, &codec);
+	Ok(quote! { #tokens #union_tokens #pipeline })
 }
 
 fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<TokenStream2> {
@@ -1270,7 +1276,451 @@ fn expand_payload_enum(input: &DeriveInput, data: &syn::DataEnum) -> Result<Toke
 		}
 	};
 
-	Ok(tokens)
+	let pipeline = pipeline_payload_enum(name, &variants, &codec)?;
+	Ok(quote! { #tokens #pipeline })
+}
+
+fn pipeline_struct(
+	name: &Ident,
+	fields: &syn::punctuated::Punctuated<syn::Field, syn::token::Comma>,
+	specs: &[Spec],
+	pinned: bool,
+	codec: &TokenStream2,
+) -> TokenStream2 {
+	let pipeline_ident = format_ident!("__Cotter{}Pipeline", name);
+	let field_idents: Vec<_> = fields
+		.iter()
+		.map(|field| field.ident.clone().expect("named fields always have identifiers"))
+		.collect();
+	let field_types: Vec<_> = fields.iter().map(|field| field.ty.clone()).collect();
+	let field_vis: Vec<_> = fields.iter().map(|field| field.vis.clone()).collect();
+	let field_ordinals: Vec<TokenStream2> = if pinned {
+		specs
+			.iter()
+			.map(|spec| {
+				let ordinal = spec.ordinal;
+				quote! { #ordinal as u32 }
+			})
+			.collect()
+	} else {
+		let mut current = quote! { 0u32 };
+		let mut ordinals = Vec::with_capacity(specs.len());
+		for spec in specs {
+			ordinals.push(current.clone());
+			let span = field_span(spec);
+			current = quote! { #current + (#span) };
+		}
+		ordinals
+	};
+	let view_fields =
+		field_idents.iter().zip(&field_types).zip(&field_vis).map(|((ident, ty), vis)| {
+			quote! { #vis #ident: <#ty as #codec::__private::pipeline::Pipeline>::View }
+		});
+	let pipeline_fields =
+		field_idents.iter().zip(&field_types).zip(&field_ordinals).map(|((ident, ty), ordinal)| {
+			quote! {
+				#ident: <#ty as #codec::__private::pipeline::Pipeline>::pipeline(
+					&context.with_op(#codec::__private::pipeline::PromisedOp::field(#ordinal)),
+				)
+			}
+		});
+	let resolve_arms =
+		field_idents.iter().zip(&field_types).zip(&field_ordinals).map(|((ident, ty), ordinal)| {
+			quote! {
+				if (first.value as u32) == (#ordinal) {
+					return <#ty as #codec::__private::pipeline::PromisePath>::resolve_promise(
+						&self.#ident,
+						rest,
+					);
+				}
+			}
+		});
+	quote! {
+		#[doc(hidden)]
+		pub struct #pipeline_ident {
+			#(#view_fields),*
+		}
+
+		impl #codec::__private::pipeline::Pipeline for #name {
+			type View = #pipeline_ident;
+
+			fn pipeline(
+				context: &#codec::__private::pipeline::PipelineContext,
+			) -> Self::View {
+				#pipeline_ident {
+					#(#pipeline_fields),*
+				}
+			}
+		}
+
+		impl #codec::__private::pipeline::PromisePath for #name {
+			fn resolve_promise(
+				&self,
+				path: &[#codec::__private::pipeline::PromisedOp],
+			) -> ::core::result::Result<
+				::core::option::Option<::std::boxed::Box<dyn ::std::any::Any + Send + Sync>>,
+				#codec::__private::pipeline::PromisePathError,
+			> {
+				let Some((first, rest)) = path.split_first() else {
+					return ::core::result::Result::Ok(::core::option::Option::None);
+				};
+				if first.kind != #codec::__private::pipeline::PromisedOpKind::Field {
+					return ::core::result::Result::Err(
+						#codec::__private::pipeline::PromisePathError::InvalidPath,
+					);
+				}
+				#(#resolve_arms)*
+				::core::result::Result::Err(
+					#codec::__private::pipeline::PromisePathError::InvalidPath,
+				)
+			}
+		}
+	}
+}
+
+fn pipeline_unit_enum(name: &Ident, codec: &TokenStream2) -> TokenStream2 {
+	quote! {
+		impl #codec::__private::pipeline::Pipeline for #name {
+			type View = #codec::__private::pipeline::NoPipeline;
+
+			fn pipeline(
+				_context: &#codec::__private::pipeline::PipelineContext,
+			) -> Self::View {
+				#codec::__private::pipeline::NoPipeline
+			}
+		}
+
+		impl #codec::__private::pipeline::PromisePath for #name {
+			fn resolve_promise(
+				&self,
+				_path: &[#codec::__private::pipeline::PromisedOp],
+			) -> ::core::result::Result<
+				::core::option::Option<::std::boxed::Box<dyn ::std::any::Any + Send + Sync>>,
+				#codec::__private::pipeline::PromisePathError,
+			> {
+				::core::result::Result::Err(
+					#codec::__private::pipeline::PromisePathError::NotCapability,
+				)
+			}
+		}
+	}
+}
+
+fn pipeline_payload_enum(
+	name: &Ident,
+	variants: &[(Ident, &Fields, u32)],
+	codec: &TokenStream2,
+) -> Result<TokenStream2> {
+	let pipeline_ident = format_ident!("__Cotter{}Pipeline", name);
+	let enum_name = name.unraw().to_string();
+	let enum_len = enum_name.chars().count();
+	let mut methods = Vec::new();
+	let mut variant_structs = Vec::new();
+	let mut resolve_arms = Vec::new();
+	let mut accessor_names: BTreeMap<String, &Ident> = BTreeMap::new();
+
+	for (ident, fields, ordinal) in variants.iter() {
+		let discriminant = *ordinal;
+		let snake = ident.unraw().to_string().to_case(Case::Snake);
+		let generates_accessor = match fields {
+			Fields::Unit => false,
+			Fields::Unnamed(fields) => !fields.unnamed.is_empty(),
+			Fields::Named(fields) => !fields.named.is_empty(),
+		};
+		if generates_accessor {
+			if let Some(previous) = accessor_names.insert(snake.clone(), ident) {
+				return Err(Error::new_spanned(
+					ident,
+					format!(
+						"enum variants `{}` and `{}` both generate pipeline accessor `{}`; rename one variant",
+						previous.unraw(),
+						ident.unraw(),
+						snake,
+					),
+				));
+			}
+		}
+		match fields {
+			Fields::Unit => {
+				resolve_arms.push(quote! {
+					(#name::#ident, #discriminant) => ::core::result::Result::Err(
+						#codec::__private::pipeline::PromisePathError::InvalidPath,
+					)
+				});
+			}
+			Fields::Unnamed(fields) if fields.unnamed.is_empty() => {
+				resolve_arms.push(quote! {
+					(#name::#ident(), #discriminant) => ::core::result::Result::Err(
+						#codec::__private::pipeline::PromisePathError::InvalidPath,
+					)
+				});
+			}
+			Fields::Unnamed(fields) => {
+				let ty = &fields.unnamed[0].ty;
+				let method = pipeline_accessor_ident(ident, &snake)?;
+				methods.push(quote! {
+					pub fn #method(&self) -> <#ty as #codec::__private::pipeline::Pipeline>::View {
+						<#ty as #codec::__private::pipeline::Pipeline>::pipeline(
+							&self.context.with_op(
+								#codec::__private::pipeline::PromisedOp::variant(#discriminant),
+							),
+						)
+					}
+				});
+				resolve_arms.push(quote! {
+					(#name::#ident(value), #discriminant) => {
+						<#ty as #codec::__private::pipeline::PromisePath>::resolve_promise(value, rest)
+					}
+				});
+			}
+			Fields::Named(fields) if fields.named.is_empty() => {
+				resolve_arms.push(quote! {
+					(#name::#ident {}, #discriminant) => ::core::result::Result::Err(
+						#codec::__private::pipeline::PromisePathError::InvalidPath,
+					)
+				});
+			}
+			Fields::Named(fields) => {
+				let method = pipeline_accessor_ident(ident, &snake)?;
+				let variant_name = ident.unraw().to_string();
+				let variant_len = variant_name.chars().count();
+				let variant_ident = format_ident!(
+					"__Cotter{}e{}V{}_{}_{}VariantFields",
+					enum_len,
+					enum_name,
+					discriminant,
+					variant_len,
+					variant_name,
+				);
+				let field_idents: Vec<_> = fields
+					.named
+					.iter()
+					.map(|field| field.ident.clone().expect("named fields always have identifiers"))
+					.collect();
+				let field_types: Vec<_> = fields.named.iter().map(|field| field.ty.clone()).collect();
+				let field_attributes: Vec<_> =
+					fields.named.iter().map(|field| field_attr(&field.attrs)).collect::<Result<Vec<_>>>()?;
+				let field_pinned = field_attributes.iter().any(|attribute| attribute.ordinal.is_some());
+				let field_ordinals: Vec<TokenStream2> = if field_pinned {
+					field_attributes
+						.iter()
+						.enumerate()
+						.map(|(position, attribute)| {
+							let ordinal = attribute.ordinal.unwrap_or(position as u32);
+							quote! { #ordinal as u32 }
+						})
+						.collect()
+				} else {
+					let mut current_ordinal = quote! { 0u32 };
+					let mut ordinals = Vec::with_capacity(fields.named.len());
+					for (position, field) in fields.named.iter().enumerate() {
+						ordinals.push(current_ordinal.clone());
+						let span = field_type_span(&field.ty, field_attributes[position].union);
+						current_ordinal = quote! { #current_ordinal + (#span) };
+					}
+					ordinals
+				};
+				let view_fields = field_idents.iter().zip(&field_types).map(|(ident, ty)| {
+					quote! { pub #ident: <#ty as #codec::__private::pipeline::Pipeline>::View }
+				});
+				let view_fields_init = field_idents.iter().zip(&field_types).zip(&field_ordinals).map(
+					|((ident, ty), ordinal)| {
+						quote! {
+							#ident: <#ty as #codec::__private::pipeline::Pipeline>::pipeline(
+								&context.with_op(
+									#codec::__private::pipeline::PromisedOp::field(#ordinal),
+								),
+							)
+						}
+					},
+				);
+				variant_structs.push(quote! {
+					#[doc(hidden)]
+					pub struct #variant_ident {
+						#(#view_fields),*
+					}
+				});
+				methods.push(quote! {
+					pub fn #method(&self) -> #variant_ident {
+						let context = self.context.with_op(
+							#codec::__private::pipeline::PromisedOp::variant(#discriminant),
+						);
+						#variant_ident {
+							#(#view_fields_init),*
+						}
+					}
+				});
+				let field_bindings: Vec<_> =
+					(0..field_idents.len()).map(|index| format_ident!("__cotter_field_{}", index)).collect();
+				let field_arms = field_bindings.iter().zip(&field_types).zip(&field_ordinals).map(
+					|((binding, ty), ordinal)| {
+						quote! {
+							if (__cotter_next.value as u32) == (#ordinal) {
+								return <#ty as #codec::__private::pipeline::PromisePath>::resolve_promise(
+									#binding,
+									__cotter_rest,
+								);
+							}
+						}
+					},
+				);
+				let bindings = field_idents
+					.iter()
+					.zip(&field_bindings)
+					.map(|(field, binding)| quote! { #field: #binding });
+				resolve_arms.push(quote! {
+					(#name::#ident { #(#bindings),* }, #discriminant) => {
+						let Some((__cotter_next, __cotter_rest)) = rest.split_first() else {
+							return ::core::result::Result::Err(
+								#codec::__private::pipeline::PromisePathError::InvalidPath,
+							);
+						};
+						if __cotter_next.kind != #codec::__private::pipeline::PromisedOpKind::Field {
+							return ::core::result::Result::Err(
+								#codec::__private::pipeline::PromisePathError::InvalidPath,
+							);
+						}
+						#(#field_arms)*
+						::core::result::Result::Err(
+							#codec::__private::pipeline::PromisePathError::InvalidPath,
+						)
+					}
+				});
+			}
+		}
+	}
+
+	Ok(quote! {
+		#[doc(hidden)]
+		pub struct #pipeline_ident {
+			context: #codec::__private::pipeline::PipelineContext,
+		}
+
+		impl #pipeline_ident {
+			#(#methods)*
+		}
+
+		#(#variant_structs)*
+
+		impl #codec::__private::pipeline::Pipeline for #name {
+			type View = #pipeline_ident;
+
+			fn pipeline(
+				context: &#codec::__private::pipeline::PipelineContext,
+			) -> Self::View {
+				#pipeline_ident {
+					context: context.clone(),
+				}
+			}
+		}
+
+		impl #codec::__private::pipeline::PromisePath for #name {
+			fn resolve_promise(
+				&self,
+				path: &[#codec::__private::pipeline::PromisedOp],
+			) -> ::core::result::Result<
+				::core::option::Option<::std::boxed::Box<dyn ::std::any::Any + Send + Sync>>,
+				#codec::__private::pipeline::PromisePathError,
+			> {
+				let Some((first, rest)) = path.split_first() else {
+					return ::core::result::Result::Ok(::core::option::Option::None);
+				};
+				if first.kind != #codec::__private::pipeline::PromisedOpKind::Variant {
+					return ::core::result::Result::Err(
+						#codec::__private::pipeline::PromisePathError::InvalidPath,
+					);
+				}
+				match (self, first.value as u32) {
+					#(#resolve_arms,)*
+					_ => ::core::result::Result::Err(
+						#codec::__private::pipeline::PromisePathError::InvalidPath,
+					),
+				}
+			}
+		}
+	})
+}
+fn pipeline_accessor_ident(variant: &Ident, snake: &str) -> Result<Ident> {
+	// Keywords and reserved words need a raw identifier, and some (`self`, `super`,
+	// `crate`, `Self`) cannot be raw. Keep the list explicit because `syn::parse_str::<Ident>`
+	// accepts keywords that Rust 2024 rejects as method names.
+	let keyword = matches!(
+		snake,
+		"as"
+			| "async"
+			| "await"
+			| "break"
+			| "const"
+			| "continue"
+			| "crate"
+			| "dyn"
+			| "else"
+			| "enum"
+			| "extern"
+			| "false"
+			| "fn"
+			| "for"
+			| "gen"
+			| "if"
+			| "impl"
+			| "in"
+			| "let"
+			| "loop"
+			| "match"
+			| "mod"
+			| "move"
+			| "mut"
+			| "pub"
+			| "ref"
+			| "return"
+			| "self"
+			| "Self"
+			| "static"
+			| "struct"
+			| "super"
+			| "trait"
+			| "true"
+			| "try"
+			| "type"
+			| "unsafe"
+			| "use"
+			| "where"
+			| "while"
+			| "abstract"
+			| "become"
+			| "box"
+			| "do"
+			| "final"
+			| "macro"
+			| "override"
+			| "priv"
+			| "typeof"
+			| "unsized"
+			| "virtual"
+			| "yield"
+	);
+	if !keyword {
+		if let Ok(ident) = syn::parse_str::<Ident>(snake) {
+			return Ok(ident);
+		}
+	}
+	if matches!(snake, "self" | "Self" | "super" | "crate") {
+		return Err(invalid_accessor_error(variant, snake));
+	}
+	match syn::parse_str::<Ident>(&format!("r#{snake}")) {
+		Ok(ident) => Ok(ident),
+		Err(_) => Err(invalid_accessor_error(variant, snake)),
+	}
+}
+
+fn invalid_accessor_error(variant: &Ident, snake: &str) -> Error {
+	Error::new_spanned(
+		variant,
+		format!(
+			"enum variant `{}` generates invalid pipeline accessor `{snake}`; rename the variant",
+			variant.unraw(),
+		),
+	)
 }
 
 fn check_ordinals(specs: &[Spec]) -> Result<()> {

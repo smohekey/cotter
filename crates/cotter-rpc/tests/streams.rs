@@ -15,8 +15,8 @@ use cotter_codec::{
 	union_layout::{FieldPlacement, Spec},
 };
 use cotter_rpc::{
-	BoxFuture, Cap, CapInterface, ClientConnection, Fault, FaultKind, Handles, Limits, Object, Part,
-	Reply, Stream, StreamMode, serve_with, serve_with_shutdown,
+	BoxFuture, Cap, CapClient, CapInterface, ClientConnection, Fault, FaultKind, Handles, Limits,
+	Object, Part, Proxy, Reply, Stream, StreamMode, rpc, serve_with, serve_with_shutdown,
 };
 use futures_util::{FutureExt, StreamExt};
 use tokio::{
@@ -41,11 +41,22 @@ fn event(seq: u32) -> Event {
 	}
 }
 
-struct DummyClient;
+#[derive(Clone)]
+struct DummyClient(Proxy);
 
 impl CapInterface for DummyClient {
 	fn cap_interface_id() -> u64 {
 		0x4444_4444_4444_4444
+	}
+}
+
+impl CapClient for DummyClient {
+	fn from_proxy(proxy: Proxy) -> Self {
+		Self(proxy)
+	}
+
+	fn proxy(&self) -> &Proxy {
+		&self.0
 	}
 }
 
@@ -119,6 +130,9 @@ impl Part for StreamPart {
 	) -> BoxFuture<'a, Result<Reply, Fault>> {
 		let mode = self.mode.clone();
 		Box::pin(async move {
+			if method == 9 {
+				panic!("stream startup panicked");
+			}
 			match (method, &*mode) {
 				(0, Mode::Reliable) => {
 					let stream = Stream::<Event, Fault>::spawn(StreamMode::reliable(2), |tx| async move {
@@ -127,7 +141,7 @@ impl Part for StreamPart {
 						}
 						Ok(())
 					});
-					Ok(Reply::Stream(stream.into_reply()))
+					Ok(Reply::Stream(stream.into_reply().expect("local stream reply")))
 				}
 				(1, Mode::StartupError) => Err(Fault::internal("cannot watch")),
 				(2, Mode::TerminalError) => {
@@ -135,7 +149,7 @@ impl Part for StreamPart {
 						tx.send(event(0)).await.map_err(|_| Fault::internal("closed"))?;
 						Err(Fault::internal("stream failed"))
 					});
-					Ok(Reply::Stream(stream.into_reply()))
+					Ok(Reply::Stream(stream.into_reply().expect("local stream reply")))
 				}
 				(
 					3,
@@ -150,7 +164,7 @@ impl Part for StreamPart {
 							tx.send(event(0)).await.map_err(|_| Fault::internal("closed"))?;
 							std::future::pending::<Result<(), Fault>>().await
 						});
-					Ok(Reply::Stream(stream.into_reply()))
+					Ok(Reply::Stream(stream.into_reply().expect("local stream reply")))
 				}
 				(
 					4,
@@ -167,7 +181,7 @@ impl Part for StreamPart {
 							}
 							Ok(())
 						});
-					Ok(Reply::Stream(stream.into_reply()))
+					Ok(Reply::Stream(stream.into_reply().expect("local stream reply")))
 				}
 				(
 					5,
@@ -188,7 +202,7 @@ impl Part for StreamPart {
 							.map_err(|_| Fault::internal("closed"))?;
 							Ok(())
 						});
-					Ok(Reply::Stream(stream.into_reply()))
+					Ok(Reply::Stream(stream.into_reply().expect("local stream reply")))
 				}
 				(6, Mode::Infinite) => {
 					let stream =
@@ -196,7 +210,7 @@ impl Part for StreamPart {
 							tx.send(event(0)).await.map_err(|_| Fault::internal("closed"))?;
 							std::future::pending::<Result<(), Fault>>().await
 						});
-					Ok(Reply::Stream(stream.into_reply()))
+					Ok(Reply::Stream(stream.into_reply().expect("local stream reply")))
 				}
 				(7, Mode::ProducerPanic) => {
 					let stream = Stream::<Event, Fault>::spawn(StreamMode::reliable(1), |_tx| async move {
@@ -204,7 +218,7 @@ impl Part for StreamPart {
 						#[allow(unreachable_code)]
 						Ok::<(), Fault>(())
 					});
-					Ok(Reply::Stream(stream.into_reply()))
+					Ok(Reply::Stream(stream.into_reply().expect("local stream reply")))
 				}
 				(8, Mode::EncodePanic) => {
 					let stream =
@@ -212,7 +226,7 @@ impl Part for StreamPart {
 							tx.send(PanicItem).await.map_err(|_| Fault::internal("closed"))?;
 							Ok(())
 						});
-					Ok(Reply::Stream(stream.into_reply()))
+					Ok(Reply::Stream(stream.into_reply().expect("local stream reply")))
 				}
 				_ => Err(Fault::unknown_method(STREAM_INTERFACE, method)),
 			}
@@ -253,7 +267,7 @@ impl Drop for DropPart {
 	}
 }
 
-fn no_params<'a>() -> cotter_rpc::Encoder<'a> {
+fn no_params() -> cotter_rpc::Encoder {
 	Box::new(|_| Ok(Vec::new()))
 }
 
@@ -423,7 +437,7 @@ async fn capabilities_in_stream_items_are_released() {
 
 	let event = stream.next().await.expect("item").expect("item");
 	assert_eq!(event.seq, 7);
-	assert!(event.cap.client().is_some(), "the capability should be remote");
+	assert!(cotter_rpc::capability_is_remote(&event.cap), "the capability should be remote");
 	drop(event);
 
 	timeout(Duration::from_secs(1), dropped.notified())
@@ -433,6 +447,67 @@ async fn capabilities_in_stream_items_are_released() {
 	drop(stream);
 	drop(client);
 	let _ = timeout(Duration::from_secs(1), server).await;
+}
+
+#[tokio::test]
+async fn local_stream_encoder_panics_terminate_the_stream() {
+	let part = StreamPart::new(Mode::EncodePanic);
+	let capability = Cap::<DummyClient>::local(std::sync::Arc::new(Object::new().with(part)));
+	let mut stream = CapClient::proxy(&*capability)
+		.stream::<PanicItem, Fault>(STREAM_INTERFACE, 8, no_params())
+		.await
+		.expect("open local stream");
+	let item = timeout(Duration::from_secs(1), stream.next())
+		.await
+		.expect("local stream hung after encoder panic")
+		.expect("terminal item");
+	match item {
+		Err(error) => assert_eq!(error.kind, FaultKind::Internal, "{error:?}"),
+		Ok(_) => panic!("a panicking encoder must not yield an item"),
+	}
+	assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn local_stream_decoder_panics_terminate_the_stream() {
+	let part = StreamPart::new(Mode::Reliable);
+	let capability = Cap::<DummyClient>::local(std::sync::Arc::new(Object::new().with(part)));
+	let raw: cotter_rpc::RawStream = CapClient::proxy(&*capability)
+		.stream_raw(
+			STREAM_INTERFACE,
+			0,
+			no_params(),
+			std::sync::Arc::new(|_, _| panic!("decoder panicked")),
+		)
+		.await
+		.expect("open local stream");
+	let mut stream = Stream::<Event, Fault>::from_raw(raw);
+	let item = timeout(Duration::from_secs(1), stream.next())
+		.await
+		.expect("local stream hung after decoder panic")
+		.expect("terminal item");
+	match item {
+		Err(error) => assert_eq!(error.kind, FaultKind::Internal, "{error:?}"),
+		Ok(_) => panic!("a panicking decoder must not yield an item"),
+	}
+	assert!(stream.next().await.is_none());
+}
+
+#[tokio::test]
+async fn local_stream_startup_panics_return_an_internal_fault() {
+	let part = StreamPart::new(Mode::Reliable);
+	let capability = Cap::<DummyClient>::local(std::sync::Arc::new(Object::new().with(part)));
+	let error = CapClient::proxy(&*capability)
+		.stream::<Event, Fault>(STREAM_INTERFACE, 9, no_params())
+		.await
+		.expect_err("a panicking stream startup must not unwind the caller");
+	assert_eq!(error.kind, FaultKind::Internal, "{error:?}");
+
+	let mut stream = CapClient::proxy(&*capability)
+		.stream::<Event, Fault>(STREAM_INTERFACE, 0, no_params())
+		.await
+		.expect("the local capability must remain usable");
+	assert_eq!(stream.next().await.expect("item").expect("item").seq, 0);
 }
 
 #[tokio::test]
@@ -560,4 +635,54 @@ async fn a_panicking_coalescing_merge_recovers_without_aborting() {
 	assert_eq!(error.kind, FaultKind::Internal);
 	assert_eq!(error.message, "after merge panic");
 	assert_eq!(stream.next().await, None);
+}
+
+#[rpc]
+trait LocalStreamSource {
+	#[cotter(stream)]
+	async fn watch(&self) -> Result<Stream<Event, Fault>, Fault>;
+}
+
+struct LocalStreamSourceService;
+
+impl LocalStreamSource for LocalStreamSourceService {
+	async fn watch(&self) -> Result<Stream<Event, Fault>, Fault> {
+		Ok(Stream::spawn(StreamMode::reliable(1), |tx| async move {
+			tx.send(event(1)).await.map_err(|_| Fault::internal("closed"))?;
+			Ok(())
+		}))
+	}
+}
+
+#[rpc]
+trait LocalStreamForwarder {
+	#[cotter(stream)]
+	async fn watch(&self) -> Result<Stream<Event, Fault>, Fault>;
+}
+
+struct LocalStreamForwarderService {
+	source: Cap<LocalStreamSourceClient>,
+}
+
+impl LocalStreamForwarder for LocalStreamForwarderService {
+	async fn watch(&self) -> Result<Stream<Event, Fault>, Fault> {
+		self.source.watch().await
+	}
+}
+
+#[tokio::test]
+async fn a_local_handler_cannot_return_a_downstream_remote_stream() {
+	let source = Cap::<LocalStreamSourceClient>::local(Arc::new(
+		Object::new().implements_local_stream_source(LocalStreamSourceService),
+	));
+	let forwarder = Cap::<LocalStreamForwarderClient>::local(Arc::new(
+		Object::new().implements_local_stream_forwarder(LocalStreamForwarderService {
+			source,
+		}),
+	));
+	let error = timeout(Duration::from_secs(1), forwarder.watch())
+		.await
+		.expect("local forwarded stream hung")
+		.expect_err("a remote stream cannot be returned from a local handler");
+	assert_eq!(error.kind, FaultKind::Internal, "{error:?}");
 }

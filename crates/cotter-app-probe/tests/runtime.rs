@@ -13,7 +13,7 @@ use cotter::{
 	StartContext, block_on, daemon_log_path, local,
 	rpc::{Fault, FaultKind, Object, rpc},
 };
-use cotter_app_probe::{AppError, AppRoot, Child, ProbeApp};
+use cotter_app_probe::{AppError, ProbeApp};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 fn address(name: &str) -> Address {
@@ -328,11 +328,50 @@ fn a_root_call_can_return_a_callable_capability() {
 	let address = address("capability");
 	let app = open_app(&address);
 	let child = block_on(app.open()).expect("open");
-	let proxy = child.client().expect("remote capability");
-	assert_eq!(block_on(proxy.double(21)).expect("double"), 42);
+	assert_eq!(block_on(child.double(21)).expect("double"), 42);
+	assert_eq!(block_on(app.open().double(21)).expect("pipelined double"), 42);
 	drop(child);
 	drop(app);
 	assert!(wait_for_exit(&address, Duration::from_secs(5)));
+}
+
+#[test]
+fn a_pipelined_call_does_not_reconnect_after_its_parent_connection_closes() {
+	let address = address("bound");
+	let app = open_app(&address);
+	let stopper = app.clone();
+	let client = app.clone();
+	let log_address = address.clone();
+	let result = block_on(async move {
+		let parent = client.open_delayed(500);
+		let view: cotter::rpc::Cap<cotter_app_probe::ChildClient> = parent.clone();
+		let parent_task = tokio::spawn(parent);
+		let deadline = Instant::now() + Duration::from_secs(2);
+		while !read_log(&log_address).contains("delayed open started") {
+			assert!(Instant::now() < deadline, "the delayed parent did not start");
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		// Drop the link's cached connection without completing daemon shutdown.
+		let mut stop = Box::pin(stopper.shutdown_daemon());
+		tokio::select! {
+			biased;
+			_ = &mut stop => {}
+			_ = std::future::ready(()) => {}
+		}
+		drop(stop);
+
+		let error = view.double(21).await.expect_err("the bound connection is closed");
+		let bump = client.bump().await.expect("a new root call reconnects");
+		let _ = parent_task.await;
+		(error, bump)
+	});
+	match result.0 {
+		AppError::Protocol(fault) => assert_eq!(fault.kind, FaultKind::Disconnected, "{fault:?}"),
+		other => panic!("expected a disconnected fault, got {other:?}"),
+	}
+	assert_eq!(result.1, 1);
+	drop(app);
+	let _ = wait_for_exit(&address, Duration::from_secs(5));
 }
 
 #[test]
@@ -1016,4 +1055,85 @@ fn shutdown_is_bounded_when_a_handler_wedges() {
 	// The wedged call fails with the connection teardown.
 	let result = wedge.join().expect("caller thread");
 	assert!(result.is_err(), "the wedged call should fail when the daemon exits");
+}
+
+#[cfg(unix)]
+#[test]
+fn dropping_a_detached_call_and_application_closes_the_lazy_connection() {
+	use cotter::rpc::{BoxFuture, Fault, Handles, Limits, Object, Part, Reply, serve_with};
+	use tokio::sync::Notify;
+
+	struct WedgePart {
+		started: Arc<Notify>,
+	}
+
+	impl Part for WedgePart {
+		fn interface(&self) -> u64 {
+			<ProbeApp as cotter_app_probe::AppRoot>::interface_id()
+		}
+
+		fn detached(&self, _method: u16) -> bool {
+			true
+		}
+
+		fn dispatch<'a>(
+			&'a self,
+			_method: u16,
+			_params: &'a [u8],
+			_handles: &'a dyn Handles,
+		) -> BoxFuture<'a, Result<Reply, Fault>> {
+			let started = self.started.clone();
+			Box::pin(async move {
+				started.notify_one();
+				std::future::pending::<Result<Reply, Fault>>().await
+			})
+		}
+	}
+
+	let socket_path = std::env::temp_dir().join(format!(
+		"cotter-detached-lazy-{}-{}.sock",
+		std::process::id(),
+		format!("{:?}", std::thread::current().id()).replace(['(', ')'], "")
+	));
+	let _ = std::fs::remove_file(&socket_path);
+	let runtime =
+		tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+	runtime.block_on(async {
+		let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind");
+		let started = Arc::new(Notify::new());
+		let server_started = started.clone();
+		let object = Arc::new(Object::new().with(Arc::new(WedgePart {
+			started: server_started,
+		})));
+		let application = <ProbeApp as ApplicationRpc>::fingerprint();
+		let mut server = tokio::spawn(async move {
+			let (io, _) = listener.accept().await.expect("accept");
+			serve_with(
+				io,
+				object,
+				application,
+				Limits {
+					drain: Duration::from_millis(20),
+					..Limits::default()
+				},
+			)
+			.await
+		});
+		let address = Address::unix_socket(&socket_path).expect("address");
+		let app = Application::<ProbeApp>::with_config(
+			ApplicationConfig::new().address(address).spawn_policy(SpawnPolicy::Never),
+		);
+		let mut call = Box::pin(app.wedge());
+		tokio::select! {
+			_ = started.notified() => {}
+			result = &mut call => panic!("unexpected wedge result: {result:?}"),
+		}
+		drop(call);
+		drop(app);
+		let closed = tokio::time::timeout(Duration::from_secs(1), &mut server).await;
+		assert!(closed.is_ok(), "dropping the last user handle must close the lazy connection");
+		let result = closed.expect("timeout").expect("server task");
+		assert!(result.is_ok(), "{result:?}");
+	});
+	let _ = std::fs::remove_file(&socket_path);
 }

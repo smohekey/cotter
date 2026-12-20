@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use cotter::{Application, block_on};
-use cotter_example_greet::{Greet, GreetApp};
+use cotter_example_greet::GreetApp;
 
 fn main() -> ExitCode {
 	// The ordering rule: create the application before parsing arguments. In the daemon child

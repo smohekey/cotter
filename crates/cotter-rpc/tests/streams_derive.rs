@@ -128,8 +128,7 @@ struct CollectorService;
 
 impl Collector for CollectorService {
 	async fn collect(&self, feed: Cap<EventFeedClient>, count: u32) -> Result<Vec<u32>, Fault> {
-		let proxy = feed.client().expect("a remote feed");
-		let mut stream = proxy.feed(count).await?;
+		let mut stream = feed.feed(count).await?;
 		let mut values = Vec::new();
 		while let Some(item) = stream.next().await {
 			values.push(item?.seq);

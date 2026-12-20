@@ -146,9 +146,11 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 	let ident = &item.ident;
 	let plain_ident = ident.unraw();
 	let snake = snake_case(ident);
+	let client_alias = format_ident!("{}Client", plain_ident);
 
 	let mut wire_structs = Vec::new();
 	let mut proxy_methods = Vec::new();
+	let mut client_methods = Vec::new();
 	let mut dispatch_arms = Vec::new();
 	let mut method_metadata = Vec::new();
 	let mut interface_entries = Vec::new();
@@ -158,8 +160,10 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 
 	for method in methods.iter() {
 		let method_ident = &method.ident;
+		let attrs = &method.attrs;
 		let method_upper = method_ident.unraw().to_string().to_uppercase();
 		let ordinal = method.ordinal;
+		let detached = method.detached;
 		if method.detached {
 			detached_ordinals.push(ordinal);
 		}
@@ -199,28 +203,44 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 		}
 
 		let params_value = quote! { #params_ident { #(#arg_idents),* } };
-		let mut signature = method.signature.clone();
-		signature.asyncness = None;
+		let proxy_signature = &method.signature;
 		if let Some(item) = stream_item {
 			proxy_methods.push(quote! {
-				async #signature {
+				#proxy_signature {
+					<#client_alias as ::core::convert::From<#rpc::Proxy>>::from(::core::clone::Clone::clone(self))
+						.#method_ident(#(#arg_idents),*)
+						.await
+				}
+			});
+			let mut client_signature = method.signature.clone();
+			client_signature.asyncness = None;
+			let return_type = &method.return_type;
+			client_signature.output = parse_quote!(
+				-> impl ::core::future::Future<Output = #return_type> + ::core::marker::Send + use<>
+			);
+			client_methods.push(quote! {
+				#(#attrs)* pub #client_signature {
 					let params = #params_value;
-					self.stream::<#item, #error>(
-						<Self as #ident>::interface_id(),
-						#ordinal,
-						::std::boxed::Box::new(move |handles: &dyn #codec::Handles| {
-							#codec::to_bytes_with(&params, handles)
-						}),
-					).await
+					let proxy = ::core::clone::Clone::clone(&self.0);
+					async move {
+						proxy.stream::<#item, #error>(
+							<#rpc::Proxy as #ident>::interface_id(),
+							#ordinal,
+							::std::boxed::Box::new(move |handles: &dyn #codec::Handles| {
+								#codec::to_bytes_with(&params, handles)
+							}),
+						).await
+					}
 				}
 			});
 			dispatch_arms.push(quote! {
 				#ordinal => {
 					let params: #params_ident = #codec::from_bytes_with(params, handles)
 						.map_err(|error| #rpc::Fault::decode_error(error.to_string()))?;
-					match self.inner.#method_ident(#(params.#arg_idents),*).await {
+					handles.handoff_imports();
+					match <T as #ident>::#method_ident(&*self.inner, #(params.#arg_idents),*).await {
 						::std::result::Result::Ok(stream) => {
-							::std::result::Result::Ok(#rpc::Reply::Stream(stream.into_reply()))
+							stream.into_reply().map(#rpc::Reply::Stream)
 						}
 						::std::result::Result::Err(error) => {
 							::std::result::Result::Err(#rpc::encode_error(error))
@@ -229,55 +249,71 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 				}
 			});
 		} else {
-			let decode_out = quote! {
-				let out = reply.bytes();
-				let results: #results_ident = #codec::from_bytes_with::<#results_ident>(out, reply.handles())
-					.map_err(|error| #rpc::decode_error::<#error>(
-						#rpc::Fault::decode_error(error.to_string())
-					))?;
-			};
-			let return_value = if is_unit(value) {
-				quote! {
-					#decode_out
-					::std::result::Result::Ok(())
-				}
-			} else {
-				quote! {
-					#decode_out
-					::std::result::Result::Ok(results.value)
-				}
-			};
 			proxy_methods.push(quote! {
-				async #signature {
-					let params = #params_value;
-					let reply = self
-						.call(
-							<Self as #ident>::interface_id(),
-							#ordinal,
-							::std::boxed::Box::new(move |handles: &dyn #codec::Handles| {
-								#codec::to_bytes_with(&params, handles)
-							}),
-						)
+				#proxy_signature {
+					<#client_alias as ::core::convert::From<#rpc::Proxy>>::from(::core::clone::Clone::clone(self))
+						.#method_ident(#(#arg_idents),*)
 						.await
-						.map_err(#rpc::decode_error::<#error>)?;
-					#return_value
 				}
 			});
-			let results_value = if is_unit(value) {
-				quote! { let _ = value; let results = #results_ident {}; }
+			let mut client_signature = method.signature.clone();
+			client_signature.asyncness = None;
+			client_signature.output = parse_quote!(-> #rpc::RemoteFuture<#value, #error>);
+			let client_result = if is_unit(value) {
+				quote! { ::std::result::Result::Ok(()) }
 			} else {
-				quote! { let results = #results_ident { value }; }
+				quote! { ::std::result::Result::Ok(results.value) }
+			};
+			client_methods.push(quote! {
+				#(#attrs)* pub #client_signature {
+					let params = #params_value;
+					self.0.call_future(
+						<#rpc::Proxy as #ident>::interface_id(),
+						#ordinal,
+						#detached,
+						::std::boxed::Box::new(move |handles: &dyn #codec::Handles| {
+							#codec::to_bytes_with(&params, handles)
+						}),
+						::std::boxed::Box::new(move |reply: #rpc::CallReply| {
+							let results: #results_ident = #codec::from_bytes_with::<#results_ident>(
+								reply.bytes(),
+								reply.handles(),
+							)
+							.map_err(|error| #rpc::decode_error::<#error>(
+								#rpc::Fault::decode_error(error.to_string())
+							))?;
+							#client_result
+						}),
+					)
+				}
+			});
+			let dispatch_ok = if is_unit(value) {
+				quote! {
+					let _ = value;
+					let results = #results_ident {};
+					#codec::to_bytes_with(&results, handles)
+						.map(#rpc::Reply::Value)
+						.map_err(|error| #rpc::encode_fault(handles, error))
+				}
+			} else {
+				quote! {
+					let results = #results_ident { value };
+					let bytes = #codec::to_bytes_with(&results, handles)
+						.map_err(|error| #rpc::encode_fault(handles, error))?;
+					let value = results.value;
+					::std::result::Result::Ok(#rpc::Reply::Promised(
+						#rpc::PromisedReply::new(bytes, value)
+					))
+				}
 			};
 			dispatch_arms.push(quote! {
 				#ordinal => {
 					let params: #params_ident = #codec::from_bytes_with(params, handles)
 						.map_err(|error| #rpc::Fault::decode_error(error.to_string()))?;
-					match self.inner.#method_ident(#(params.#arg_idents),*).await {
+					handles.handoff_imports();
+					match <T as #ident>::#method_ident(&*self.inner, #(params.#arg_idents),*).await {
 						::std::result::Result::Ok(value) => {
-							#results_value
-							#codec::to_bytes_with(&results, handles)
-								.map(#rpc::Reply::Value)
-								.map_err(|error| #rpc::encode_fault(handles, error))
+							#dispatch_ok
 						}
 						::std::result::Result::Err(error) => {
 							::std::result::Result::Err(#rpc::encode_error(error))
@@ -289,7 +325,6 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 
 		let method_const = format_ident!("__COTTER_METHOD_{}", method_upper);
 		let detached_const = format_ident!("__COTTER_DETACHED_{}", method_upper);
-		let detached = method.detached;
 		method_metadata.push(quote! {
 			#[doc(hidden)]
 			const #method_const: u16 = #ordinal;
@@ -381,9 +416,27 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 	let object_ext_ident = format_ident!("__Cotter{}ObjectExt", plain_ident);
 	let implements_ident = format_ident!("implements_{}", snake);
 	let implements_shared_ident = format_ident!("implements_{}_shared", snake);
-	let client_alias = format_ident!("{}Client", plain_ident);
 
-	let (super_parts, super_service_bounds) = supertrait_registers(&item)?;
+	let (super_parts, super_service_bounds, super_clients) = supertrait_registers(&item)?;
+	let super_client_conversions = super_clients.iter().map(|super_client| {
+		quote! {
+			impl ::core::convert::From<&#client_alias> for #super_client {
+				fn from(client: &#client_alias) -> Self {
+					<Self as ::core::convert::From<#rpc::Proxy>>::from(
+						::core::clone::Clone::clone(#rpc::CapClient::proxy(client)),
+					)
+				}
+			}
+
+			impl ::core::convert::From<#client_alias> for #super_client {
+				fn from(client: #client_alias) -> Self {
+					<Self as ::core::convert::From<#rpc::Proxy>>::from(
+						::core::clone::Clone::clone(#rpc::CapClient::proxy(&client)),
+					)
+				}
+			}
+		}
+	});
 
 	let output = quote! {
 		#trait_output
@@ -495,9 +548,24 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 		pub struct #client_alias(#rpc::Proxy);
 
 		impl #client_alias {
-			#[doc(hidden)]
-			pub fn new(proxy: #rpc::Proxy) -> Self {
+			#(#client_methods)*
+		}
+
+		impl ::core::convert::From<#rpc::Proxy> for #client_alias {
+			fn from(proxy: #rpc::Proxy) -> Self {
 				Self(proxy)
+			}
+		}
+
+		#(#super_client_conversions)*
+
+		impl #rpc::CapClient for #client_alias {
+			fn from_proxy(proxy: #rpc::Proxy) -> Self {
+				Self(proxy)
+			}
+
+			fn proxy(&self) -> &#rpc::Proxy {
+				&self.0
 			}
 		}
 
@@ -769,9 +837,12 @@ fn snake_case(ident: &Ident) -> String {
 ///
 /// Returns the registration calls and the service-marker bounds the blanket service impl needs so
 /// a supertrait's error bounds do not have to be repeated here.
-fn supertrait_registers(item: &ItemTrait) -> Result<(Vec<TokenStream2>, Vec<TokenStream2>)> {
+fn supertrait_registers(
+	item: &ItemTrait,
+) -> Result<(Vec<TokenStream2>, Vec<TokenStream2>, Vec<Path>)> {
 	let mut registers = Vec::new();
 	let mut bounds = Vec::new();
+	let mut clients = Vec::new();
 	for bound in &item.supertraits {
 		let TypeParamBound::Trait(bound) = bound else {
 			continue;
@@ -796,12 +867,17 @@ fn supertrait_registers(item: &ItemTrait) -> Result<(Vec<TokenStream2>, Vec<Toke
 		if let Some(last) = service.segments.last_mut() {
 			last.ident = format_ident!("__Cotter{}Service", last.ident.unraw());
 		}
+		let mut client: Path = bound.path.clone();
+		if let Some(last) = client.segments.last_mut() {
+			last.ident = format_ident!("{}Client", last.ident.unraw());
+		}
 		registers.push(quote! {
 			parts.extend(<T as #register>::parts(self.clone()));
 		});
 		bounds.push(quote! { T: #service });
+		clients.push(client);
 	}
-	Ok((registers, bounds))
+	Ok((registers, bounds, clients))
 }
 
 enum ErrorShape {
@@ -1152,7 +1228,8 @@ mod tests {
 		.expect("parse trait");
 		let tokens = expand(item).expect("stream methods expand").to_string();
 		assert!(tokens.contains("Reply :: Stream"), "{tokens}");
-		assert!(tokens.contains("self . stream :: < u32 , E >"), "{tokens}");
+		assert!(tokens.contains("proxy . stream :: < u32 , E >"), "{tokens}");
+		assert!(tokens.contains("TClient"), "{tokens}");
 		assert!(tokens.contains("TAG_STREAM"), "{tokens}");
 		assert!(!tokens.contains("CotterTWatchResults"), "{tokens}");
 	}

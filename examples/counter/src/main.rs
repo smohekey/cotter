@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use cotter::{Application, ApplicationConfig, block_on, local};
-use cotter_example_counter::{ADDRESS_ENV, CounterApp, CounterError, CounterRoot, Session};
+use cotter_example_counter::{ADDRESS_ENV, CounterApp, CounterError};
 
 #[derive(Parser)]
 #[command(name = "counter", about = "A cotter application-owned session pattern example")]
@@ -59,19 +59,11 @@ fn application() -> Application<CounterApp> {
 	}
 }
 
-fn session_client(
-	session: &cotter::rpc::Cap<cotter_example_counter::SessionClient>,
-) -> Result<&cotter::rpc::Proxy, CounterError> {
-	session.client().ok_or_else(|| {
-		CounterError::Protocol(cotter::rpc::Fault::internal("session capability is local"))
-	})
-}
-
 fn run(app: &Application<CounterApp>, command: Command) -> Result<String, CounterError> {
 	match command {
 		Command::Attach => block_on(async {
 			let session = app.create().await?;
-			let id = session_client(&session)?.id().await?;
+			let id = session.id().await?;
 			Ok(format!("session {id}"))
 		}),
 		Command::Bump {
@@ -80,27 +72,24 @@ fn run(app: &Application<CounterApp>, command: Command) -> Result<String, Counte
 			takeover,
 		} => block_on(async {
 			let session = app.attach(session, takeover).await?;
-			let client = session_client(&session)?;
-			let id = client.id().await?;
-			let value = client.bump(by).await?;
+			let id = session.id().await?;
+			let value = session.bump(by).await?;
 			Ok(format!("session {id}: {value}"))
 		}),
 		Command::Value {
 			session,
 		} => block_on(async {
 			let session = app.attach(session, false).await?;
-			let client = session_client(&session)?;
-			let id = client.id().await?;
-			let value = client.value().await?;
+			let id = session.id().await?;
+			let value = session.value().await?;
 			Ok(format!("session {id}: {value}"))
 		}),
 		Command::Detach {
 			session,
 		} => block_on(async {
 			let session = app.attach(session, false).await?;
-			let client = session_client(&session)?;
-			let id = client.id().await?;
-			client.detach().await?;
+			let id = session.id().await?;
+			session.detach().await?;
 			Ok(format!("detached {id}"))
 		}),
 		Command::Sweep {

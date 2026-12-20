@@ -139,7 +139,7 @@ fn expand(rpc: Path, name: Option<LitStr>, item: ItemImpl) -> syn::Result<TokenS
 			}
 
 			fn new_client(proxy: #cotter::rpc::Proxy) -> Self::Client {
-				#client_path::new(proxy)
+				proxy.into()
 			}
 
 			fn root_object(

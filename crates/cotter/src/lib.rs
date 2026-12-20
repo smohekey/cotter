@@ -88,7 +88,11 @@
 //! - Encoding a local capability exports it and grants the peer a reference; dropping the last
 //!   reference sends a best-effort `Release`, and the server drops the object.
 //! - A capability received from the peer can be called, but encoding it back is refused with
-//!   `ReExportUnsupported`; there is no promise pipelining in this version.
+//!   `ReExportUnsupported`.
+//! - Calls on a capability in a pending result can be pipelined before the parent call completes:
+//!   `app.create().bump(1).await?` queues both calls without waiting for the session to exist.
+//!   Structured result capabilities use generated pipeline views, streams can start on promised
+//!   capabilities, and local capabilities dispatch in-process.
 //! - Dropping a call cancels its handler unless the method is marked `#[cotter(detached)]`.
 //!
 //! Applications that want sessions implement them on top of capabilities: an id map, attachment
@@ -130,8 +134,11 @@
 //! Framework failures and application errors cross the wire as a `Fault`: a custom error type
 //! carries one `#[cotter(protocol)]` variant holding `cotter::rpc::Fault`. Fault kinds cover
 //! cancellation, disconnection, unknown interface or method, decode/encode failures, internal
-//! failures, protocol violations, re-export refusal, shutdown, and incompatible daemons.
-//! Per-connection budgets and deadlines are grouped in `cotter::rpc::Limits`; [`ApplicationConfig`]
+//! failures, protocol violations, re-export refusal, shutdown, incompatible daemons, parent-call
+//! dependencies, promise unavailability, and resource limits. Per-connection budgets and
+//! deadlines are grouped in `cotter::rpc::Limits`; it includes `in_flight`, `streams`,
+//! `pending_questions`, `pending_calls`, `retained_answers`, `unacknowledged_calls`, `queued`,
+//! `queued_bytes`, `queued_control_bytes`, `frame`, `drain`, `write`, `handshake`, and `idle`. [`ApplicationConfig`]
 //! overrides the address, executable, spawn policy, start timeout, limits, opt-in idle timeout,
 //! and daemon-side shutdown drain and abort grace.
 //!

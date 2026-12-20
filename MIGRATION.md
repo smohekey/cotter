@@ -41,8 +41,8 @@ breaking release; the old runtime crates are removed.
 Capabilities are now `Cap<ClientType>` fields in ordinary messages. A method returning
 `Result<Cap<SessionClient>, Error>` exports a session object; the client calls it through the same
 connection and dropping the last reference sends `Release`, which drops the server object. A
-capability received from a peer cannot be encoded back (`ReExportUnsupported`), and there is no
-promise pipelining.
+capability received from a peer cannot be encoded back (`ReExportUnsupported`). `0.2.0` itself had
+no promise pipelining; see the upgrade section below for the pipelining changes after `0.2.0`.
 
 The framework no longer owns a session registry. `examples/counter` shows the recommended
 pattern: root `create`/`attach` methods returning a session capability, generation-guarded attachment
@@ -65,3 +65,84 @@ keepalive task that holds the daemon open across one-shot CLI invocations.
   `SpawnPolicy::Never` is configured.
 - **No compiler step:** application crates need only `cotter`; `cotter-codec`/`cotter-rpc` are
   re-exported through the facade and their derives resolve through the consuming manifest.
+
+## Upgrading from 0.2.0 (promise pipelining / envelope v4)
+
+This branch changes the wire envelope from version 3 to version 4. Peers must be upgraded
+together; a v4 client will not connect to a v3 daemon and vice versa. The capnp layout version is
+checked during the handshake and an incompatible daemon is reported as a handshake fault.
+
+- **Direct capability calls.** Generated clients for `Cap<T>` no longer expose `Cap::client()`.
+  `Cap<C>` dereferences to the generated client and is directly callable: use
+  `session.bump(1).await?` instead of `session.client()?.bump(1).await?`. Local capabilities also
+  dispatch in process through the same client methods, and `#[cotter(detached)]` methods keep
+  running after their caller drops the future. Once a generated detached unary call has been
+  polled, dropping its future stops sending `Cancel` and drains the reply in the background while
+  releasing the call's client `in_flight` permit; its grant ledger and acknowledgement slot remain
+  until `Return`. Background draining after startup uses only a weak node reference, so a detached
+  caller does not retain the lazy link or keep its connection open. The wire `Call` carries that
+  detached declaration so the server can defer cancellation of a pending promised target; the
+  resolved target's actual detach policy still decides whether it runs. Generated trait methods on
+  `Proxy` delegate to the same client methods.
+- **Client construction.** Generated client newtypes no longer have `Client::new(Proxy)`. They
+  implement `From<Proxy>`, so construct them with `proxy.into()` or `Client::from(proxy)`. This
+  avoids colliding with an RPC method named `new`. Custom `Caller` implementations also accept
+  the shared `CallStatus` argument in `send_call` and an optional parent status in `send_stream`.
+- **Promise-returning unary methods.** Generated unary client methods return a concrete
+  `cotter::rpc::RemoteFuture<T, E>` instead of an opaque future. It still implements
+  `Future<Output = Result<T, E>>` and `Send`, and additionally dereferences to the generated
+  pipeline view of `T`. Capabilities inside pending results can be called before the parent call
+  returns, for example `app.create().bump(1).await?`. Structured views expose fields, variant
+  accessors for enums, and `.at(index)` for lists. Streaming methods keep their async result
+  shape and can start on promised capabilities.
+- **Limits.** `Limits` gains `pending_questions`, `pending_calls`, `retained_answers`, and
+  `unacknowledged_calls`. `pending_questions` bounds promised calls waiting for an earlier
+  answer; `pending_calls` bounds accepted inbound calls waiting for an execution slot;
+  `retained_answers` bounds completed answers kept for later dependent calls;
+  `unacknowledged_calls` bounds sent calls still awaiting their `Return` so cancelled calls keep
+  enough grant state to release unused capability parameters. Exhausting a pending-call or
+  question budget fails the affected call with `FaultKind::ResourceLimit`; exhausting the
+  acknowledgement budget or a control-frame backlog closes the connection rather than leaking
+  references or `Finish` state. Required control frames also have a separate
+  `queued_control_bytes` byte budget so rejection and cleanup frames remain deliverable under
+  data backpressure without bypassing byte accounting. Inbound admission no longer blocks the
+  connection reader, so
+  reply, cancellation, and finish processing continue while handlers wait for execution slots.
+  Success replies retain an answer only when encoding the result granted at least one capability
+  handle, so scalar results do not consume `retained_answers` slots.
+- **Faults.** `FaultKind` gains `Dependency`, `ResourceLimit`, and `PromiseUnavailable`. A parent
+  application failure reaches a dependent call wrapped in `FaultKind::Dependency` with the
+  original `Fault` in its payload, so `decode_error` never applies the child method's application
+  error schema to the parent's error. The wire `Outcome::Dependency` carries the original fault
+  once; clients wrap it locally as `FaultKind::Dependency`, and nested dependencies flatten to the
+  original cause. Handlers that forward a dependency fault keep that compact wire form, including
+  terminal stream errors. Use `Fault::dependency_cause()` to inspect it. A promise whose answer was not
+  retained is reported as `ResourceLimit` to the dependent call once the parent outcome is known.
+- **Capability lifetimes and ownership.** A direct call keeps an imported capability's lease
+  until the call frame is queued, so dropping the `Cap` before polling the future cannot send
+  `Release` first. Calls and replies carry explicit grant manifests; decoding rejects capability
+  handles outside the frame's declared grants, and unused or unimported capability grants are
+  released on rejection, decode failure, and dropped results; grants from
+  stream frames whose consumer is gone use that same bounded control budget. Capabilities decoded
+  from a unary reply or stream item also use bounded cleanup until the result is handed to the
+  application, then downgrade to the ordinary best-effort release policy; discarded replies and
+  failed decodes remain bounded until released. A retained answer is released with `Finish`, which
+  is delivered through the bounded control path; calls whose `Return` confirms the answer was not
+  retained omit `Finish`, preventing scalar calls from consuming the control budget. A handler
+  cannot return a remote stream as a local stream reply; dispatch rejects it instead of exposing
+  an unusable zero-window stream.
+- **Lazy links.** A pipelined chain stays bound to the connection that sent its parent. If that
+  connection closes, the chain fails with `Disconnected`; only new root calls reconnect under
+  `Application`'s lazy link.
+- **Generated paths and ordinals.** Generated pipeline view types live in the hidden
+  `__Cotter…Pipeline` namespace, and named-variant field views use unambiguous length-delimited
+  hidden names in the enum's own scope, so their field types resolve normally and they do not
+  collide with user type names or other derived types. Promised-answer paths use the same pinned wire ordinals as
+  the codec for struct fields and named enum variant fields. Enum pipeline accessors use
+  snake_case; if two payload variants normalize to the same accessor (for example `Http` and
+  `HTTP`), or a payload accessor cannot be a Rust method name (for example `SELF`), `#[derive(Codec)]`
+  reports a compile error and one variant must be renamed. Local message dispatch uses
+  message-scoped capability tables instead of a caller-wide table.
+- **Supertrait client views.** A derived client converts to each direct RPC supertrait client,
+  for example `let base: BaseClient = (&derived).into(); base.open().watch().await`. Transitive
+  supertraits chain through each typed view (for example `RootClient::from(&base)`).

@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
 use cotter::{Application, ApplicationConfig, block_on, local};
-use cotter_example_events::{ADDRESS_ENV, Event, Events, EventsApp, EventsError};
+use cotter_example_events::{ADDRESS_ENV, Event, EventsApp, EventsError};
 
 fn drain(stream: &mut cotter::rpc::Stream<Event, EventsError>) -> Result<(), EventsError> {
 	while let Some(item) = block_on(stream.next()) {
