@@ -73,8 +73,10 @@ dependencies = [
 name = "cotter-fuzz"
 version = "0.0.0"
 dependencies = [
+ "cotter-codec",
  "cotter-rpc",
  "libfuzzer-sys",
+ "tokio",
 ]
 
 [[package]]

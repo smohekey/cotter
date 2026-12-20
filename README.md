@@ -42,8 +42,7 @@ that implements the root RPC interface.
 use std::process::ExitCode;
 
 use cotter::{
-    Application, ApplicationClient, ApplicationServer, ClientContext, ServerInitContext,
-    SpawnPolicy,
+    Application, ApplicationClient, ApplicationServer, Client, ServerInitContext,
     rpc::{Fault, rpc},
 };
 
@@ -66,9 +65,8 @@ impl Application for GreetApp {
 }
 
 impl ApplicationClient for GreetApp {
-    async fn main(ctx: ClientContext<Self>) -> ExitCode {
+    async fn main(app: Client<Self>) -> ExitCode {
         let name = std::env::args().nth(1).unwrap_or_else(|| "world".to_owned());
-        let app = ctx.client(SpawnPolicy::Auto);
         match app.greet(name).await {
             Ok(message) => {
                 println!("{message}");
@@ -123,31 +121,40 @@ tracked keepalive task. Sessions are a pattern, not a framework concept.
 
 ## One executable
 
-`Application::run` selects the role before any application argument parsing. The child
-receives its address through `DAEMON_ENV_VAR`. Cotter calls `ApplicationServer::init`
-on the process main thread, then starts the RPC worker and claims the endpoint. When the
-worker is ready, `ApplicationServer::main` can drive a main-thread event loop. Its default
-waits for shutdown. The daemon output goes to `daemon_log_path`.
+`Application::run` selects the role before any application argument parsing. Autostart
+relaunches the current executable. It waits for the child to claim the endpoint and
+cleans up an unclaimed launch on timeout or cancellation. The daemon receives its address
+through `DAEMON_ENV_VAR` and claims the endpoint before calling `Application::config` or
+`ApplicationServer::init`. Unix autostart uses an inherited startup channel and restores
+stdin to `/dev/null` before those hooks. Relative Unix socket paths resolve against the daemon's
+launch directory. Cotter runs initialization on the process main thread,
+then starts the RPC worker. `ApplicationServer::STARTUP_TIMEOUT` gives the daemon 30 seconds
+by default to reach readiness after claiming its endpoint. The default server main loop waits
+for shutdown. The daemon output goes to `daemon_log_path`.
 
 Subprocesses inherit the daemon marker. An application launching another Cotter client from
 its daemon should remove the marker with `Command::env_remove(cotter::DAEMON_ENV_VAR)`.
 
 Open connections and tasks spawned through `ServerContext::spawn` keep the daemon alive.
-Use `ServerInitContext::spawn` to register tasks for the instance that wins the endpoint.
+Use `ServerInitContext::spawn` to register tracked startup task factories on the worker runtime.
 The daemon retires when its work empties after a served connection, or after the startup
 grace passes without a connection. A tracked task can keep state alive between invocations.
 
 Graceful shutdown stops accepting application connections, cancels connections and drains
 tracked work (bounded by `ApplicationConfig::shutdown_drain`, default two seconds, with a
 configurable post-abort grace from `ApplicationConfig::shutdown_abort_grace`), then awaits
-`ApplicationServer::shutdown` without a timeout. The address stays claimed throughout:
-new application handshakes receive a shutting-down fault and ordinary client calls wait for
+`ApplicationServer::shutdown` without a timeout. The worker then gives `ApplicationServer::main`
+up to one second to finish. If the main thread is still blocked, Cotter terminates the daemon
+with the address still claimed. During retirement, new application handshakes receive a
+shutting-down fault and ordinary client calls wait for
 the replacement — retrying both shutting-down and cut-off handshakes — within
-`ApplicationConfig::start_timeout`. `Client::shutdown_daemon` requests shutdown and
-waits until cleanup has finished; internal control connections bypass the application
-lifecycle callbacks and work tracking. Long cleanup belongs in
+`ApplicationConfig::start_timeout`. `Client::shutdown_daemon` uses that same budget to get
+shutdown confirmation, then waits until cleanup has finished. Internal control connections
+bypass the application lifecycle callbacks and work tracking. Long cleanup belongs in
 `ApplicationServer::shutdown` (unbounded while the address is held) or tracked tasks with
-a sufficient or unbounded `ApplicationConfig::shutdown_drain`.
+a sufficient or unbounded `ApplicationConfig::shutdown_drain`. The worker runtime waits up to
+one second for blocking tasks to finish. The entry runtime tears down on a separate thread,
+and Cotter waits up to one second for that teardown before returning or resuming a panic.
 
 ## Errors and limits
 
@@ -159,7 +166,7 @@ dependencies, promise unavailability, and resource limits. Per-connection budget
 deadlines are grouped in `cotter::rpc::Limits`; it includes `in_flight`, `streams`,
 `pending_questions`, `pending_calls`, `retained_answers`, `unacknowledged_calls`, `queued`,
 `queued_bytes`, `queued_control_bytes`, `frame`, `drain`, `write`, `handshake`, and `idle`. `ApplicationConfig`
-overrides the address, executable, spawn policy, start timeout, limits, opt-in idle timeout,
+overrides the address, spawn policy, start timeout, limits, opt-in idle timeout,
 and daemon-side shutdown drain and abort grace.
 
 ## Transports
@@ -168,8 +175,11 @@ and daemon-side shutdown drain and abort grace.
 transport traits live in `cotter-transport` over `futures::io`, so the runtime stays above
 them; `cotter-transport-unix` and `cotter-transport-named-pipe` hold the platform
 implementations. On Unix the default endpoint is in a verified runtime directory or in
-a private directory in the account home. On Windows each account and session has its own
-pipe, and Cotter verifies the server's identity before using it.
+a private directory in the account home. Redox requires a usable verified runtime directory
+for inferred addresses. Automatic creation of the private directory requires
+atomic rename without replacement. An existing directory can be used if it passes the same
+ownership and permissions checks. On Windows each account and session has its own pipe, and
+Cotter verifies the server's identity before using it.
 
 <!-- cargo-rdme end -->
 
@@ -327,12 +337,13 @@ needed to build the workspace.
   application payload becomes `Undecodable` rather than disappearing. Handshake fingerprint
   mismatches become `IncompatibleDaemon { reason, running, hint }` through a structured `Fault`.
 - **Application face.** `Client<A>` is a lazy link that dereferences to the root client.
-  `Client::new()` does no I/O; the first call dials, starts the daemon if absent, and
-  handshakes. Concurrent first calls are single-flight. In-flight calls fail with `Disconnected`
-  when the link dies and are never retried; the next call reconnects or respawns.
+  `Application::run()` passes it to the foreground role. The first call dials and handshakes,
+  starting the daemon if allowed by `ApplicationConfig::spawn_policy`. Concurrent first calls
+  are single-flight. In-flight calls fail with `Disconnected` when the link dies and are never
+  retried; the next call reconnects or respawns.
 - **One executable, environment entry.** The client re-executes the current binary detached with
-  `COTTER_DAEMON=<address>` in the environment, not in argv, so application parsers never see it.
-  Cotter prepares daemon state on the entry thread, claims the endpoint on the RPC worker,
+  `COTTER_DAEMON` in the environment to identify the endpoint and the launch handoff.
+  Cotter claims the endpoint before preparing daemon state on the entry thread,
   then runs the optional server loop on the entry thread. Subprocesses inherit the marker;
   applications spawning Cotter clients should remove it with `env_remove`.
 - **Lifetime is explicit work.** Open client connections and tasks spawned through

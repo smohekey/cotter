@@ -2,7 +2,7 @@ use std::process::ExitCode;
 
 use crate::{ADDRESS_ENV, CounterApp, CounterError};
 use clap::{Parser, Subcommand};
-use cotter::{ApplicationClient, ApplicationConfig, Client, ClientContext, SpawnPolicy, local};
+use cotter::{ApplicationClient, ApplicationConfig, Client, local};
 
 #[derive(Parser)]
 #[command(name = "counter", about = "A cotter application-owned session pattern example")]
@@ -105,8 +105,7 @@ async fn run(app: &Client<CounterApp>, command: Command) -> Result<String, Count
 }
 
 impl ApplicationClient for CounterApp {
-	async fn main(ctx: ClientContext<Self>) -> ExitCode {
-		let app = ctx.client(SpawnPolicy::Auto);
+	async fn main(app: Client<Self>) -> ExitCode {
 		let cli = Cli::parse();
 		match run(&app, cli.command).await {
 			Ok(output) => {

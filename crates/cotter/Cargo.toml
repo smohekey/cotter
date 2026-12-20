@@ -13,6 +13,7 @@ cotter-derive.workspace = true
 cotter-rpc.workspace = true
 cotter-transport.workspace = true
 cotter-transport-local.workspace = true
+futures-util.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 
@@ -20,4 +21,9 @@ tokio-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process"] }
+libc = "0.2"
+rustix = { version = "1", features = ["process", "stdio"] }
+
+[target.'cfg(windows)'.dependencies]
+getrandom = "0.4"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }

@@ -7,12 +7,11 @@ pub trait Listener {
 	/// The connected end of one accepted connection.
 	type Connection: AsyncRead + AsyncWrite + Unpin + 'static;
 
-	/// Makes the endpoint connectable, once, inside the server's runtime, before the first
+	/// Prepares the endpoint inside the server's runtime before the first
 	/// [`accept`](Self::accept).
 	///
-	/// Unix needs nothing here: its socket exists from `bind`, and the kernel queues connections
-	/// until `accept` runs. A named pipe does — no instance exists until one is created — so a
-	/// client dialling in between `bind` and the first `accept` would find nothing to open.
+	/// Unix registers the bound socket with the runtime. Windows registers or creates the first
+	/// named pipe instance. Calling this again after successful preparation leaves it ready.
 	fn prepare(&mut self) -> io::Result<()> {
 		Ok(())
 	}

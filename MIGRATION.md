@@ -6,10 +6,13 @@
   Rename the lazy `Application<A>` client handle to `Client<A>`.
 - Put foreground argument parsing and command execution in `ApplicationClient::main`.
   Use `#[cotter::main] async fn main()` to call the application's `run().await`.
+- Accept the lazy `Client<Self>` in `ApplicationClient::main`. Choose the spawn policy in
+  `Application::config`. The default policy is `SpawnPolicy::Auto`, which relaunches the current
+  executable. Remove calls to `ApplicationConfig::executable`.
 - Replace `ApplicationLifecycle::start` with `ApplicationServer::init`, which prepares the
-  RPC service and its main-thread state. Register tracked tasks with `ServerInitContext::spawn`
-  so Cotter starts them after the instance claims its endpoint. Move connection and shutdown
-  hooks to `ApplicationServer`. GUI daemons can drive their loop from `ApplicationServer::main`.
+  RPC service and its main-thread state after the daemon claims its endpoint. Register tracked
+  work on the worker runtime with `ServerInitContext::spawn`. Move connection and shutdown hooks
+  to `ApplicationServer`. GUI daemons can drive their loop from `ApplicationServer::main`.
 - Stop the old daemon with the old binary before upgrading. Windows pipe names now include
   the account SID and session ID. On Unix, a verified private `XDG_RUNTIME_DIR` keeps the
   existing socket path. Otherwise the socket moves to a private directory in the account home
@@ -87,9 +90,9 @@ keepalive task that holds the daemon open across one-shot CLI invocations.
 
 ## Upgrading from 0.2.0 (promise pipelining / envelope v4)
 
-This branch changes the wire envelope from version 3 to version 4. Peers must be upgraded
-together; a v4 client will not connect to a v3 daemon and vice versa. The capnp layout version is
-checked during the handshake and an incompatible daemon is reported as a handshake fault.
+Cotter 0.3 uses wire envelope version 4. Upgrade both peers together and stop the v3 daemon
+with its old executable before launching the new version. Peers with different envelope
+versions fail the handshake.
 
 - **Direct capability calls.** Generated clients for `Cap<T>` no longer expose `Cap::client()`.
   `Cap<C>` dereferences to the generated client and is directly callable: use

@@ -5,22 +5,27 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use cotter::{Address, ApplicationConfig, Client, block_on, daemon_log_path, local};
+use cotter::{Address, ApplicationConfig, block_on, daemon_log_path, local};
 use cotter_example_counter::{ADDRESS_ENV, CounterApp, CounterError};
 
-fn address(name: &str) -> Address {
-	let app = format!("cotter-counter-test-{}-{name}", std::process::id());
-	let address = local::default_address(&app).expect("valid app name");
-	let _ = std::fs::remove_file(daemon_log_path(&address));
-	address
+#[path = "../../../tests/support/application_client.rs"]
+mod application_client;
+#[path = "../../../tests/support/local_endpoint.rs"]
+mod local_endpoint;
+use application_client::{FixtureClient, configured_client};
+use local_endpoint::TestEndpoint;
+#[path = "../../../tests/support/process_cases.rs"]
+mod process_cases;
+use process_cases::case;
+
+fn address(name: &str) -> TestEndpoint {
+	TestEndpoint::new("cotter-counter-test", name)
 }
 
-fn open_app(address: &Address) -> Client<CounterApp> {
-	let config = ApplicationConfig::new()
-		.address(address.clone())
-		.executable(env!("CARGO_BIN_EXE_counter"))
-		.start_timeout(Duration::from_secs(10));
-	Client::with_config(config)
+fn open_app(address: &Address) -> FixtureClient<CounterApp> {
+	let config =
+		ApplicationConfig::new().address(address.clone()).start_timeout(Duration::from_secs(10));
+	configured_client(config)
 }
 
 fn wait_for_exit(address: &Address, timeout: Duration) -> bool {
@@ -37,7 +42,7 @@ fn wait_for_exit(address: &Address, timeout: Duration) -> bool {
 }
 
 fn attach_when_free(
-	app: &Client<CounterApp>,
+	app: &FixtureClient<CounterApp>,
 	id: u64,
 ) -> cotter::rpc::Cap<cotter_example_counter::SessionClient> {
 	let deadline = Instant::now() + Duration::from_secs(2);
@@ -52,7 +57,6 @@ fn attach_when_free(
 	}
 }
 
-#[test]
 fn a_session_capability_persists_across_one_shot_invocations() {
 	let address = address("persist");
 	let app = open_app(&address);
@@ -79,7 +83,6 @@ fn a_session_capability_persists_across_one_shot_invocations() {
 	assert!(wait_for_exit(&address, Duration::from_secs(5)));
 }
 
-#[test]
 fn takeover_replaces_the_generation_and_stale_handles_are_refused() {
 	let address = address("takeover");
 	let app = open_app(&address);
@@ -109,7 +112,6 @@ fn takeover_replaces_the_generation_and_stale_handles_are_refused() {
 	assert!(wait_for_exit(&address, Duration::from_secs(5)));
 }
 
-#[test]
 fn detach_releases_the_attachment_and_sweep_forgets_idle_sessions() {
 	let address = address("sweep");
 	let app = open_app(&address);
@@ -144,7 +146,6 @@ fn detach_releases_the_attachment_and_sweep_forgets_idle_sessions() {
 	assert!(wait_for_exit(&address, Duration::from_secs(5)));
 }
 
-#[test]
 fn the_cli_stop_is_a_noop_without_a_daemon() {
 	let address = address("stopnone");
 	let output = Command::new(env!("CARGO_BIN_EXE_counter"))
@@ -157,7 +158,6 @@ fn the_cli_stop_is_a_noop_without_a_daemon() {
 	assert!(!daemon_log_path(&address).exists(), "stop must not spawn a daemon");
 }
 
-#[test]
 fn the_cli_drives_sessions_through_one_daemon_and_stops_it() {
 	let address = address("cli");
 	let run = |args: &[&str]| {
@@ -212,4 +212,43 @@ fn the_cli_drives_sessions_through_one_daemon_and_stops_it() {
 	assert!(output.status.success(), "{output:?}");
 	assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "stopped");
 	assert!(wait_for_exit(&address, Duration::from_secs(5)));
+
+	#[cfg(unix)]
+	{
+		let Address::UnixSocket(socket) = &*address else {
+			panic!("expected a Unix socket");
+		};
+		let socket = socket.as_path();
+		let directory = socket.parent().expect("socket directory").to_path_buf();
+		assert!(socket.exists());
+		assert!(socket.with_extension("lock").is_file());
+		assert!(daemon_log_path(&address).is_file());
+		drop(address);
+		assert!(!directory.exists(), "{directory:?}");
+	}
+}
+
+fn main() -> std::process::ExitCode {
+	if std::env::var_os(cotter::DAEMON_ENV_VAR).is_some() {
+		return daemon_entry::main();
+	}
+	process_cases::run(&[
+		case!(a_session_capability_persists_across_one_shot_invocations),
+		case!(takeover_replaces_the_generation_and_stale_handles_are_refused),
+		case!(detach_releases_the_attachment_and_sweep_forgets_idle_sessions),
+		case!(the_cli_stop_is_a_noop_without_a_daemon),
+		case!(the_cli_drives_sessions_through_one_daemon_and_stops_it),
+	])
+}
+
+mod daemon_entry {
+	use std::process::ExitCode;
+
+	use cotter::Application;
+	use cotter_example_counter::CounterApp;
+
+	#[cotter::main]
+	pub async fn main() -> ExitCode {
+		CounterApp::run().await
+	}
 }

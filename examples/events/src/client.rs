@@ -1,7 +1,7 @@
 use std::process::ExitCode;
 
-use crate::{ADDRESS_ENV, Event, Events, EventsApp, EventsError};
-use cotter::{ApplicationClient, ApplicationConfig, Client, ClientContext, SpawnPolicy, local};
+use crate::{ADDRESS_ENV, Event, EventsApp, EventsError};
+use cotter::{ApplicationClient, ApplicationConfig, Client, local};
 
 async fn drain(stream: &mut cotter::rpc::Stream<Event, EventsError>) -> Result<(), EventsError> {
 	while let Some(item) = stream.next().await {
@@ -46,8 +46,7 @@ pub(super) fn config() -> ApplicationConfig {
 }
 
 impl ApplicationClient for EventsApp {
-	async fn main(ctx: ClientContext<Self>) -> ExitCode {
-		let app = ctx.client(SpawnPolicy::Auto);
+	async fn main(app: Client<Self>) -> ExitCode {
 		let mut args = std::env::args().skip(1);
 		let command = args.next().unwrap_or_else(|| "watch".to_owned());
 		let count = match args.next() {

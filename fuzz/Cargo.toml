@@ -9,7 +9,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+cotter-codec = { path = "../crates/cotter-codec" }
 cotter-rpc = { path = "../crates/cotter-rpc" }
+tokio = { version = "1", features = ["io-util", "rt", "time"] }
 
 [[bin]]
 name = "decode_envelope"

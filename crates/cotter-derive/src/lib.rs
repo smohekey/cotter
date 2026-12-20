@@ -159,6 +159,8 @@ fn expand(rpc: Path, name: Option<LitStr>, item: ItemImpl) -> syn::Result<TokenS
 ///
 /// The runtime starts no scheduler workers. An application's daemon initialization can
 /// therefore prepare thread-affine state before Cotter creates the daemon worker runtime.
+/// When the entry future returns or panics, Cotter waits up to one second for runtime teardown
+/// on a separate thread before returning the result or resuming the panic.
 #[proc_macro_attribute]
 pub fn main(args: TokenStream, input: TokenStream) -> TokenStream {
 	let mut function = parse_macro_input!(input as ItemFn);
@@ -169,7 +171,7 @@ pub fn main(args: TokenStream, input: TokenStream) -> TokenStream {
 	}
 	let sig = &mut function.sig;
 	if sig.ident != "main"
-		|| sig.asyncness.take().is_none()
+		|| sig.asyncness.is_none()
 		|| !sig.inputs.is_empty()
 		|| !sig.generics.params.is_empty()
 	{
@@ -177,9 +179,15 @@ pub fn main(args: TokenStream, input: TokenStream) -> TokenStream {
 			.to_compile_error()
 			.into();
 	}
+	let async_signature = sig.clone();
+	let entry_name = &async_signature.ident;
+	sig.asyncness = None;
 	let cotter = cotter_path();
 	let body = function.block;
-	function.block = Box::new(parse_quote!({ #cotter::__private::entry(async move #body) }));
+	function.block = Box::new(parse_quote!({
+		#async_signature #body
+		#cotter::__private::entry(#entry_name())
+	}));
 	quote!(#function).into()
 }
 

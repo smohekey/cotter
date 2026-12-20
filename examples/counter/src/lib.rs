@@ -243,7 +243,7 @@ impl ApplicationServer for CounterApp {
 		let server = ctx.server().clone();
 		let cancellation = server.cancellation_token().clone();
 		// Tracked work keeps the counters alive between invocations.
-		ctx.spawn(async move {
+		ctx.spawn(move || async move {
 			cancellation.cancelled().await;
 		});
 		Ok((

@@ -416,7 +416,6 @@ pub(crate) struct Endpoint {
 	control_bytes: Arc<Semaphore>,
 	next_handle: AtomicU64,
 	next_request: Arc<AtomicU64>,
-	cancellations: AtomicU64,
 	/// Wakes the idle timer when a frame is queued, for either direction.
 	activity: tokio::sync::Notify,
 	/// The runtime driving this connection, used to schedule background drains off-runtime.
@@ -464,7 +463,6 @@ impl Endpoint {
 			control_bytes: Arc::new(Semaphore::new(limits.queued_control_bytes)),
 			next_handle: AtomicU64::new(ROOT_HANDLE + 1),
 			next_request,
-			cancellations: AtomicU64::new(0),
 			activity: tokio::sync::Notify::new(),
 			runtime: tokio::runtime::Handle::try_current().ok(),
 			limits,
@@ -1293,7 +1291,6 @@ impl Endpoint {
 			Frame::Cancel(request) => {
 				if let Some(token) = self.requests.lock().unwrap().get(&request) {
 					token.cancel();
-					self.cancellations.fetch_add(1, Ordering::Relaxed);
 				}
 				None
 			}
@@ -2653,14 +2650,6 @@ impl ClientConnection {
 	pub fn handles(&self) -> &dyn Handles {
 		self.endpoint.as_ref()
 	}
-
-	/// How many inbound `Cancel` frames this connection has applied.
-	///
-	/// Test support for pinning cancellation ordering; not a stable API.
-	#[doc(hidden)]
-	pub fn inbound_cancellations(&self) -> u64 {
-		self.endpoint.cancellations.load(Ordering::Relaxed)
-	}
 }
 
 impl fmt::Debug for ClientConnection {
@@ -3450,6 +3439,52 @@ mod tests {
 		let entry = sent.get(&0).expect("a cancelled sent call keeps its grant ledger");
 		assert!(entry.waiter.is_none());
 		assert!(entry.permit.is_none());
+	}
+
+	#[tokio::test]
+	async fn a_dropped_detached_call_drains_its_reply_without_sending_cancel() {
+		let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Outgoing>();
+		let endpoint = Endpoint::new(Role::Client, writer_tx, Limits::default());
+		let proxy = Proxy::new(endpoint.clone(), 1);
+		let (decoded, finished) = tokio::sync::oneshot::channel();
+		let mut call = Box::pin(proxy.call_future::<(), Fault>(
+			0x1234,
+			0,
+			true,
+			empty_encoder(),
+			Box::new(move |_| {
+				decoded.send(()).expect("the test still waits for the reply");
+				Ok(())
+			}),
+		));
+		let sent = timeout(Duration::from_secs(1), async {
+			tokio::select! {
+				item = writer_rx.recv() => item.expect("outgoing call"),
+				result = &mut call => panic!("call completed before its reply: {result:?}"),
+			}
+		})
+		.await
+		.expect("the detached call was queued");
+		let Frame::Call(sent) = outgoing_frame(sent).frame else {
+			panic!("expected a call");
+		};
+		assert!(sent.detached);
+		drop(call);
+
+		let reply = Envelope {
+			frame: Frame::Return(Return {
+				request: sent.request,
+				outcome: Outcome::Ok(Vec::new()),
+				result_grants: Vec::new(),
+				unused_grants: Vec::new(),
+				retained: false,
+			}),
+		};
+		assert!(endpoint.handle_frame(reply, &mut JoinSet::new()).await.is_none());
+		timeout(Duration::from_secs(1), finished).await.expect("reply drained").expect("reply decoded");
+		while let Ok(item) = writer_rx.try_recv() {
+			assert!(!matches!(outgoing_frame(item).frame, Frame::Cancel(id) if id == sent.request));
+		}
 	}
 
 	#[tokio::test]

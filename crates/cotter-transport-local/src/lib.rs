@@ -27,6 +27,19 @@ pub fn bind_application(address: &Address) -> io::Result<Listener> {
 	}
 }
 
+/// Claims an application endpoint before its worker runtime starts.
+#[doc(hidden)]
+pub fn claim_application(address: &Address) -> io::Result<Listener> {
+	#[cfg(unix)]
+	{
+		bind_application(address)
+	}
+	#[cfg(windows)]
+	{
+		cotter_transport_named_pipe::claim_restricted(address)
+	}
+}
+
 /// Dials an application endpoint, authenticating Windows pipe servers before RPC.
 pub async fn connect_application(
 	address: &Address,
@@ -37,7 +50,7 @@ pub async fn connect_application(
 	}
 	#[cfg(windows)]
 	{
-		cotter_transport_named_pipe::connect_with_policy(address, true).await
+		cotter_transport_named_pipe::connect_application(address).await
 	}
 }
 
@@ -48,8 +61,8 @@ pub fn default_address(app: &str) -> io::Result<Address> {
 
 /// Resolves an application endpoint for the current account.
 ///
-/// On Unix this uses a verified runtime directory, falling back to a private home directory
-/// with the supplied name. On Windows the pipe is scoped to the account and desktop session.
+/// On Unix this uses a verified runtime directory, with a private account-home fallback where
+/// account lookup is available. On Windows the pipe is scoped to the account and desktop session.
 pub fn application_address(app: &str, _home_directory: Option<&str>) -> io::Result<Address> {
 	#[cfg(unix)]
 	{

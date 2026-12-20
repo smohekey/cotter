@@ -12,7 +12,7 @@ use std::{
 	fs::File,
 	io,
 	os::unix::{fs::PermissionsExt, net::UnixListener as StdListener},
-	path::{Path, PathBuf},
+	path::Path,
 };
 
 use cotter_transport::{Address, Connector, Listener, UnixSocketPath};
@@ -23,23 +23,25 @@ use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 pub struct SocketListener {
 	std: Option<StdListener>,
 	converted: Option<tokio::net::UnixListener>,
-	_lock: Option<InstanceLock>,
+	_lock: InstanceLock,
 }
 
 impl Listener for SocketListener {
 	type Connection = Compat<tokio::net::UnixStream>;
 
-	async fn accept(&mut self) -> io::Result<Self::Connection> {
+	fn prepare(&mut self) -> io::Result<()> {
 		if self.converted.is_none() {
 			let std =
 				self.std.take().ok_or_else(|| io::Error::other("this listener has already failed"))?;
 			std.set_nonblocking(true)?;
 			self.converted = Some(tokio::net::UnixListener::from_std(std)?);
 		}
+		Ok(())
+	}
 
-		let Some(listener) = self.converted.as_ref() else {
-			return Err(io::Error::other("this listener has already failed"));
-		};
+	async fn accept(&mut self) -> io::Result<Self::Connection> {
+		self.prepare()?;
+		let listener = self.converted.as_ref().expect("prepared above");
 		let (stream, _) = listener.accept().await?;
 		Ok(stream.compat())
 	}
@@ -75,17 +77,11 @@ pub async fn connect(
 /// The lock is an advisory lock on `<socket>.lock`, held for as long as this value lives. A second
 /// server that tries to bind the same address fails before touching the socket, so two instances
 /// cannot fight over one name.
-pub struct InstanceLock {
+struct InstanceLock {
 	file: File,
-	path: PathBuf,
 }
 
 impl InstanceLock {
-	/// The lock file this instance holds.
-	pub fn path(&self) -> &Path {
-		&self.path
-	}
-
 	fn acquire(socket_path: &Path) -> io::Result<Self> {
 		let path = socket_path.with_extension("lock");
 		let file = File::options().create(true).write(true).truncate(false).open(&path)?;
@@ -93,7 +89,6 @@ impl InstanceLock {
 		match FileExt::try_lock(&file) {
 			Ok(()) => Ok(Self {
 				file,
-				path,
 			}),
 			Err(_) => Err(io::Error::new(
 				io::ErrorKind::WouldBlock,
@@ -116,16 +111,7 @@ impl Drop for InstanceLock {
 /// that without the lock lets two servers clobber each other.
 pub fn bind(address: &Address) -> io::Result<SocketListener> {
 	let lock = InstanceLock::acquire(socket_path(address)?.as_path())?;
-	SocketListener::new(socket_path(address)?, Some(lock))
-}
-
-/// Binds a listener without taking the instance lock.
-///
-/// For tests, or for a caller that already holds the lock. Binding removes a socket file left
-/// behind by a previous run, which is only safe when no other server can be starting or running on
-/// the same address.
-pub fn bind_unlocked(address: &Address) -> io::Result<SocketListener> {
-	SocketListener::new(socket_path(address)?, None)
+	SocketListener::new(socket_path(address)?, lock)
 }
 
 mod endpoint;
@@ -147,7 +133,7 @@ pub fn application_address(app: &str, home_directory: Option<&str>) -> io::Resul
 }
 
 impl SocketListener {
-	fn new(address: &UnixSocketPath, lock: Option<InstanceLock>) -> io::Result<Self> {
+	fn new(address: &UnixSocketPath, lock: InstanceLock) -> io::Result<Self> {
 		let path = address.as_path();
 		remove_stale_socket(path)?;
 
@@ -201,7 +187,7 @@ mod tests {
 
 	use cotter_transport::{Address, Listener, UnixSocketPath};
 
-	use super::{InstanceLock, bind, bind_unlocked, connect, default_address};
+	use super::{InstanceLock, bind, connect};
 
 	fn temp_path(name: &str) -> PathBuf {
 		let dir = std::env::temp_dir().join(format!("cotter-transport-unix-{}", std::process::id()));
@@ -231,6 +217,33 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn preparing_a_listener_twice_preserves_queued_connections() {
+		let address = Address::from(socket("prepare-twice.sock"));
+		let mut listener = bind(&address).expect("bind");
+		let _client = connect(&address).await.expect("queue a connection");
+
+		listener.prepare().expect("register listener");
+		assert!(listener.converted.is_some(), "prepare registered the socket");
+		listener.prepare().expect("prepare is idempotent");
+		let _accepted = listener.accept().await.expect("accept queued connection");
+	}
+
+	#[test]
+	fn prepare_reports_registration_failure() {
+		let address = Address::from(socket("prepare-failure.sock"));
+		let mut listener = bind(&address).expect("bind outside a runtime");
+		let runtime =
+			tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
+		let handle = runtime.handle().clone();
+		drop(runtime);
+		let _enter = handle.enter();
+
+		listener.prepare().expect_err("the reactor has shut down");
+		drop(listener);
+		let _replacement = bind(&address).expect("a failed listener releases its claim on drop");
+	}
+
+	#[tokio::test]
 	async fn rebinds_over_a_socket_left_by_a_dead_server() {
 		let path = socket("stale.sock");
 		let listener = bind(&Address::from(path.clone())).expect("first bind");
@@ -246,7 +259,6 @@ mod tests {
 		let path = socket("not-a-socket");
 		std::fs::write(path.as_path(), b"data").expect("write file");
 
-		assert!(bind_unlocked(&Address::from(path.clone())).is_err());
 		assert!(bind(&Address::from(path.clone())).is_err());
 		assert!(!path.as_path().symlink_metadata().expect("still there").file_type().is_socket());
 		assert_eq!(std::fs::read(path.as_path()).expect("read"), b"data");
@@ -283,29 +295,6 @@ mod tests {
 	}
 
 	#[test]
-	fn the_private_directory_keeps_other_users_out() {
-		let address =
-			default_address(&format!("cotter-dir-test-{}", std::process::id())).expect("address");
-		let Address::UnixSocket(path) = &address else {
-			panic!("a Unix socket address was expected");
-		};
-		let dir = path.as_path().parent().expect("parent");
-		let mode = std::fs::metadata(dir).expect("metadata").permissions().mode();
-		assert_eq!(mode & 0o777, 0o700, "the socket's directory must be private");
-
-		// And the socket itself is still 0600 once bound.
-		let _bound = bind(&address).expect("bind");
-		let mode = std::fs::metadata(path.as_path()).expect("metadata").permissions().mode();
-		assert_eq!(mode & 0o777, 0o600);
-	}
-
-	#[test]
-	fn the_default_address_is_usable() {
-		let address = default_address("cotter-transport-test").expect("address");
-		assert!(matches!(address, Address::UnixSocket(_)));
-	}
-
-	#[test]
 	fn lock_path_is_beside_the_socket() {
 		let path = socket("lock.sock");
 		let listener = bind(&Address::from(path.clone())).expect("bind");
@@ -327,7 +316,7 @@ mod tests {
 	}
 
 	#[test]
-	fn listener_accept_requires_a_runtime_only_when_accepting() {
+	fn binding_a_listener_does_not_require_a_runtime() {
 		// Binding is deliberately runtime-free: the socket and its lock exist before any reactor.
 		let path = socket("lazy.sock");
 		let listener = bind(&Address::from(path.clone())).expect("bind");
