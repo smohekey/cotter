@@ -38,6 +38,7 @@ pub trait AppRoot {
 	async fn keep_alive(&self, millis: u64) -> Result<(), AppError>;
 	async fn shutdown(&self) -> Result<(), AppError>;
 	async fn open(&self) -> Result<Cap<ChildClient>, AppError>;
+	async fn open_delayed(&self, millis: u64) -> Result<Cap<ChildClient>, AppError>;
 	#[cotter(detached)]
 	async fn wedge(&self) -> Result<(), AppError>;
 }
@@ -79,6 +80,12 @@ impl AppRoot for ProbeApp {
 	}
 
 	async fn open(&self) -> Result<Cap<ChildClient>, AppError> {
+		Ok(Cap::local(Arc::new(Object::new().implements_child(ChildService))))
+	}
+
+	async fn open_delayed(&self, millis: u64) -> Result<Cap<ChildClient>, AppError> {
+		println!("cotter-app-probe delayed open started");
+		tokio::time::sleep(Duration::from_millis(millis)).await;
 		Ok(Cap::local(Arc::new(Object::new().implements_child(ChildService))))
 	}
 

@@ -13,7 +13,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// Eight bytes that begin every connection.
 pub const MAGIC: &[u8; 8] = b"COTTERP2";
 /// The envelope version this crate speaks.
-pub const ENVELOPE_VERSION: u16 = 3;
+pub const ENVELOPE_VERSION: u16 = 4;
 /// No flags are defined yet.
 pub const FLAGS: u16 = 0;
 /// The default maximum size of one encoded frame, also used by [`crate::Limits`].
@@ -37,13 +37,39 @@ pub struct Reject {
 	pub running: bool,
 }
 
+pub use cotter_codec::__private::pipeline::PromisedOp;
+
+/// A target that is the result path of an earlier in-flight or completed call.
+#[derive(Codec, Clone, Debug, PartialEq, Eq)]
+pub struct PromisedAnswer {
+	pub request: u64,
+	pub path: Vec<PromisedOp>,
+}
+
+/// Where a call is dispatched.
+#[derive(Codec, Clone, Debug, PartialEq, Eq)]
+pub enum CallTarget {
+	/// A concrete object handle exported by the peer.
+	Handle(u64),
+	/// A capability reached through a promised answer path.
+	Promised(PromisedAnswer),
+}
+
 #[derive(Codec, Clone, Debug, PartialEq)]
 pub struct Call {
 	pub request: u64,
-	pub target: u64,
+	#[cotter(union)]
+	pub target: CallTarget,
 	pub interface: u64,
 	pub method: u16,
 	pub params: Vec<u8>,
+	/// Exports the caller granted while encoding the parameters, one entry per reference.
+	pub grants: Vec<u64>,
+	/// Whether this call is a streaming-method start; stream answers are never retained.
+	pub stream: bool,
+	/// Whether the caller declares the method detached. The callee only uses this to defer
+	/// cancellation of a pending promised target; the resolved target's policy remains authoritative.
+	pub detached: bool,
 }
 
 /// The descriptor a streaming method returns on its initial `Return`.
@@ -57,13 +83,17 @@ pub struct StreamStart {
 pub struct StreamItem {
 	pub request: u64,
 	pub item: Vec<u8>,
+	/// Exports the producer granted while encoding the item.
+	pub grants: Vec<u64>,
 }
 
 /// Ends a stream. `fault` is `Some` for a terminal error and `None` for a clean end.
+/// When `dependency` is set, `fault` is the original parent fault carried once.
 #[derive(Codec, Clone, Debug, PartialEq)]
 pub struct StreamEnd {
 	pub request: u64,
 	pub fault: Option<super::Fault>,
+	pub dependency: bool,
 }
 
 /// Replenishes a stream's receive window.
@@ -78,12 +108,20 @@ pub struct Return {
 	pub request: u64,
 	#[cotter(union)]
 	pub outcome: Outcome,
+	/// Exports granted while encoding an `Ok` result.
+	pub result_grants: Vec<u64>,
+	/// Parameter grants the callee did not import.
+	pub unused_grants: Vec<u64>,
+	/// Whether the callee retained the answer for later promised-answer calls.
+	pub retained: bool,
 }
 
 #[derive(Codec, Clone, Debug, PartialEq)]
 pub enum Outcome {
 	Ok(Vec<u8>),
 	Err(super::Fault),
+	/// The original failure of a parent call whose promised answer this call targeted.
+	Dependency(super::Fault),
 }
 
 #[derive(Codec, Clone, Debug, PartialEq)]
@@ -95,6 +133,7 @@ pub enum Frame {
 	Return(Return),
 	Release(u64),
 	Cancel(u64),
+	Finish(u64),
 	StreamItem(StreamItem),
 	StreamEnd(StreamEnd),
 	StreamCredit(StreamCredit),

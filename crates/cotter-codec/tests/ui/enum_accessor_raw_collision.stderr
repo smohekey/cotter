@@ -1,0 +1,5 @@
+error: enum variants `type` and `Type` both generate pipeline accessor `type`; rename one variant
+ --> tests/ui/enum_accessor_raw_collision.rs:7:5
+  |
+7 |     Type(u32),
+  |     ^^^^

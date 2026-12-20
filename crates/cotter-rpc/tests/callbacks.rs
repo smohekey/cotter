@@ -22,6 +22,7 @@ trait Callback {
 	#[cotter(detached)]
 	async fn persist(&self) -> Result<(), Fault>;
 	async fn produce(&self) -> Result<Cap<CallbackClient>, Fault>;
+	async fn consume(&self, callback: Cap<CallbackClient>) -> Result<(), Fault>;
 }
 
 #[rpc]
@@ -41,6 +42,7 @@ trait Root {
 	async fn call_produce(&self, callback: Cap<CallbackClient>) -> Result<u32, Fault>;
 	async fn alive(&self) -> Result<u32, Fault>;
 	async fn hold(&self) -> Result<(), Fault>;
+	async fn fail_callback(&self) -> Result<Cap<CallbackClient>, Fault>;
 }
 
 struct CallbackService {
@@ -93,6 +95,10 @@ impl Callback for CallbackService {
 		};
 		Ok(Cap::local(Arc::new(Object::new().implements_callback(produced))))
 	}
+
+	async fn consume(&self, _callback: Cap<CallbackClient>) -> Result<(), Fault> {
+		Ok(())
+	}
 }
 
 impl Drop for CallbackService {
@@ -125,7 +131,7 @@ impl RootService {
 
 impl Root for RootService {
 	async fn use_callback(&self, callback: Cap<CallbackClient>, value: u32) -> Result<u32, Fault> {
-		callback.client().expect("a remote callback").double(value).await
+		callback.double(value).await
 	}
 
 	async fn use_many(
@@ -135,10 +141,10 @@ impl Root for RootService {
 	) -> Result<u32, Fault> {
 		let mut total = 0;
 		for (index, callback) in callbacks.iter().enumerate() {
-			total += callback.client().expect("a remote callback").double(index as u32).await?;
+			total += callback.double(index as u32).await?;
 		}
 		if let Some(callback) = maybe {
-			total += callback.client().expect("a remote callback").double(10).await?;
+			total += callback.double(10).await?;
 		}
 		Ok(total)
 	}
@@ -151,16 +157,16 @@ impl Root for RootService {
 	}
 
 	async fn call_slow(&self, callback: Cap<CallbackClient>) -> Result<(), Fault> {
-		callback.client().expect("a remote callback").slow().await
+		callback.slow().await
 	}
 
 	async fn call_persist(&self, callback: Cap<CallbackClient>) -> Result<(), Fault> {
-		callback.client().expect("a remote callback").persist().await
+		callback.persist().await
 	}
 
 	async fn call_produce(&self, callback: Cap<CallbackClient>) -> Result<u32, Fault> {
-		let produced = callback.client().expect("a remote callback").produce().await?;
-		produced.client().expect("a remote capability").double(5).await
+		let produced = callback.produce().await?;
+		produced.double(5).await
 	}
 
 	async fn alive(&self) -> Result<u32, Fault> {
@@ -172,6 +178,10 @@ impl Root for RootService {
 		let permit = self.release.acquire().await.expect("the test released the holds");
 		drop(permit);
 		Ok(())
+	}
+
+	async fn fail_callback(&self) -> Result<Cap<CallbackClient>, Fault> {
+		Err(Fault::protocol("no callback"))
 	}
 }
 
@@ -268,14 +278,9 @@ async fn a_detached_callback_survives_cancellation() {
 	timeout(Duration::from_secs(1), started.notified()).await.expect("the callback did not start");
 	call.abort();
 	let _ = call.await;
-	// Wait until the client has actually applied the Cancel for the callback.
-	timeout(Duration::from_secs(1), async {
-		while client.inbound_cancellations() == 0 {
-			tokio::time::sleep(Duration::from_millis(1)).await;
-		}
-	})
-	.await
-	.expect("the callback was not cancelled");
+	// Once polled, a detached generated call does not send Cancel when its future is dropped.
+	tokio::time::sleep(Duration::from_millis(20)).await;
+	assert_eq!(client.inbound_cancellations(), 0, "detached calls must not send Cancel");
 	release.notify_one();
 	timeout(Duration::from_secs(1), finished.notified())
 		.await
@@ -354,4 +359,74 @@ async fn re_exporting_a_capability_is_refused() {
 fn a_self_referential_capability_interface_computes_its_fingerprint() {
 	// `Callback::produce` returns `Cap<CallbackClient>`; computing the id must not recurse.
 	assert_ne!(<CallbackService as Callback>::interface_id(), 0);
+}
+
+#[tokio::test]
+async fn a_rejected_promised_child_releases_its_capability_parameters() {
+	let (client, server) = root_connection().await;
+	let service = CallbackService::new();
+	let dropped = service.dropped.clone();
+	let capability = callback(service);
+	let root = RootClient::from(client.proxy().clone());
+	let error = root
+		.fail_callback()
+		.consume(capability)
+		.await
+		.expect_err("the parent failure must fail the child");
+	assert!(error.message.contains("no callback"), "{error:?}");
+	timeout(Duration::from_secs(1), dropped.notified())
+		.await
+		.expect("the rejected child leaked its capability parameter");
+	shutdown(client, server).await;
+}
+
+#[rpc]
+trait GatedCallbackRoot {
+	async fn create(&self) -> Result<Cap<CallbackClient>, Fault>;
+}
+
+struct GatedCallbackService {
+	started: Arc<Notify>,
+	gate: Arc<Notify>,
+}
+
+impl GatedCallbackRoot for GatedCallbackService {
+	async fn create(&self) -> Result<Cap<CallbackClient>, Fault> {
+		self.started.notify_one();
+		self.gate.notified().await;
+		Ok(callback(CallbackService::new()))
+	}
+}
+
+#[tokio::test]
+async fn cancelling_a_promised_child_releases_its_capability_parameters() {
+	let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+	let application = <GatedCallbackService as GatedCallbackRoot>::interface_id();
+	let started = Arc::new(Notify::new());
+	let gate = Arc::new(Notify::new());
+	let object = Arc::new(Object::new().implements_gated_callback_root(GatedCallbackService {
+		started: started.clone(),
+		gate: gate.clone(),
+	}));
+	let server = tokio::spawn(serve(server_io, object, application));
+	let client = ClientConnection::connect(client_io, application).await.expect("connect");
+	let root = GatedCallbackRootClient::from(client.proxy().clone());
+
+	let service = CallbackService::new();
+	let dropped = service.dropped.clone();
+	let capability = callback(service);
+	let parent = root.create();
+	let mut child = Box::pin(parent.consume(capability));
+	assert!(futures_util::poll!(child.as_mut()).is_pending());
+	timeout(Duration::from_secs(1), started.notified()).await.expect("parent did not start");
+	drop(child);
+	timeout(Duration::from_secs(1), dropped.notified())
+		.await
+		.expect("the cancelled child leaked its capability parameters");
+	gate.notify_one();
+	tokio::time::sleep(Duration::from_millis(20)).await;
+	drop(parent);
+	drop(root);
+	drop(client);
+	let _ = timeout(Duration::from_secs(1), server).await;
 }

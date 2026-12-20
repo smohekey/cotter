@@ -34,7 +34,7 @@ use tokio::{sync::mpsc, task::JoinHandle};
 
 use crate::{
 	BoxFuture, Error, Fault,
-	connection::{Endpoint, begin_deferred_grants, take_deferred_grants},
+	connection::Endpoint,
 	decode_error, encode_error, encode_fault,
 	wire::{Envelope, Frame, StreamCredit},
 };
@@ -333,8 +333,13 @@ enum RemoteTerminal {
 	Fault(Fault),
 }
 
+struct QueuedItem {
+	value: Box<dyn Any + Send>,
+	handoff: Option<Box<dyn FnOnce() + Send>>,
+}
+
 struct RemoteQueueState {
-	items: VecDeque<Box<dyn Any + Send>>,
+	items: VecDeque<QueuedItem>,
 	window: Option<u32>,
 	terminal: Option<RemoteTerminal>,
 	finished: bool,
@@ -372,9 +377,27 @@ impl RemoteQueue {
 		}
 	}
 
-	pub(crate) fn push(&self, item: Box<dyn Any + Send>) -> Result<(), Fault> {
+	pub(crate) fn push(&self, value: Box<dyn Any + Send>) -> Result<(), Fault> {
+		self.push_item(QueuedItem {
+			value,
+			handoff: None,
+		})
+	}
+
+	pub(crate) fn push_with_handoff(
+		&self,
+		value: Box<dyn Any + Send>,
+		handoff: Box<dyn FnOnce() + Send>,
+	) -> Result<(), Fault> {
+		self.push_item(QueuedItem {
+			value,
+			handoff: Some(handoff),
+		})
+	}
+
+	fn push_item(&self, item: QueuedItem) -> Result<(), Fault> {
 		let mut state = self.lock_state();
-		if state.terminal.is_some() {
+		if state.terminal.is_some() || state.finished {
 			return Err(Fault::protocol("stream item arrived after the stream ended"));
 		}
 		let Some(window) = state.window else {
@@ -394,7 +417,7 @@ impl RemoteQueue {
 
 	pub(crate) fn finish(&self, fault: Option<Fault>) {
 		let mut state = self.lock_state();
-		if state.terminal.is_some() {
+		if state.terminal.is_some() || state.finished {
 			return;
 		}
 		state.terminal = Some(match fault {
@@ -411,7 +434,12 @@ impl RemoteQueue {
 	fn poll_next(&self, cx: &mut Context<'_>) -> Poll<Option<Result<Box<dyn Any + Send>, Fault>>> {
 		let mut state = self.lock_state();
 		if let Some(item) = state.items.pop_front() {
-			return Poll::Ready(Some(Ok(item)));
+			drop(state);
+			let mut item = item;
+			if let Some(handoff) = item.handoff.take() {
+				handoff();
+			}
+			return Poll::Ready(Some(Ok(item.value)));
 		}
 		if let Some(terminal) = state.terminal.take() {
 			state.finished = true;
@@ -446,11 +474,22 @@ where
 	})
 }
 
+/// Marks a local stream queue terminal if its pump task is cancelled or dropped before finishing.
+struct LocalPumpGuard {
+	queue: Arc<RemoteQueue>,
+}
+
+impl Drop for LocalPumpGuard {
+	fn drop(&mut self) {
+		self.queue.finish(Some(Fault::disconnected("the local stream producer stopped")));
+	}
+}
+
 /// The consuming half of a stream on the initiating side.
 #[doc(hidden)]
 pub struct RawStream {
 	request: u64,
-	endpoint: Arc<Endpoint>,
+	endpoint: Option<Arc<Endpoint>>,
 	queue: Arc<RemoteQueue>,
 	credits: Option<mpsc::UnboundedSender<u32>>,
 	credit_task: Option<JoinHandle<()>>,
@@ -475,11 +514,86 @@ impl RawStream {
 		});
 		Self {
 			request,
-			endpoint,
+			endpoint: Some(endpoint),
 			queue,
 			credits: Some(credits),
 			credit_task: Some(credit_task),
 		}
+	}
+
+	pub(crate) fn local(mut stream: StreamReply, decoder: StreamDecoder) -> Result<Self, Fault> {
+		enum LocalPumpStep {
+			Decoded(Result<Box<dyn Any + Send>, Fault>),
+			End(Option<Fault>),
+		}
+		let window = stream.window();
+		if window == 0 {
+			return Err(Fault::internal("a stream reply has an invalid zero window"));
+		}
+		let queue = Arc::new(RemoteQueue::new());
+		queue.start(window);
+		let (credits, mut credit_rx) = mpsc::unbounded_channel();
+		let task_queue = queue.clone();
+		let pump_guard = LocalPumpGuard {
+			queue: queue.clone(),
+		};
+		let credit_task = tokio::spawn(async move {
+			let _pump_guard = pump_guard;
+			let mut available = window;
+			loop {
+				if available == 0 {
+					match credit_rx.recv().await {
+						Some(credits) => available = credits,
+						None => {
+							task_queue.finish(Some(Fault::internal("local stream consumer dropped")));
+							return;
+						}
+					}
+				}
+				let step = AssertUnwindSafe(async {
+					let handles = crate::cap::LocalHandles::new();
+					match stream.next(&handles).await {
+						StreamStep::Item {
+							bytes,
+						} => LocalPumpStep::Decoded(decoder(&bytes, &handles)),
+						StreamStep::End(fault) => LocalPumpStep::End(fault),
+					}
+				})
+				.catch_unwind()
+				.await;
+				let step = match step {
+					Ok(step) => step,
+					Err(_) => {
+						task_queue.finish(Some(Fault::internal("local stream item panicked")));
+						return;
+					}
+				};
+				match step {
+					LocalPumpStep::Decoded(Ok(item)) => {
+						if task_queue.push(item).is_err() {
+							task_queue.finish(Some(Fault::internal("local stream overflowed")));
+							return;
+						}
+						available = available.saturating_sub(1);
+					}
+					LocalPumpStep::Decoded(Err(fault)) => {
+						task_queue.finish(Some(fault));
+						return;
+					}
+					LocalPumpStep::End(fault) => {
+						task_queue.finish(fault);
+						return;
+					}
+				}
+			}
+		});
+		Ok(Self {
+			request: 0,
+			endpoint: None,
+			queue,
+			credits: Some(credits),
+			credit_task: Some(credit_task),
+		})
 	}
 
 	fn poll_erased(
@@ -510,7 +624,9 @@ impl Drop for RawStream {
 			handle.abort();
 		}
 		self.credits = None;
-		self.endpoint.cancel_outbound_stream(self.request);
+		if let Some(endpoint) = &self.endpoint {
+			endpoint.cancel_outbound_stream(self.request);
+		}
 	}
 }
 
@@ -640,25 +756,22 @@ where
 	}
 
 	#[doc(hidden)]
-	pub fn into_reply(self) -> StreamReply {
+	pub fn into_reply(self) -> Result<StreamReply, Fault> {
 		// A remote stream is not a valid return value from a local handler.
 		let role = match self.role {
 			StreamRole::Local(role) => role,
 			StreamRole::Remote(_) => {
-				return StreamReply {
-					window: 0,
-					producer: Box::new(InvalidProducer),
-				};
+				return Err(Fault::internal("a remote stream cannot be returned from a local handler"));
 			}
 		};
 		let window = role.window;
-		StreamReply {
+		Ok(StreamReply {
 			window,
 			producer: Box::new(LocalProducer {
 				role,
 				_marker: std::marker::PhantomData,
 			}),
-		}
+		})
 	}
 
 	/// Waits for the next item or terminal outcome.
@@ -706,7 +819,6 @@ where
 pub(crate) enum StreamStep {
 	Item {
 		bytes: Vec<u8>,
-		grants: Vec<u64>,
 	},
 	End(Option<Fault>),
 }
@@ -752,28 +864,14 @@ where
 			match poll_fn(|cx| self.role.state.poll_next(cx)).await {
 				None => StreamStep::End(None),
 				Some(Err(error)) => StreamStep::End(Some(encode_error(error))),
-				Some(Ok(value)) => {
-					begin_deferred_grants();
-					let encoded = encode_item(&value, handles);
-					let grants = take_deferred_grants();
-					match encoded {
-						Ok(bytes) => StreamStep::Item {
-							bytes,
-							grants,
-						},
-						Err(error) => StreamStep::End(Some(encode_fault(handles, error))),
-					}
-				}
+				Some(Ok(value)) => match encode_item(&value, handles) {
+					Ok(bytes) => StreamStep::Item {
+						bytes,
+					},
+					Err(error) => StreamStep::End(Some(encode_fault(handles, error))),
+				},
 			}
 		})
-	}
-}
-
-struct InvalidProducer;
-
-impl StreamProducer for InvalidProducer {
-	fn next<'a>(&'a mut self, _handles: &'a dyn Handles) -> BoxFuture<'a, StreamStep> {
-		Box::pin(async { StreamStep::End(Some(Fault::internal("a remote stream cannot be returned"))) })
 	}
 }
 
@@ -875,4 +973,49 @@ pub(crate) fn decode_item<T: Field>(
 	let inner = root.0.get_struct(None)?;
 	let decoder = DecodeStruct::new(inner, handles);
 	T::decode(&decoder, &placement)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::{
+		Arc,
+		atomic::{AtomicBool, Ordering},
+	};
+
+	use super::RemoteQueue;
+	use crate::Fault;
+
+	#[tokio::test]
+	async fn a_consumed_clean_terminal_cannot_be_reopened() {
+		let queue = Arc::new(RemoteQueue::new());
+		queue.start(1);
+		queue.finish(None);
+		assert!(futures_util::future::poll_fn(|cx| queue.poll_next(cx)).await.is_none());
+		queue.finish(Some(Fault::disconnected("late producer stop")));
+		assert!(
+			futures_util::future::poll_fn(|cx| queue.poll_next(cx)).await.is_none(),
+			"a consumed terminal must stay final"
+		);
+		assert!(queue.push(Box::new(7u32)).is_err(), "an item cannot be queued after clean completion");
+	}
+
+	#[tokio::test]
+	async fn queued_item_handoff_runs_before_delivery() {
+		let queue = RemoteQueue::new();
+		queue.start(1);
+		let handed_off = Arc::new(AtomicBool::new(false));
+		let flag = handed_off.clone();
+		queue
+			.push_with_handoff(
+				Box::new(7u32),
+				Box::new(move || {
+					flag.store(true, Ordering::Release);
+				}),
+			)
+			.expect("queue item");
+		let item =
+			futures_util::future::poll_fn(|cx| queue.poll_next(cx)).await.expect("item").expect("value");
+		assert!(handed_off.load(Ordering::Acquire), "handoff must run before returning the item");
+		assert_eq!(*item.downcast::<u32>().expect("u32 item"), 7);
+	}
 }

@@ -1,0 +1,5 @@
+error[E0616]: field `hidden` of struct `__CotterMessagePipeline` is private
+  --> tests/ui/pipeline_private_field.rs:13:22
+   |
+13 |         let _ = view.hidden;
+   |                      ^^^^^^ private field

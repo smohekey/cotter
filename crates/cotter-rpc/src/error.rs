@@ -19,6 +19,12 @@ pub enum FaultKind {
 	Protocol,
 	ReExportUnsupported,
 	IncompatibleDaemon,
+	/// A dependent call failed because the call it was pipelined on failed.
+	Dependency,
+	/// A connection resource limit was reached.
+	ResourceLimit,
+	/// The promised answer needed by a pipelined target is no longer available.
+	PromiseUnavailable,
 }
 
 /// Why a running daemon refused this client, and what the user can do about it.
@@ -105,6 +111,46 @@ impl Fault {
 	/// A capability received from the peer cannot be sent back to it in this version.
 	pub fn re_export_unsupported(message: impl Into<String>) -> Self {
 		Self::kind(FaultKind::ReExportUnsupported, message)
+	}
+
+	/// A dependent call failed because its parent failed.
+	///
+	/// The original fault is encoded in the payload so it is not decoded with the dependent
+	/// method's application error schema.
+	pub fn dependency(fault: Fault) -> Self {
+		let message = format!("the promised parent call failed: {}", fault.message);
+		let app = to_bytes(&fault).unwrap_or_default();
+		Self {
+			kind: FaultKind::Dependency,
+			message,
+			app,
+		}
+	}
+
+	/// The original parent fault carried by a dependency failure.
+	pub fn dependency_cause(&self) -> Option<Fault> {
+		if self.kind != FaultKind::Dependency {
+			return None;
+		}
+		from_bytes::<Fault>(&self.app).ok()
+	}
+
+	/// Wraps a parent fault for propagation to a dependent call when it would otherwise be
+	/// decoded using the dependent method's error schema.
+	pub fn for_dependent(&self) -> Self {
+		if self.kind == FaultKind::Application {
+			Self::dependency(self.clone())
+		} else {
+			self.clone()
+		}
+	}
+
+	pub fn resource_limit(message: impl Into<String>) -> Self {
+		Self::kind(FaultKind::ResourceLimit, message)
+	}
+
+	pub fn promise_unavailable(message: impl Into<String>) -> Self {
+		Self::kind(FaultKind::PromiseUnavailable, message)
 	}
 
 	/// A handshake found a daemon speaking a different application protocol.

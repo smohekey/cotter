@@ -3,7 +3,10 @@
 use std::sync::Arc;
 
 use cotter_rpc::__private::cotter_codec::{
-	__private::{DecodeStruct, EncodeStruct, Field, capnp},
+	__private::{
+		DecodeStruct, EncodeStruct, Field, capnp,
+		pipeline::{NoPipeline, Pipeline, PipelineContext, PromisePath, PromisePathError, PromisedOp},
+	},
 	Codec,
 	fingerprint::Fingerprinter,
 	union_layout::{FieldPlacement, Spec},
@@ -31,6 +34,27 @@ impl Field for Fails {
 	}
 
 	fn fingerprint(_state: &mut Fingerprinter) {}
+}
+
+impl Pipeline for Fails {
+	type View = NoPipeline;
+
+	fn pipeline(_context: &PipelineContext) -> Self::View {
+		NoPipeline
+	}
+}
+
+impl PromisePath for Fails {
+	fn resolve_promise(
+		&self,
+		path: &[PromisedOp],
+	) -> Result<Option<Box<dyn std::any::Any + Send + Sync>>, PromisePathError> {
+		if path.is_empty() {
+			Ok(None)
+		} else {
+			Err(PromisePathError::InvalidPath)
+		}
+	}
 }
 
 #[rpc]

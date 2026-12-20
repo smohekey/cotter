@@ -6,13 +6,16 @@ use std::{
 	marker::PhantomData,
 	path::PathBuf,
 	process::{Child, Command, Stdio},
-	sync::{Arc, Mutex},
+	sync::{
+		Arc, Mutex,
+		atomic::{AtomicU64, Ordering},
+	},
 	time::Duration,
 };
 
 use cotter_rpc::{
-	BoxFuture, CallReply, Caller, ClientConnection, CodecError, CodecResult, Encoder, Fault,
-	FaultKind, Handles, RawStream, StreamDecoder,
+	BoxFuture, CallStatus, CallTarget, Caller, ClientConnection, CodecError, CodecResult, Encoder,
+	Fault, FaultKind, Handles, RawStream, SentCall, StreamDecoder,
 };
 use cotter_transport::Address;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -33,6 +36,7 @@ pub(crate) struct LazyLink<A: ApplicationRpc> {
 	config: ApplicationConfig,
 	state: Mutex<Option<Arc<ClientConnection>>>,
 	connect: tokio::sync::Mutex<()>,
+	next_request: Arc<AtomicU64>,
 	_marker: PhantomData<fn() -> A>,
 }
 
@@ -42,6 +46,7 @@ impl<A: ApplicationRpc> LazyLink<A> {
 			config,
 			state: Mutex::new(None),
 			connect: tokio::sync::Mutex::new(()),
+			next_request: Arc::new(AtomicU64::new(0)),
 			_marker: PhantomData,
 		}
 	}
@@ -183,7 +188,14 @@ impl<A: ApplicationRpc> LazyLink<A> {
 
 		loop {
 			match cotter_transport_local::connect(&address).await {
-				Ok(io) => match ClientConnection::connect_with(io.compat(), application, limits).await {
+				Ok(io) => match ClientConnection::connect_with_counter(
+					io.compat(),
+					application,
+					limits,
+					self.next_request.clone(),
+				)
+				.await
+				{
 					Ok(connection) => return Ok(connection),
 					Err(fault) => match classify_handshake_fault(fault) {
 						Ok(fatal) => return Err(fatal),
@@ -263,7 +275,14 @@ impl<A: ApplicationRpc> LazyLink<A> {
 		let mut last_cause: Option<HandshakeRetry> = None;
 		loop {
 			match cotter_transport_local::connect(address).await {
-				Ok(io) => match ClientConnection::connect_with(io.compat(), application, limits).await {
+				Ok(io) => match ClientConnection::connect_with_counter(
+					io.compat(),
+					application,
+					limits,
+					self.next_request.clone(),
+				)
+				.await
+				{
 					Ok(connection) => {
 						child.reap();
 						return Ok(connection);
@@ -309,40 +328,71 @@ impl<A: ApplicationRpc> LazyLink<A> {
 }
 
 impl<A: ApplicationRpc> Caller for LazyLink<A> {
+	fn allocate_request(&self) -> u64 {
+		self.next_request.fetch_add(1, Ordering::Relaxed)
+	}
+
+	fn finish_request(&self, request: u64) {
+		if let Some(connection) = self.current() {
+			connection.proxy().finish_request_at(request);
+		}
+	}
+
+	fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+		self.current().and_then(|connection| connection.proxy().runtime_handle())
+	}
+
 	fn handles(&self) -> &dyn Handles {
 		self
 	}
 
-	fn call<'a>(
-		&'a self,
-		target: u64,
+	#[allow(clippy::too_many_arguments)]
+	fn send_call(
+		self: Arc<Self>,
+		request: u64,
+		target: CallTarget,
 		interface: u64,
 		method: u16,
-		params: Encoder<'a>,
-	) -> BoxFuture<'a, Result<CallReply, Fault>> {
+		params: Encoder,
+		status: Arc<CallStatus>,
+		detached: bool,
+	) -> BoxFuture<'static, Result<SentCall, Fault>> {
 		Box::pin(async move {
-			if target != ROOT_HANDLE {
-				return Err(Fault::protocol(format!("unknown root handle {target}")));
+			if let CallTarget::Handle(handle) = &target {
+				if *handle != ROOT_HANDLE {
+					return Err(Fault::protocol(format!("unknown root handle {handle}")));
+				}
 			}
 			let connection = self.connection().await?;
-			connection.proxy().call(interface, method, params).await
+			connection
+				.proxy()
+				.send_call_at(request, target, interface, method, params, status, detached)
+				.await
 		})
 	}
 
-	fn stream<'a>(
-		&'a self,
-		target: u64,
+	#[allow(clippy::too_many_arguments)]
+	fn send_stream(
+		self: Arc<Self>,
+		request: u64,
+		target: CallTarget,
 		interface: u64,
 		method: u16,
-		params: Encoder<'a>,
+		params: Encoder,
 		decoder: StreamDecoder,
-	) -> BoxFuture<'a, Result<RawStream, Fault>> {
+		parent_status: Option<Arc<CallStatus>>,
+	) -> BoxFuture<'static, Result<RawStream, Fault>> {
 		Box::pin(async move {
-			if target != ROOT_HANDLE {
-				return Err(Fault::protocol(format!("unknown root handle {target}")));
+			if let CallTarget::Handle(handle) = &target {
+				if *handle != ROOT_HANDLE {
+					return Err(Fault::protocol(format!("unknown root handle {handle}")));
+				}
 			}
 			let connection = self.connection().await?;
-			connection.proxy().stream_raw(interface, method, params, decoder).await
+			connection
+				.proxy()
+				.send_stream_at(request, target, interface, method, params, decoder, parent_status)
+				.await
 		})
 	}
 }

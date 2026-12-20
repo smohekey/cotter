@@ -69,6 +69,8 @@
 //! assert_eq!(decoded, value);
 //! ```
 
+extern crate self as cotter_codec;
+
 pub use cotter_codec_derive::Codec;
 
 /// The error type for encoding and decoding wire values.
@@ -80,10 +82,15 @@ pub type Result<T> = core::result::Result<T, Error>;
 #[doc(hidden)]
 pub mod __private {
 	pub use crate::{
-		DecodeStruct, EncodeStruct, Field, PointerValue, VecElement, fingerprint, union_layout,
+		DecodeStruct, EncodeStruct, Field, PointerValue, VecElement, fingerprint, pipeline,
+		union_layout,
 	};
 	pub use capnp;
 }
+
+/// Internal view and path vocabulary used by generated promise-pipelining code.
+#[doc(hidden)]
+pub mod pipeline;
 
 /// Structural fingerprints for wire types and interfaces.
 ///
@@ -260,6 +267,11 @@ pub trait Handles: Send + Sync {
 	fn take_refusal(&self) -> bool {
 		false
 	}
+
+	/// Called after a message is decoded successfully and its capability imports belong to the
+	/// application, downgrading any temporary bounded cleanup.
+	#[doc(hidden)]
+	fn handoff_imports(&self) {}
 }
 
 /// A [`Handles`] for messages that cannot carry capabilities.

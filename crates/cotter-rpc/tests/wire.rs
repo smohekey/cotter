@@ -12,7 +12,7 @@ use std::{
 };
 
 use cotter_rpc::{
-	Cap, ClientConnection, Error, Fault, FaultKind, HandshakeResponse, Limits, Object,
+	Cap, CapClient, ClientConnection, Error, Fault, FaultKind, HandshakeResponse, Limits, Object,
 	accept_with_policy, rpc, serve, serve_with, serve_with_shutdown,
 };
 use tokio::{
@@ -780,8 +780,7 @@ async fn a_returned_capability_can_be_called_and_released() {
 	let (client, server, dropped) = opener_connection().await;
 
 	let capability = client.open(7).await.expect("open");
-	let proxy = capability.client().expect("a remote capability");
-	assert_eq!(proxy.read().await.expect("read"), 7);
+	assert_eq!(capability.read().await.expect("read"), 7);
 
 	drop(capability);
 	tokio::time::timeout(Duration::from_secs(1), dropped.notified())
@@ -798,17 +797,37 @@ async fn a_returned_capability_can_be_called_and_released() {
 
 #[tokio::test]
 async fn a_released_capability_is_no_longer_callable() {
-	let (client, server, _dropped) = opener_connection().await;
+	let (client, server, dropped) = opener_connection().await;
 
 	let capability = client.open(7).await.expect("open");
-	let proxy = capability.client().expect("a remote capability").clone();
+	let proxy = CapClient::proxy(&*capability).clone();
 	drop(capability);
 
-	// The Release is queued before this Call, so the handle is already gone.
-	let error = proxy.read().await.expect_err("a released capability must fail");
-	assert_eq!(error.kind, FaultKind::Protocol);
-	assert!(error.message.contains("unknown target handle"), "{error:?}");
+	// The proxy clone carries the import lease, so the capability stays usable until it drops.
+	assert_eq!(proxy.read().await.expect("leased capability"), 7);
+	drop(proxy);
+	tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+		.await
+		.expect("the released capability should drop the server object");
 
+	drop(client);
+	let result = tokio::time::timeout(Duration::from_secs(1), server)
+		.await
+		.expect("serve timed out")
+		.expect("server task");
+	assert!(result.is_ok(), "{result:?}");
+}
+
+#[tokio::test]
+async fn a_direct_call_keeps_its_imported_capability_alive_after_the_cap_drops() {
+	let (client, server, dropped) = opener_connection().await;
+	let capability = client.open(7).await.expect("open");
+	let call = capability.read();
+	drop(capability);
+	assert_eq!(call.await.expect("the lease keeps the handle alive"), 7);
+	tokio::time::timeout(Duration::from_secs(1), dropped.notified())
+		.await
+		.expect("the capability should be released once the call is queued");
 	drop(client);
 	let result = tokio::time::timeout(Duration::from_secs(1), server)
 		.await
@@ -834,16 +853,19 @@ async fn one_object_is_exported_once_and_released_per_reference() {
 	let first = client.first().await.expect("first");
 	let second = client.second().await.expect("second");
 	assert_eq!(
-		first.client().expect("remote").target(),
-		second.client().expect("remote").target(),
+		CapClient::proxy(&*first).target(),
+		CapClient::proxy(&*second).target(),
 		"the same object must reuse one handle",
 	);
 
-	let proxy = first.client().expect("remote").clone();
+	let proxy = CapClient::proxy(&*first).clone();
+	let raw = client.proxy_for(CapClient::proxy(&*first).target());
 	drop(first);
-	assert_eq!(proxy.read().await.expect("one reference remains"), 3);
+	assert_eq!(proxy.read().await.expect("the lease holds one reference"), 3);
 	drop(second);
-	let error = proxy.read().await.expect_err("the last release removes the handle");
+	assert_eq!(proxy.read().await.expect("the lease still holds its reference"), 3);
+	drop(proxy);
+	let error = raw.read().await.expect_err("both references are released");
 	assert_eq!(error.kind, FaultKind::Protocol);
 
 	drop(client);
@@ -912,6 +934,30 @@ async fn zero_limits_are_rejected() {
 		.expect_err("a byte budget below the frame limit must be rejected");
 	assert_eq!(error.kind, FaultKind::Internal);
 	assert!(error.message.contains("at least frame"), "{error:?}");
+
+	let (client_io, _server_io) = tokio::io::duplex(64);
+	let limits = Limits {
+		queued_control_bytes: 0,
+		..Limits::default()
+	};
+	let error = ClientConnection::connect_with(client_io, 0, limits)
+		.await
+		.expect_err("zero queued control bytes must be rejected");
+	assert_eq!(error.kind, FaultKind::Internal);
+	assert!(error.message.contains("queued_control_bytes"), "{error:?}");
+
+	let (client_io, _server_io) = tokio::io::duplex(64);
+	let limits = Limits {
+		frame: 1024,
+		queued_bytes: 1024,
+		queued_control_bytes: 512,
+		..Limits::default()
+	};
+	let error = ClientConnection::connect_with(client_io, 0, limits)
+		.await
+		.expect_err("a control byte budget below the frame limit must be rejected");
+	assert_eq!(error.kind, FaultKind::Internal);
+	assert!(error.message.contains("queued_control_bytes"), "{error:?}");
 }
 
 #[tokio::test]
