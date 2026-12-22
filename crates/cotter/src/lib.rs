@@ -103,9 +103,10 @@
 //!
 //! [`Application::new`] must be the first thing `main` does, before argument parsing. When another
 //! invocation starts the daemon, it re-executes the same binary with the
-//! [`DAEMON_ENV_VAR`] environment variable carrying the address; the daemon runs on its own
-//! thread and runtime, serves until its work is done, and exits the process. Later invocations
-//! find it already running. The daemon's output goes to [`daemon_log_path`], beside the socket.
+//! [`DAEMON_ENV_VAR`] environment variable carrying the address and any required Windows pipe
+//! restriction. The daemon runs on its own thread and runtime, serves until its work is done, and
+//! exits the process. Later invocations find it already running. The daemon's output goes to
+//! [`daemon_log_path`], beside the socket.
 //!
 //! The daemon marker is inherited by subprocesses the application spawns. If an application
 //! launches another cotter client from a handler, remove `COTTER_DAEMON` from that child with
@@ -151,6 +152,8 @@
 
 pub use cotter_derive::application;
 pub use cotter_transport::{Address, AddressError, Connector, Listener, PipeName, UnixSocketPath};
+#[cfg(windows)]
+pub use cotter_transport_local::PipeIdentity;
 
 mod app;
 mod block_on;

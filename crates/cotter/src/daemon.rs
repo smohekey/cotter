@@ -9,8 +9,8 @@ use std::{
 	time::Duration,
 };
 
-use cotter_rpc::{HandshakeResponse, Limits, Object, accept_with_policy, encode_error};
-use cotter_transport::Listener;
+use cotter_rpc::{HandshakeResponse, Object, accept_with_policy, encode_error};
+use cotter_transport::{Address, Listener};
 use tokio::task::JoinSet;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
@@ -27,6 +27,8 @@ const ACCEPT_RETRY_LIMIT: Duration = Duration::from_secs(1);
 const FIRST_CONNECTION_GRACE: Duration = Duration::from_secs(5);
 /// How long the retiring daemon waits for control connections to observe `Done` before closing.
 const CONTROL_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+// The slash makes the marker invalid to older Windows daemons that expect a plain pipe name.
+const RESTRICTED_PIPE_PREFIX: &str = "restricted-pipe-v1/";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConnectionKind {
@@ -34,7 +36,26 @@ enum ConnectionKind {
 	Control,
 }
 
-/// Runs the daemon in a process started with `COTTER_DAEMON=<address>`, then exits the process.
+pub(crate) fn launch_marker(address: &Address, restricted_named_pipe: bool) -> String {
+	if cfg!(windows) && restricted_named_pipe {
+		format!("{RESTRICTED_PIPE_PREFIX}{address}")
+	} else {
+		address.to_string()
+	}
+}
+
+fn parse_launch_marker(text: &str) -> Result<(Address, bool), String> {
+	let restricted_address = if cfg!(windows) {
+		text.strip_prefix(RESTRICTED_PIPE_PREFIX)
+	} else {
+		None
+	};
+	let address = cotter_transport_local::parse_address(restricted_address.unwrap_or(text))
+		.map_err(|error| format!("invalid COTTER_DAEMON address {text:?}: {error}"))?;
+	Ok((address, restricted_address.is_some()))
+}
+
+/// Runs the daemon in a process started with `COTTER_DAEMON`, then exits the process.
 pub(crate) fn exit_as_daemon<A: ApplicationRpc>(raw: OsString, config: ApplicationConfig) -> ! {
 	let result = run_daemon_process::<A>(raw, config);
 	match result {
@@ -48,15 +69,12 @@ pub(crate) fn exit_as_daemon<A: ApplicationRpc>(raw: OsString, config: Applicati
 
 fn run_daemon_process<A: ApplicationRpc>(
 	raw: OsString,
-	config: ApplicationConfig,
+	mut config: ApplicationConfig,
 ) -> Result<(), String> {
 	let text =
 		raw.into_string().map_err(|_| "the COTTER_DAEMON address is not valid UTF-8".to_owned())?;
-	let address = cotter_transport_local::parse_address(&text)
-		.map_err(|error| format!("invalid COTTER_DAEMON address {text:?}: {error}"))?;
-	let limits = config.limits;
-	let shutdown_drain = config.shutdown_drain;
-	let shutdown_abort_grace = config.shutdown_abort_grace;
+	let (address, require_restricted_pipe) = parse_launch_marker(&text)?;
+	config.restricted_named_pipe |= require_restricted_pipe;
 
 	// The daemon gets its own thread and runtime so `Application::new()` also works when the
 	// application's `main` is inside `#[tokio::main]`.
@@ -67,7 +85,7 @@ fn run_daemon_process<A: ApplicationRpc>(
 				.enable_all()
 				.build()
 				.map_err(|error| format!("could not build the daemon runtime: {error}"))?;
-			runtime.block_on(serve_daemon::<A>(address, limits, shutdown_drain, shutdown_abort_grace))
+			runtime.block_on(serve_daemon::<A>(address, config))
 		})
 		.map_err(|error| format!("could not start the daemon thread: {error}"))?;
 	match thread.join() {
@@ -77,18 +95,23 @@ fn run_daemon_process<A: ApplicationRpc>(
 }
 
 async fn serve_daemon<A: ApplicationRpc>(
-	address: cotter_transport::Address,
-	limits: Limits,
-	shutdown_drain: Option<Duration>,
-	shutdown_abort_grace: Option<Duration>,
+	address: Address,
+	config: ApplicationConfig,
 ) -> Result<(), String> {
+	let ApplicationConfig {
+		limits,
+		shutdown_drain,
+		shutdown_abort_grace,
+		restricted_named_pipe,
+		..
+	} = config;
 	let shutdown = Arc::new(ShutdownState::new());
 	let tracker = Tracker::new();
 	let start_ctx = StartContext::new(address.clone(), shutdown.clone(), tracker.clone());
 
 	// Claim the endpoint before starting the application, so a process that loses the
 	// single-instance race exits without running application startup side effects.
-	let mut listener = cotter_transport_local::bind(&address)
+	let mut listener = cotter_transport_local::bind_with_policy(&address, restricted_named_pipe)
 		.map_err(|error| format!("cannot bind {address}: {error}"))?;
 	listener.prepare().map_err(|error| format!("cannot prepare {address}: {error}"))?;
 
@@ -318,4 +341,30 @@ fn spawn_signal_watcher(shutdown: Arc<ShutdownState>) {
 		let _ = tokio::signal::ctrl_c().await;
 		shutdown.request_shutdown();
 	});
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+	use cotter_transport::Address;
+
+	use super::{launch_marker, parse_launch_marker};
+
+	#[test]
+	fn windows_launch_markers_preserve_the_address_and_restriction() {
+		let address = Address::named_pipe("cotter-launch-test").expect("valid pipe name");
+		let plain = launch_marker(&address, false);
+		assert_eq!(plain, address.to_string());
+		assert_eq!(parse_launch_marker(&plain), Ok((address.clone(), false)));
+
+		let restricted = launch_marker(&address, true);
+		assert!(cotter_transport_local::parse_address(&restricted).is_err());
+		assert_eq!(parse_launch_marker(&restricted), Ok((address, true)));
+	}
+
+	#[test]
+	fn invalid_restricted_launch_markers_are_rejected() {
+		for marker in ["restricted-pipe-v1/", "restricted-pipe-v2/cotter-launch-test"] {
+			assert!(parse_launch_marker(marker).is_err(), "{marker}");
+		}
+	}
 }

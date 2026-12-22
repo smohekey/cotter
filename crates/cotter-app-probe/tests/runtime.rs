@@ -89,6 +89,60 @@ fn wait_for_exit(address: &Address, timeout: Duration) -> bool {
 	}
 }
 
+#[cfg(windows)]
+#[test]
+fn restricted_explicit_address_autostarts_a_default_daemon() {
+	let address = address("restricted-autostart");
+	let app = Application::<ProbeApp>::with_config(config(&address).restrict_named_pipe());
+
+	assert_eq!(block_on(app.bump()).expect("dial the restricted daemon"), 1);
+	block_on(app.shutdown_daemon()).expect("shut down through the restricted pipe");
+	assert!(wait_for_exit(&address, Duration::from_secs(5)));
+}
+
+#[cfg(windows)]
+#[test]
+fn restricted_inferred_address_supports_autostart_and_shutdown() {
+	use cotter_app_probe::inferred_pipe::{APP_NAME_ENV, InferredProbeApp};
+
+	let Address::NamedPipe(base) = InferredProbeApp::default_address().expect("inferred address")
+	else {
+		panic!("the inferred Windows address must be a named pipe");
+	};
+	let identity = cotter::PipeIdentity::current().expect("current pipe identity");
+	let scoped = Address::named_pipe(format!(
+		"{}-cotter-restricted-{}-{}",
+		base.as_str(),
+		identity.sid(),
+		identity.session(),
+	))
+	.expect("scoped pipe name");
+	let started = std::process::Command::new(env!("CARGO_BIN_EXE_app"))
+		.env_remove(cotter::DAEMON_ENV_VAR)
+		.env(APP_NAME_ENV, base.as_str())
+		.args(["keep-alive", "20000"])
+		.output()
+		.expect("run the restricted probe");
+	assert!(started.status.success(), "{started:?}");
+
+	let dial_only = ApplicationConfig::new().spawn_policy(SpawnPolicy::Never);
+	let unrestricted = Application::<InferredProbeApp>::with_config(dial_only.clone());
+	let fault = block_on(unrestricted.value()).expect_err("the unrestricted default has no daemon");
+	assert!(
+		matches!(fault, AppError::Protocol(fault) if fault.message.contains("no daemon is listening"))
+	);
+
+	let restricted = dial_only.restrict_named_pipe();
+	let explicit =
+		Application::<InferredProbeApp>::with_config(restricted.clone().address(scoped.clone()));
+	assert_eq!(block_on(explicit.bump()).expect("dial the explicitly configured pipe"), 1);
+	drop(explicit);
+	let inferred = Application::<InferredProbeApp>::with_config(restricted);
+	assert_eq!(block_on(inferred.value()).expect("dial the inferred pipe"), 1);
+	block_on(inferred.shutdown_daemon()).expect("shut down through the inferred pipe");
+	assert!(wait_for_exit(&scoped, Duration::from_secs(5)));
+}
+
 #[test]
 fn block_on_reuses_one_link_across_calls() {
 	let address = address("reuse");

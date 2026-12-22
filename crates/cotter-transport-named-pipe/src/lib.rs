@@ -17,14 +17,15 @@
 //! Pipes are created with the default Windows security descriptor: it grants full control to the
 //! owner, administrators and LocalSystem, and lets other local users open the pipe **read-only**.
 //! That is not the guarantee the Unix transport gives — its socket is `0600` inside a `0700`
-//! directory — so on a multi-user machine another account can connect and read what the server
-//! sends on that connection. Closing it needs a security descriptor on `CreateNamedPipe`, which
-//! tokio does not expose.
+//! directory. The restricted listener sets an account-specific security descriptor instead.
 //!
 //! Remote clients are refused: `PIPE_REJECT_REMOTE_CLIENTS` is on, which is also tokio's default.
 #![cfg(windows)]
 
 use std::io;
+
+mod identity;
+pub use identity::PipeIdentity;
 
 use cotter_transport::{Address, Connector, Listener, PipeName};
 
@@ -57,8 +58,10 @@ use tokio_util::compat::{Compat, TokioAsyncReadCompatExt};
 /// A bound named pipe.
 pub struct PipeListener {
 	name: String,
-	/// Whether this listener has already created an instance, which is what claimed the name.
-	claimed: bool,
+	owner: Option<PipeIdentity>,
+	options: ServerOptions,
+	/// Unrestricted listeners can hand off a connection even if successor creation fails.
+	unrestricted_claimed: bool,
 	pending: Option<NamedPipeServer>,
 }
 
@@ -78,22 +81,20 @@ impl Listener for PipeListener {
 	async fn accept(&mut self) -> io::Result<Self::Connection> {
 		let mut retries = 0;
 		loop {
-			if self.pending.is_none() {
-				self.pending = Some(self.create_instance()?);
-			}
+			self.prepare()?;
 
-			let outcome = match self.pending.as_ref() {
-				Some(waiting) => waiting.connect().await,
-				None => return Err(io::Error::other("this listener has already failed")),
-			};
+			let outcome = self.pending.as_ref().expect("prepared above").connect().await;
 			match outcome {
 				Ok(()) => {}
-				// Only the documented race is retried: the instance is unusable, so drop it and
-				// prepare a fresh one. A yield keeps an immediately-failing instance from starving
-				// the reactor, and the bound hands a client storm to the server's backoff.
+				// Replace the stale instance after the documented early-disconnect race. Keep a
+				// restricted instance alive during the create so its DACL still applies to the name.
 				Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA) && retries < CONNECT_RETRIES => {
 					retries += 1;
-					self.pending = None;
+					self.pending = if self.owner.is_some() {
+						Some(self.create_instance()?)
+					} else {
+						None
+					};
 					tokio::task::yield_now().await;
 					continue;
 				}
@@ -102,12 +103,15 @@ impl Listener for PipeListener {
 				Err(error) => return Err(error),
 			}
 
-			let connected = self.pending.take().expect("connected above");
-			// Prepare the successor before the client is handed over, so the next client waits for
-			// a free instance instead of being told the pipe does not exist. Creating it is
-			// best-effort: a failure here must not cost the client that has already connected.
-			// The next accept retries, and reports the real error if it persists.
-			self.pending = self.create_instance().ok();
+			// Keep the connected restricted instance during backoff if creating its successor fails.
+			// This keeps the DACL in force even if the client closes during backoff.
+			let successor = self.create_instance();
+			let successor = if self.owner.is_some() {
+				Some(successor?)
+			} else {
+				successor.ok()
+			};
+			let connected = std::mem::replace(&mut self.pending, successor).expect("connected above");
 			return Ok(connected.compat());
 		}
 	}
@@ -115,21 +119,28 @@ impl Listener for PipeListener {
 
 impl PipeListener {
 	fn create_instance(&mut self) -> io::Result<NamedPipeServer> {
-		let mut options = ServerOptions::new();
-		if !self.claimed {
-			options.first_pipe_instance(true);
-		}
+		let first = if self.owner.is_some() {
+			self.pending.is_none()
+		} else {
+			!self.unrestricted_claimed
+		};
+		self.options.first_pipe_instance(first);
 
-		match options.create(&self.name) {
+		let result = match &self.owner {
+			Some(owner) => owner.create_pipe(&self.options, &self.name),
+			None => self.options.create(&self.name),
+		};
+		match result {
 			Ok(server) => {
-				self.claimed = true;
+				if self.owner.is_none() {
+					self.unrestricted_claimed = true;
+				}
 				Ok(server)
 			}
 			// A name already claimed by another server: report it the way the Unix lock does. Any
 			// other failure keeps its own error rather than being blamed on a second server.
 			Err(error)
-				if !self.claimed
-					&& matches!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY)) =>
+				if first && matches!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY)) =>
 			{
 				Err(io::Error::new(
 					io::ErrorKind::WouldBlock,
@@ -148,20 +159,34 @@ impl Connector for NamedPipes {
 	type Connection = Compat<NamedPipeClient>;
 
 	async fn connect(address: &Address) -> io::Result<Self::Connection> {
-		let name = match address {
-			Address::NamedPipe(name) => name.to_string(),
-			Address::UnixSocket(_) => return Err(wrong_address()),
-		};
+		connect_pipe(address, None).await
+	}
+}
 
-		let deadline = tokio::time::Instant::now() + CONNECT_RETRY_WINDOW;
-		loop {
-			match ClientOptions::new().open(&name) {
-				Ok(client) => return Ok(client.compat()),
-				Err(error) if is_waitable(&error) && tokio::time::Instant::now() < deadline => {
-					tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+async fn connect_pipe(
+	address: &Address,
+	expected: Option<&PipeIdentity>,
+) -> io::Result<Compat<NamedPipeClient>> {
+	let name = match address {
+		Address::NamedPipe(name) => name.to_string(),
+		Address::UnixSocket(_) => return Err(wrong_address()),
+	};
+
+	let deadline = tokio::time::Instant::now() + CONNECT_RETRY_WINDOW;
+	loop {
+		match ClientOptions::new().open(&name) {
+			Ok(client) => {
+				if let Some(expected) = expected {
+					expected
+						.verify(&client)
+						.map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
 				}
-				Err(error) => return Err(error),
+				return Ok(client.compat());
 			}
+			Err(error) if is_waitable(&error) && tokio::time::Instant::now() < deadline => {
+				tokio::time::sleep(CONNECT_RETRY_DELAY).await;
+			}
+			Err(error) => return Err(error),
 		}
 	}
 }
@@ -176,6 +201,18 @@ pub async fn connect(
 	<NamedPipes as Connector>::connect(address).await
 }
 
+/// Dials a pipe, optionally verifying its owner, session, and account-only DACL before returning its stream.
+pub async fn connect_with_policy(
+	address: &Address,
+	restricted: bool,
+) -> io::Result<impl futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + use<>> {
+	let expected = restricted
+		.then(PipeIdentity::current)
+		.transpose()
+		.map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
+	connect_pipe(address, expected.as_ref()).await
+}
+
 /// Binds a pipe name. The name is claimed on the first `accept`, not here, because creating a pipe
 /// instance needs a reactor.
 pub fn bind(address: &Address) -> io::Result<PipeListener> {
@@ -186,9 +223,18 @@ pub fn bind(address: &Address) -> io::Result<PipeListener> {
 
 	Ok(PipeListener {
 		name,
-		claimed: false,
+		owner: None,
+		options: ServerOptions::new(),
+		unrestricted_claimed: false,
 		pending: None,
 	})
+}
+
+/// Binds a pipe with the current account as its owner and sole DACL entry.
+pub fn bind_restricted(address: &Address) -> io::Result<PipeListener> {
+	let mut listener = bind(address)?;
+	listener.owner = Some(PipeIdentity::current()?);
+	Ok(listener)
 }
 
 /// The address an application should use when the caller has no opinion.
@@ -196,6 +242,14 @@ pub fn default_address(app: &str) -> io::Result<Address> {
 	PipeName::new(app)
 		.map(Address::from)
 		.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
+}
+
+/// Scopes an inferred pipe address to the current account and Windows session.
+pub fn scope_default_address(address: Address) -> io::Result<Address> {
+	let Address::NamedPipe(name) = address else {
+		return Err(wrong_address());
+	};
+	PipeIdentity::current()?.scope_name(&name).map(Address::from)
 }
 
 /// Whether a failed dial is worth retrying: the server is between instances, or has not made one
@@ -213,9 +267,18 @@ fn wrong_address() -> io::Error {
 
 #[cfg(test)]
 mod tests {
-	use cotter_transport::{Address, Listener};
+	use std::{io, os::windows::io::AsRawHandle as _, time::Duration};
 
-	use super::{bind, connect};
+	use cotter_transport::{Address, Listener};
+	use tokio::{
+		io::{AsyncReadExt as _, AsyncWriteExt as _},
+		time::timeout,
+	};
+	use tokio_util::compat::FuturesAsyncReadCompatExt as _;
+
+	use super::{ERROR_NO_DATA, bind, bind_restricted, connect, connect_with_policy};
+
+	const ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
 
 	fn address(name: &str) -> Address {
 		Address::named_pipe(format!("cotter-test-{}-{}", std::process::id(), name)).expect("valid")
@@ -245,6 +308,69 @@ mod tests {
 		let mut second = bind(&address).expect("bind");
 		let error = second.prepare().expect_err("the name is taken");
 		assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+	}
+
+	#[tokio::test]
+	async fn restricted_accept_keeps_the_claim_when_successor_creation_fails() {
+		let address = address("restricted-successor");
+		let mut listener = bind_restricted(&address).expect("bind");
+		listener.options.max_instances(2);
+		listener.prepare().expect("prepare");
+		let initial = listener.pending.as_ref().unwrap().as_raw_handle();
+
+		let mut client = connect_with_policy(&address, true).await.expect("connect").compat();
+		let second_instance = listener.create_instance().expect("fill the last instance slot");
+		let first_accept = timeout(ACCEPT_TIMEOUT, listener.accept()).await.expect("accept returns");
+		assert!(first_accept.is_err(), "the instance limit must prevent handoff");
+		assert_eq!(listener.pending.as_ref().unwrap().as_raw_handle(), initial);
+
+		drop(second_instance);
+		let mut contender = bind_restricted(&address).expect("bind contender");
+		contender.options.max_instances(2);
+		assert_eq!(contender.prepare().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+		let mut accepted = timeout(ACCEPT_TIMEOUT, listener.accept())
+			.await
+			.expect("accept returns")
+			.expect("handoff after an instance becomes available")
+			.into_inner();
+		assert_eq!(accepted.as_raw_handle(), initial);
+		client.write_all(b"x").await.expect("write to the original connection");
+		let mut byte = [0];
+		timeout(ACCEPT_TIMEOUT, accepted.read_exact(&mut byte)).await.expect("read returns").unwrap();
+		assert_eq!(&byte, b"x");
+	}
+
+	#[tokio::test]
+	async fn restricted_accept_recovers_after_a_client_disconnects_early() {
+		let address = address("restricted-early-close");
+		let mut listener = bind_restricted(&address).expect("bind");
+		listener.prepare().expect("prepare");
+		drop(connect_with_policy(&address, true).await.expect("first client connects"));
+
+		let next_client = async {
+			let mut client =
+				connect_with_policy(&address, true).await.expect("second client connects").compat();
+			client.write_all(b"x").await.expect("write to the listener");
+			client
+		};
+		let receive = async {
+			loop {
+				let mut accepted = listener.accept().await.expect("accept").into_inner();
+				let mut byte = [0];
+				// Tokio may hand over the first instance with EOF instead of exposing ERROR_NO_DATA.
+				match accepted.read(&mut byte).await {
+					Ok(1) => return byte,
+					Ok(0) => {}
+					Err(error) if error.raw_os_error() == Some(ERROR_NO_DATA) => {}
+					result => panic!("unexpected read result: {result:?}"),
+				}
+			}
+		};
+		let (_client, byte) = timeout(ACCEPT_TIMEOUT, async { tokio::join!(next_client, receive) })
+			.await
+			.expect("the listener serves the next client");
+		assert_eq!(&byte, b"x");
 	}
 
 	#[tokio::test]

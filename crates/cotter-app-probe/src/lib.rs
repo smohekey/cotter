@@ -134,3 +134,72 @@ impl ApplicationLifecycle for ProbeApp {
 		panic_if_requested("disconnected");
 	}
 }
+
+#[cfg(windows)]
+pub mod inferred_pipe {
+	use std::{
+		io,
+		sync::{Arc, OnceLock},
+	};
+
+	use cotter::{
+		Address, ApplicationLifecycle, ApplicationRpc, ConnectionContext, StartContext, local,
+		rpc::{Object, Proxy},
+	};
+
+	use super::{AppError, ProbeApp};
+
+	pub const APP_NAME_ENV: &str = "COTTER_PROBE_INFERRED_APP_NAME";
+	static BASE_NAME: OnceLock<String> = OnceLock::new();
+
+	/// Runs the same probe with a default name unique to the test process.
+	pub struct InferredProbeApp(Arc<ProbeApp>);
+
+	impl InferredProbeApp {
+		/// Shares the test process's base name with its probe subprocess and daemon.
+		pub fn set_base_name(name: String) {
+			BASE_NAME.set(name).expect("set the base name before resolving the pipe address");
+		}
+	}
+
+	impl ApplicationLifecycle for InferredProbeApp {
+		type Error = AppError;
+
+		async fn start(ctx: &StartContext) -> Result<Self, Self::Error> {
+			Ok(Self(Arc::new(ProbeApp::start(ctx).await?)))
+		}
+
+		async fn shutdown(&self) {
+			ApplicationLifecycle::shutdown(self.0.as_ref()).await;
+		}
+
+		async fn connected(&self, ctx: &ConnectionContext) {
+			self.0.connected(ctx).await;
+		}
+
+		async fn disconnected(&self, ctx: &ConnectionContext) {
+			self.0.disconnected(ctx).await;
+		}
+	}
+
+	impl ApplicationRpc for InferredProbeApp {
+		type Client = <ProbeApp as ApplicationRpc>::Client;
+
+		fn fingerprint() -> u64 {
+			ProbeApp::fingerprint()
+		}
+
+		fn new_client(proxy: Proxy) -> Self::Client {
+			ProbeApp::new_client(proxy)
+		}
+
+		fn root_object(app: Arc<Self>) -> Arc<Object> {
+			ProbeApp::root_object(app.0.clone())
+		}
+
+		fn default_address() -> io::Result<Address> {
+			let name = BASE_NAME.get_or_init(|| format!("cotter-probe-inferred-{}", std::process::id()));
+			local::default_address(name)
+		}
+	}
+}
