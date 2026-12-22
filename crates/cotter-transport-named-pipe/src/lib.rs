@@ -28,7 +28,7 @@ use std::{
 };
 
 mod identity;
-use identity::PipeIdentity;
+pub use identity::PipeIdentity;
 
 use cotter_transport::{Address, Connector, Listener, PipeName};
 
@@ -300,8 +300,14 @@ pub fn default_address(app: &str) -> io::Result<Address> {
 
 /// Derives an endpoint for the current account and desktop session.
 pub fn application_address(app: &str) -> io::Result<Address> {
-	let name =
-		PipeName::new(app).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+	scope_default_address(default_address(app)?)
+}
+
+/// Scopes a bare pipe name to the current account and desktop session.
+pub fn scope_default_address(address: Address) -> io::Result<Address> {
+	let Address::NamedPipe(name) = address else {
+		return Err(wrong_address());
+	};
 	PipeIdentity::current()?.scope_name(&name).map(Address::from)
 }
 

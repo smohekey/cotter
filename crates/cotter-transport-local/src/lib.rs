@@ -11,6 +11,8 @@ use std::io;
 use cotter_transport::Address;
 
 #[cfg(windows)]
+pub use cotter_transport_named_pipe::{PipeIdentity, connect_with_policy};
+#[cfg(windows)]
 pub use cotter_transport_named_pipe::{PipeListener as Listener, bind, connect};
 #[cfg(unix)]
 #[doc(hidden)]
@@ -31,6 +33,24 @@ pub fn bind_application(address: &Address) -> io::Result<Listener> {
 	{
 		cotter_transport_named_pipe::bind_restricted(address)
 	}
+}
+
+/// Binds the local transport with the requested Windows pipe policy.
+pub fn bind_with_policy(address: &Address, _restricted: bool) -> io::Result<Listener> {
+	#[cfg(windows)]
+	if _restricted {
+		return bind_application(address);
+	}
+	bind(address)
+}
+
+/// Dials a Unix socket. The named-pipe policy only applies on Windows.
+#[cfg(unix)]
+pub async fn connect_with_policy(
+	address: &Address,
+	_restricted: bool,
+) -> io::Result<impl futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + use<>> {
+	connect(address).await
 }
 
 /// Claims an application endpoint before its worker runtime starts.
@@ -78,6 +98,15 @@ pub fn application_address(app: &str, _home_directory: Option<&str>) -> io::Resu
 	{
 		cotter_transport_named_pipe::application_address(app)
 	}
+}
+
+/// When requested on Windows, scopes a bare pipe name to the current account and session.
+pub fn scope_default_address(address: Address, _restricted: bool) -> io::Result<Address> {
+	#[cfg(windows)]
+	if _restricted {
+		return cotter_transport_named_pipe::scope_default_address(address);
+	}
+	Ok(address)
 }
 
 /// Parses an address as written in configuration, such as the daemon entry environment variable.

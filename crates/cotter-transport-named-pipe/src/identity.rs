@@ -38,14 +38,14 @@ use windows_sys::{
 
 /// The current process's Windows account and desktop session.
 #[derive(Debug)]
-pub(super) struct PipeIdentity {
+pub struct PipeIdentity {
 	sid: String,
 	session: u32,
 }
 
 impl PipeIdentity {
 	/// Reads the current process token.
-	pub(super) fn current() -> io::Result<Self> {
+	pub fn current() -> io::Result<Self> {
 		let token = current_token()?;
 		let sid = account_sid(&token)?;
 		let mut session = 0_u32;
@@ -69,10 +69,20 @@ impl PipeIdentity {
 		})
 	}
 
+	/// The Windows account SID from the process token.
+	pub fn sid(&self) -> &str {
+		&self.sid
+	}
+
+	/// The Windows desktop session ID from the process token.
+	pub fn session(&self) -> u32 {
+		self.session
+	}
+
 	pub(super) fn scope_name(&self, name: &PipeName) -> io::Result<PipeName> {
 		let app = canonical_app_name(name)?;
-		let scope = format!("{}-{}", self.session, self.sid);
-		let scoped = match PipeName::new(format!("{app}-session-{scope}")) {
+		let scope = format!("{}-{}", self.sid, self.session);
+		let scoped = match PipeName::new(format!("{app}-cotter-restricted-{scope}")) {
 			Err(AddressError::TooLong {
 				..
 			}) => {
@@ -359,10 +369,10 @@ mod tests {
 	#[test]
 	fn application_endpoint_includes_the_current_account_and_session() -> io::Result<()> {
 		let identity = PipeIdentity::current()?;
-		assert!(identity.sid.starts_with("S-1-"));
+		assert!(identity.sid().starts_with("S-1-"));
 		assert_eq!(
 			crate::application_address("example")?.to_string(),
-			format!(r"\\.\pipe\example-session-{}-{}", identity.session, identity.sid)
+			format!(r"\\.\pipe\example-cotter-restricted-{}-{}", identity.sid(), identity.session())
 		);
 		Ok(())
 	}
@@ -375,7 +385,7 @@ mod tests {
 			session: 42,
 		};
 		let scoped = identity.scope_name(&app).unwrap();
-		assert_eq!(scoped.as_str(), "example-session-42-S-1-5-21-1000");
+		assert_eq!(scoped.as_str(), "example-cotter-restricted-S-1-5-21-1000-42");
 		assert_eq!(identity.scope_name(&app).unwrap(), scoped);
 
 		identity.session = 43;
@@ -396,7 +406,7 @@ mod tests {
 		let scoped = identity.scope_name(&app).unwrap();
 		assert_eq!(
 			scoped.as_str(),
-			format!("cotter-rh-d1c97f05a04d45d67be0d82b39f93d8e-{}-{}", identity.session, identity.sid),
+			format!("cotter-rh-d1c97f05a04d45d67be0d82b39f93d8e-{}-{}", identity.sid, identity.session),
 		);
 		let uppercase = PipeName::new("A".repeat(max_app_bytes)).unwrap();
 		let other = PipeName::new(format!("{}b", "a".repeat(max_app_bytes - 1))).unwrap();
@@ -428,7 +438,7 @@ mod tests {
 			sid: "S-1-5-21-1000".to_owned(),
 			session: 42,
 		};
-		let suffix = "-session-42-S-1-5-21-1000";
+		let suffix = "-cotter-restricted-S-1-5-21-1000-42";
 		let max_app_bytes = 256 - r"\\.\pipe\".len() - suffix.len();
 		let prefix = "a".repeat(max_app_bytes - 'ɐ'.len_utf8());
 		let lower = PipeName::new(format!("{prefix}ɐ")).unwrap();

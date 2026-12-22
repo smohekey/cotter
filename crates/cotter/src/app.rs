@@ -442,6 +442,12 @@ impl ApplicationConfig {
 		self
 	}
 
+	/// Uses the account-only Windows pipe policy, which is now the default for all applications.
+	#[cfg(windows)]
+	pub fn restrict_named_pipe(self) -> Self {
+		self
+	}
+
 	/// Whether a missing daemon may be started.
 	pub fn spawn_policy(mut self, spawn: SpawnPolicy) -> Self {
 		self.spawn = spawn;

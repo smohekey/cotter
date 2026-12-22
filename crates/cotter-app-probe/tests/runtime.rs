@@ -356,6 +356,16 @@ fn check_relative_daemon_socket(launch_name: &str, socket: &str) {
 }
 
 #[cfg(windows)]
+fn restricted_explicit_address_autostarts_a_default_daemon() {
+	let address = address("restricted-autostart");
+	let app = probe_client(config(&address).restrict_named_pipe());
+
+	assert_eq!(block_on(app.bump()).expect("dial the restricted daemon"), 1);
+	block_on(app.shutdown_daemon()).expect("shut down through the restricted pipe");
+	assert!(wait_for_exit(&address, Duration::from_secs(5)));
+}
+
+#[cfg(windows)]
 fn restricted_inferred_address_supports_autostart_and_shutdown() {
 	use std::sync::OnceLock;
 
@@ -386,7 +396,10 @@ fn restricted_inferred_address_supports_autostart_and_shutdown() {
 		}
 	}
 
-	let scoped = local::default_address(InferredProbe::name()).expect("scoped pipe name");
+	let unscoped = Address::named_pipe(InferredProbe::name()).expect("unscoped pipe name");
+	let scoped = cotter_transport_local::scope_default_address(unscoped.clone(), true)
+		.expect("scoped pipe name");
+	assert_eq!(local::default_address(InferredProbe::name()).expect("inferred address"), scoped);
 	let inferred = configured_client::<InferredProbe>(
 		ApplicationConfig::new().start_timeout(Duration::from_millis(950)),
 	);
@@ -396,7 +409,6 @@ fn restricted_inferred_address_supports_autostart_and_shutdown() {
 	assert_eq!(block_on(explicit.bump()).expect("dial the explicitly configured pipe"), 2);
 	drop(explicit);
 
-	let unscoped = Address::named_pipe(InferredProbe::name()).expect("unscoped pipe name");
 	assert_eq!(
 		block_on(local::connect(&unscoped)).err().expect("the unscoped name is unused").kind(),
 		std::io::ErrorKind::NotFound,
@@ -2716,6 +2728,8 @@ fn main() -> std::process::ExitCode {
 		case!(unix_autostart_restores_daemon_stdin, "check-stdin"),
 		#[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
 		case!(a_client_launches_and_logs_in_each_relative_socket_directory),
+		#[cfg(windows)]
+		case!(restricted_explicit_address_autostarts_a_default_daemon),
 		#[cfg(windows)]
 		case!(restricted_inferred_address_supports_autostart_and_shutdown),
 		case!(the_foreground_client_exits_with_a_pending_stdin_read),
