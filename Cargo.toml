@@ -37,7 +37,7 @@ capnp = "0.28"
 # crates never do.
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util = { version = "0.7", features = ["compat"] }
-convert_case = "0.10"
+convert_case = "0.12"
 clap = { version = "4", features = ["derive"] }
 proptest = "1"
 
@@ -55,4 +55,4 @@ thiserror = "2"
 proc-macro2 = "1"
 proc-macro-crate = "3"
 quote = "1"
-syn = { version = "2", features = ["full"] }
+syn = { version = "3", features = ["full"] }
