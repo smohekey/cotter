@@ -1,7 +1,9 @@
 use std::time::Duration;
 
-use cotter::{Application, ApplicationConfig};
-use cotter_app_probe::{AppError, ProbeApp};
+use cotter::{Application, ApplicationConfig, ApplicationRpc};
+#[cfg(windows)]
+use cotter_app_probe::inferred_pipe::{APP_NAME_ENV, InferredProbeApp};
+use cotter_app_probe::{AppError, AppRootClient, ProbeApp};
 
 fn drain_from_env(config: ApplicationConfig) -> ApplicationConfig {
 	match std::env::var("COTTER_PROBE_SHUTDOWN_DRAIN_MS") {
@@ -26,10 +28,24 @@ fn abort_grace_from_env(config: ApplicationConfig) -> ApplicationConfig {
 }
 
 fn main() {
-	// The ordering rule: create the application before parsing arguments, because the daemon
-	// child runs the server here and never returns.
 	let config = abort_grace_from_env(drain_from_env(ApplicationConfig::new()));
-	let app = Application::<ProbeApp>::with_config(config);
+	#[cfg(windows)]
+	if let Some(name) = std::env::var_os(APP_NAME_ENV) {
+		InferredProbeApp::set_base_name(name.into_string().expect("probe name must be Unicode"));
+		// Exercise propagation from the launcher to a daemon using the default pipe policy.
+		let config = if std::env::var_os(cotter::DAEMON_ENV_VAR).is_none() {
+			config.restrict_named_pipe()
+		} else {
+			config
+		};
+		return run::<InferredProbeApp>(config);
+	}
+	run::<ProbeApp>(config);
+}
+
+fn run<A: ApplicationRpc<Client = AppRootClient>>(config: ApplicationConfig) {
+	// The daemon child serves here and never reaches argument parsing.
+	let app = Application::<A>::with_config(config);
 	let args: Vec<String> = std::env::args().skip(1).collect();
 
 	let result = match args.first().map(String::as_str) {

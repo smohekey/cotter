@@ -13,7 +13,8 @@ use crate::{
 	task::Tracker,
 };
 
-/// The environment variable that marks a re-executed daemon child and carries its address.
+/// The environment variable that marks a daemon child and carries its address and any required
+/// Windows pipe restriction.
 ///
 /// It is an environment variable rather than an argument so application argument parsers never
 /// see it. The marker is inherited by subprocesses the daemon spawns; an application that starts
@@ -225,6 +226,7 @@ pub struct ApplicationConfig {
 	pub(crate) limits: Limits,
 	pub(crate) shutdown_drain: Option<Duration>,
 	pub(crate) shutdown_abort_grace: Option<Duration>,
+	pub(crate) restricted_named_pipe: bool,
 }
 
 impl Default for ApplicationConfig {
@@ -237,6 +239,7 @@ impl Default for ApplicationConfig {
 			limits: Limits::default(),
 			shutdown_drain: Some(Duration::from_secs(2)),
 			shutdown_abort_grace: Some(Duration::from_secs(1)),
+			restricted_named_pipe: false,
 		}
 	}
 }
@@ -250,6 +253,19 @@ impl ApplicationConfig {
 	/// Uses `address` instead of the application's default address.
 	pub fn address(mut self, address: Address) -> Self {
 		self.address = Some(address);
+		self
+	}
+
+	/// Restricts a Windows pipe to the daemon's account. Before sending RPC traffic, the client
+	/// verifies the pipe owner and server session and requires a DACL with a single allow entry for
+	/// the current account. An inferred pipe address is scoped to the current account and session.
+	/// Autostart passes the restriction to the daemon executable, which must support restricted
+	/// autostart. Set this option in independently launched daemons. If an unrestricted daemon
+	/// already serves an explicit address, restart it with the restriction enabled before using
+	/// that address with a restricted client.
+	#[cfg(windows)]
+	pub fn restrict_named_pipe(mut self) -> Self {
+		self.restricted_named_pipe = true;
 		self
 	}
 
@@ -340,8 +356,8 @@ impl<A: ApplicationRpc> Application<A> {
 	/// Like [`new`](Self::new), a process carrying `COTTER_DAEMON` serves and exits instead of
 	/// returning a client handle.
 	pub fn with_config(config: ApplicationConfig) -> Self {
-		if let Some(address) = std::env::var_os(DAEMON_ENV_VAR) {
-			crate::daemon::exit_as_daemon::<A>(address, config);
+		if let Some(marker) = std::env::var_os(DAEMON_ENV_VAR) {
+			crate::daemon::exit_as_daemon::<A>(marker, config);
 		}
 		let link = Arc::new(LazyLink::<A>::new(config));
 		let proxy = Proxy::new(link.clone(), link::ROOT_HANDLE);
