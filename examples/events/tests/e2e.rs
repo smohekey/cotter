@@ -8,6 +8,10 @@ use std::{
 use cotter::{block_on, local};
 use cotter_example_events::ADDRESS_ENV;
 
+#[path = "../../../tests/support/local_endpoint.rs"]
+mod local_endpoint;
+use local_endpoint::TestEndpoint;
+
 fn wait_for_exit(address: &cotter::Address, timeout: Duration) -> bool {
 	let deadline = Instant::now() + timeout;
 	loop {
@@ -21,11 +25,8 @@ fn wait_for_exit(address: &cotter::Address, timeout: Duration) -> bool {
 	}
 }
 
-fn address(name: &str) -> cotter::Address {
-	let app = format!("cotter-example-events-{}-{name}", std::process::id());
-	let address = local::default_address(&app).expect("valid address");
-	let _ = std::fs::remove_file(cotter::daemon_log_path(&address));
-	address
+fn address(name: &str) -> TestEndpoint {
+	TestEndpoint::new("cotter-events", name)
 }
 
 #[test]

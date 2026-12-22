@@ -9,6 +9,7 @@ const ACL_TYPE_EXTENDED: c_int = 0x100;
 const ACL_EXTENDED_ALLOW: c_int = 1;
 const ACL_FIRST_ENTRY: c_int = 0;
 const ACL_NEXT_ENTRY: c_int = -1;
+const ACL_ENTRY_ONLY_INHERIT: c_int = 1 << 8;
 const ACL_SEARCH: c_int = 1 << 3;
 const MUTATING_PERMISSIONS: [c_int; 8] = [
 	1 << 2,  // add file
@@ -27,6 +28,8 @@ unsafe extern "C" {
 	fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry: *mut *mut c_void) -> c_int;
 	fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_int) -> c_int;
 	fn acl_get_qualifier(entry: *mut c_void) -> *mut c_void;
+	fn acl_get_flagset_np(entry: *mut c_void, flags: *mut *mut c_void) -> c_int;
+	fn acl_get_flag_np(flags: *mut c_void, flag: c_int) -> c_int;
 	fn acl_get_permset(entry: *mut c_void, permissions: *mut *mut c_void) -> c_int;
 	fn acl_get_perm_np(permissions: *mut c_void, permission: c_int) -> c_int;
 	fn mbr_uid_to_uuid(uid: uid_t, uuid: *mut u8) -> c_int;
@@ -92,6 +95,17 @@ pub(super) fn check(path: &Path, owner: uid_t, private_endpoint: bool) -> io::Re
 		}
 		if tag != ACL_EXTENDED_ALLOW {
 			continue;
+		}
+		let mut flags = ptr::null_mut();
+		// SAFETY: The flag set is borrowed from the live ACL entry.
+		if unsafe { acl_get_flagset_np(entry, &mut flags) } != 0 {
+			return Err(io::Error::last_os_error());
+		}
+		// SAFETY: The flag set remains live and the flag is a Darwin ACL constant.
+		match unsafe { acl_get_flag_np(flags, ACL_ENTRY_ONLY_INHERIT) } {
+			0 => {}
+			1 => continue,
+			_ => return Err(io::Error::last_os_error()),
 		}
 		let mut permissions = ptr::null_mut();
 		// SAFETY: The permission set is borrowed from the live ACL entry.

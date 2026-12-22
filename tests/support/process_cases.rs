@@ -60,18 +60,28 @@ pub(crate) fn run(cases: &[Case]) -> ExitCode {
 			"--list" => list = true,
 			"--ignored" => ignored_only = true,
 			"--exact" => exact = true,
-			"--quiet" | "-q" | "--format=terse" => {}
-			"--format" => {
-				if args.next().as_deref() != Some("terse") {
-					eprintln!("the integration runner supports --format terse");
+			"--quiet" | "-q" | "--format=pretty" | "--format=terse" | "--include-ignored" => {}
+			"--color=auto" | "--color=always" | "--color=never" => {}
+			"--color" => {
+				if !matches!(args.next().as_deref(), Some("auto" | "always" | "never")) {
+					eprintln!("--color requires auto, always, or never");
 					return ExitCode::FAILURE;
 				}
 			}
-			"--nocapture" | "--show-output" => show_output = true,
+			"--format" => {
+				if !matches!(args.next().as_deref(), Some("pretty" | "terse")) {
+					eprintln!("the integration runner supports --format pretty and --format terse");
+					return ExitCode::FAILURE;
+				}
+			}
+			"--nocapture" | "--no-capture" | "--show-output" => show_output = true,
 			"--test-threads" => {
 				threads = args.next().expect("thread count").parse().expect("valid thread count")
 			}
 			"--skip" => skips.push(args.next().expect("test name to skip")),
+			_ if arg.starts_with("--skip=") => {
+				skips.push(arg["--skip=".len()..].to_owned());
+			}
 			_ if arg.starts_with("--test-threads=") => {
 				threads = arg["--test-threads=".len()..].parse().expect("valid thread count");
 			}

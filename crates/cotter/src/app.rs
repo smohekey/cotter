@@ -23,7 +23,8 @@ use crate::{
 
 /// The environment variable that marks a daemon invocation.
 ///
-/// Cotter reads the endpoint and launch information before application argument parsing.
+/// For a direct launch, set this variable to the socket or pipe address. Autostart sets
+/// an empty role marker and passes the endpoint and handoff through private launch data.
 /// Subprocesses of the daemon inherit this marker. To start another Cotter client from the
 /// daemon, remove the marker with `Command::env_remove(cotter::DAEMON_ENV_VAR)`.
 pub const DAEMON_ENV_VAR: &str = "COTTER_DAEMON";
@@ -39,8 +40,9 @@ pub trait Application: Send + Sync + Sized + 'static {
 
 	/// Optional single directory name for the Unix socket under the account home.
 	///
-	/// The default is `.cotter-<application name>`. A verified runtime directory takes
-	/// precedence, and Windows derives its endpoint from the application name.
+	/// The default is `.cotter-<application name>`. The socket, lock, and log filenames in this
+	/// directory are scoped by the system hostname. A verified runtime directory takes precedence,
+	/// and Windows derives its endpoint from the application name.
 	const HOME_RUNTIME_DIRECTORY: Option<&'static str> = None;
 
 	/// Configuration used by both invocation roles.
@@ -53,6 +55,10 @@ pub trait Application: Send + Sync + Sized + 'static {
 	///
 	/// Call from [`#[cotter::main]`](crate::main) before launching application threads.
 	/// Cotter reads the daemon marker before invoking any client code.
+	/// On Unix, Cotter installs and restores daemon signal handlers. Use
+	/// `ApplicationServer::UNIX_SIGNALS` to opt in to signal delivery.
+	/// Make native handler changes for Cotter-managed signals before calling this method
+	/// or after daemon mode has returned.
 	fn run() -> impl Future<Output = ExitCode>
 	where
 		Self: ApplicationClient + ApplicationServer,
@@ -89,7 +95,17 @@ pub trait ApplicationServer: ApplicationRpc {
 	/// endpoint. The daemon exits with status 124 if it cannot become ready within this period.
 	const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
-	/// State owned by the main-thread loop. It may hold thread-affine objects.
+	/// Unix signals delivered to [`ServerContext::subscribe_signals`].
+	///
+	/// Subscribers decide what to do with these signals. SIGINT and SIGTERM request daemon
+	/// shutdown by default when their dispositions are default and they are absent from this list.
+	/// Select supported signal numbers from 1 through 255 with default dispositions.
+	/// Cotter rejects uncatchable signals and synchronous fault signals at startup.
+	#[cfg(unix)]
+	const UNIX_SIGNALS: &'static [i32] = &[];
+
+	/// State kept on the main thread by Cotter and borrowed by the main loop.
+	/// It may hold thread-affine objects.
 	type MainState: 'static;
 
 	/// Prepares the RPC service and main-thread state after the endpoint is claimed and before
@@ -101,14 +117,15 @@ pub trait ApplicationServer: ApplicationRpc {
 	/// Runs the application's main-thread loop after the RPC service is ready.
 	///
 	/// Returning requests daemon shutdown. The default waits for a shutdown request.
+	/// Cotter requests shutdown before dropping the state on the main thread.
 	/// On shutdown, the worker allows up to one second after its cleanup for this loop to finish
-	/// and drop its state. It can then exit the process if the main thread is still blocked.
+	/// and for Cotter to drop the state. It can then exit the process if the main thread is still
+	/// blocked.
 	fn main(
 		ctx: &ServerContext,
-		state: Self::MainState,
+		_state: &mut Self::MainState,
 	) -> impl Future<Output = Result<(), Self::Error>> {
 		async move {
-			let _state = state;
 			ctx.cancellation_token().cancelled().await;
 			Ok(())
 		}
@@ -244,7 +261,7 @@ impl ServerInitContext {
 		&self.server
 	}
 
-	/// Registers tracked work to start on the RPC runtime after the endpoint is claimed.
+	/// Registers tracked work to start on the worker runtime after the RPC service is prepared.
 	/// The worker calls `make_future`, so Tokio timers and I/O created by it use that runtime.
 	pub fn spawn<F>(&mut self, make_future: impl FnOnce() -> F + Send + 'static)
 	where
@@ -265,6 +282,18 @@ pub struct ServerContext {
 	shutdown: Arc<ShutdownState>,
 	tracker: Arc<OnceLock<Arc<Tracker>>>,
 }
+
+/// The daemon has started shutting down and can no longer accept tracked work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnError;
+
+impl fmt::Display for SpawnError {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.write_str("the daemon is shutting down")
+	}
+}
+
+impl std::error::Error for SpawnError {}
 
 impl ServerContext {
 	pub(crate) fn new(address: Address, shutdown: Arc<ShutdownState>) -> Self {
@@ -301,20 +330,51 @@ impl ServerContext {
 		self.shutdown.request_shutdown();
 	}
 
+	/// Subscribes to the Unix signals selected by [`ApplicationServer::UNIX_SIGNALS`].
+	///
+	/// Subscribe in [`ApplicationServer::init`] to receive signals delivered at readiness.
+	/// The bounded receiver reports lag through Tokio's broadcast API. Repeated deliveries
+	/// can coalesce, and shutdown closes the channel. Returns `None` when the application
+	/// selects no signals or the channel has closed.
+	#[cfg(unix)]
+	pub fn subscribe_signals(&self) -> Option<tokio::sync::broadcast::Receiver<i32>> {
+		self.shutdown.subscribe_signals()
+	}
+
 	/// Spawns work that keeps the daemon alive until it finishes.
 	///
-	/// This always schedules on the daemon worker runtime.
+	/// The daemon worker calls `make_future` and polls the returned future, so timers and I/O
+	/// created by the factory use the worker runtime.
+	///
+	/// ```
+	/// # fn start_timer(ctx: &cotter::ServerContext, delay: std::time::Duration) -> Result<(), cotter::SpawnError> {
+	/// ctx.spawn(move || tokio::time::sleep(delay))?;
+	/// # Ok(())
+	/// # }
+	/// ```
+	///
+	/// # Errors
+	///
+	/// Returns [`SpawnError`] once shutdown starts. Await final cleanup directly in
+	/// [`ApplicationServer::shutdown`].
 	///
 	/// # Panics
 	///
 	/// Panics if the worker has yet to start. Use [`ServerInitContext::spawn`] from
 	/// [`ApplicationServer::init`] to register startup work.
-	pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+	pub fn spawn<F>(
+		&self,
+		make_future: impl FnOnce() -> F + Send + 'static,
+	) -> Result<JoinHandle<F::Output>, SpawnError>
 	where
 		F: Future + Send + 'static,
 		F::Output: Send + 'static,
 	{
-		self.tracker.get().expect("the daemon runtime has not started").spawn(future)
+		self
+			.tracker
+			.get()
+			.expect("the daemon runtime has not started")
+			.spawn(async move { make_future().await })
 	}
 }
 
@@ -370,6 +430,11 @@ impl ApplicationConfig {
 
 	/// Uses `address` instead of the application's default address.
 	///
+	/// Autostart with a relative Unix socket requires a directory handle so the daemon log
+	/// can be opened beside the socket. Cotter samples the working directory on a worker
+	/// when connecting. Use an absolute address if the application can change directories
+	/// concurrently.
+	///
 	/// On Windows, the daemon must use a pipe restricted to the current account,
 	/// even when an explicit address is configured.
 	pub fn address(mut self, address: Address) -> Self {
@@ -383,9 +448,11 @@ impl ApplicationConfig {
 		self
 	}
 
-	/// How long to wait for a daemon to answer, including waiting for a retiring daemon to
-	/// release the address and retrying handshakes cut off during listener release or startup.
+	/// How long to wait for a daemon to answer, including waiting for a shared connection attempt,
+	/// default address discovery, working-directory checks, autostart, waiting for a retiring daemon
+	/// to release the address, and retrying interrupted handshakes.
 	/// Also bounds how long [`Client::shutdown_daemon`] waits to establish a control connection.
+	/// A timeout too large to represent as a deadline produces a configuration fault.
 	///
 	/// The daemon has its own readiness deadline in [`ApplicationServer::STARTUP_TIMEOUT`].
 	/// A client stops an unfinished launch if it times out before handing off the claimed endpoint.

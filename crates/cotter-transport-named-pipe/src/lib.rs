@@ -78,12 +78,17 @@ impl Listener for PipeListener {
 		// a client can dial as soon as this returns and a second server is refused here rather
 		// than on its first accept.
 		if self.pending.is_none() {
-			let server = match self.claimed.take() {
-				// SAFETY: The handle is an overlapped server pipe and ownership passes to Tokio.
-				Some(handle) => unsafe { NamedPipeServer::from_raw_handle(handle.into_raw_handle())? },
+			let server = match &self.claimed {
+				Some(handle) => {
+					// Keep the original claim if registration fails and Tokio closes its handle.
+					let registered = handle.try_clone()?;
+					// SAFETY: The duplicate owns a handle to the same overlapped server pipe.
+					unsafe { NamedPipeServer::from_raw_handle(registered.into_raw_handle())? }
+				}
 				None => self.create_instance()?,
 			};
 			self.pending = Some(server);
+			self.claimed = None;
 		}
 		Ok(())
 	}
@@ -331,6 +336,20 @@ mod tests {
 		ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, bind, bind_restricted, connect,
 		connect_application, connect_pipe, connect_with_policy,
 	};
+
+	#[test]
+	fn a_restricted_claim_survives_failed_registration() -> io::Result<()> {
+		let address = address("failed-registration");
+		let mut listener = super::claim_restricted(&address)?;
+		let runtime_without_io = tokio::runtime::Builder::new_current_thread().build()?;
+		let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			runtime_without_io.block_on(async { listener.prepare() })
+		}));
+		assert!(!matches!(failed, Ok(Ok(()))), "registration requires an I/O driver");
+		let error = super::claim_restricted(&address).err().expect("the pipe stays claimed");
+		assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+		Ok(())
+	}
 
 	#[test]
 	fn a_restricted_claim_accepts_a_client_connected_before_registration() -> io::Result<()> {

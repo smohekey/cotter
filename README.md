@@ -122,21 +122,35 @@ tracked keepalive task. Sessions are a pattern, not a framework concept.
 ## One executable
 
 `Application::run` selects the role before any application argument parsing. Autostart
-relaunches the current executable. It waits for the child to claim the endpoint and
-cleans up an unclaimed launch on timeout or cancellation. The daemon receives its address
-through `DAEMON_ENV_VAR` and claims the endpoint before calling `Application::config` or
-`ApplicationServer::init`. Unix autostart uses an inherited startup channel and restores
-stdin to `/dev/null` before those hooks. Relative Unix socket paths resolve against the daemon's
-launch directory. Cotter runs initialization on the process main thread,
+relaunches the current executable with `DAEMON_ENV_VAR` set and passes the endpoint and
+startup channel in private launch data. It waits for the child to claim the endpoint and
+cleans up an unclaimed launch on timeout or cancellation. For a direct launch, set
+`COTTER_DAEMON` to the socket or pipe address. The daemon claims the endpoint before calling
+`Application::config` or `ApplicationServer::init`. Unix autostart uses an inherited startup
+channel and restores stdin to `/dev/null` before those hooks. Relative Unix socket paths resolve
+against the daemon's launch directory. Cotter runs initialization on the process main thread,
 then starts the RPC worker. `ApplicationServer::STARTUP_TIMEOUT` gives the daemon 30 seconds
 by default to reach readiness after claiming its endpoint. The default server main loop waits
 for shutdown. The daemon output goes to `daemon_log_path`.
+
+On Unix, when a usable `XDG_RUNTIME_DIR` is unavailable, Cotter uses a private directory
+under the account home. If the runtime mount is read-only, Cotter uses the runtime socket
+while a daemon is listening there and tries the home endpoint when the listener is absent.
+Once the runtime mount is writable again, new connections use the runtime endpoint. A daemon
+still running under the account home can be reached with its explicit address.
+The home directory defaults to `.cotter-<application name>` and can be set with
+`Application::HOME_RUNTIME_DIRECTORY`. The socket, lock, and log filenames in that directory
+are scoped by the system hostname. Hosts sharing an account home need distinct hostnames.
+When upgrading from an unscoped home endpoint, stop the existing daemon by configuring its
+previous `daemon.sock` path explicitly and calling `Client::shutdown_daemon`.
 
 Subprocesses inherit the daemon marker. An application launching another Cotter client from
 its daemon should remove the marker with `Command::env_remove(cotter::DAEMON_ENV_VAR)`.
 
 Open connections and tasks spawned through `ServerContext::spawn` keep the daemon alive.
 Use `ServerInitContext::spawn` to register tracked startup task factories on the worker runtime.
+Once shutdown starts, `ServerContext::spawn` returns `SpawnError`. Await final cleanup
+directly in `ApplicationServer::shutdown`.
 The daemon retires when its work empties after a served connection, or after the startup
 grace passes without a connection. A tracked task can keep state alive between invocations.
 
@@ -342,7 +356,8 @@ needed to build the workspace.
   are single-flight. In-flight calls fail with `Disconnected` when the link dies and are never
   retried; the next call reconnects or respawns.
 - **One executable, environment entry.** The client re-executes the current binary detached with
-  `COTTER_DAEMON` in the environment to identify the endpoint and the launch handoff.
+  `COTTER_DAEMON` in the environment to select daemon mode. Autostart passes the endpoint and
+  handoff in private launch data. A direct launch sets `COTTER_DAEMON` to the address.
   Cotter claims the endpoint before preparing daemon state on the entry thread,
   then runs the optional server loop on the entry thread. Subprocesses inherit the marker;
   applications spawning Cotter clients should remove it with `env_remove`.

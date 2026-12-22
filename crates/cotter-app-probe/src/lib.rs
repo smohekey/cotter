@@ -115,6 +115,12 @@ pub struct ProbeApp {
 	shutdown_task_finished: Mutex<Option<oneshot::Receiver<()>>>,
 }
 
+impl Drop for ProbeApp {
+	fn drop(&mut self) {
+		panic_if_requested("service-drop");
+	}
+}
+
 impl AppRoot for ProbeApp {
 	async fn bump(&self) -> Result<u64, AppError> {
 		Ok(self.value.fetch_add(1, Ordering::SeqCst) + 1)
@@ -126,10 +132,13 @@ impl AppRoot for ProbeApp {
 
 	async fn keep_alive(&self, millis: u64) -> Result<(), AppError> {
 		println!("cotter-app-probe keep-alive started");
-		self.context.spawn(async move {
-			tokio::time::sleep(Duration::from_millis(millis)).await;
-			println!("cotter-app-probe keep-alive finished");
-		});
+		self
+			.context
+			.spawn(move || async move {
+				tokio::time::sleep(Duration::from_millis(millis)).await;
+				println!("cotter-app-probe keep-alive finished");
+			})
+			.map_err(|_| AppError::Protocol(Fault::shutdown()))?;
 		Ok(())
 	}
 
@@ -162,7 +171,10 @@ impl Application for ProbeApp {
 	fn config() -> cotter::ApplicationConfig {
 		#[cfg(unix)]
 		if std::env::var("COTTER_TEST_DAEMON_MODE").as_deref() == Ok("check-stdin") {
-			use std::{fs::File, os::fd::AsFd as _, os::unix::fs::MetadataExt as _};
+			use std::{
+				fs::File,
+				os::{fd::AsFd as _, unix::fs::MetadataExt as _},
+			};
 
 			let stdin = std::io::stdin().as_fd().try_clone_to_owned().expect("daemon stdin");
 			let stdin = File::from(stdin).metadata().expect("daemon stdin metadata");
@@ -186,11 +198,21 @@ mod client;
 pub struct ProbeMainState {
 	entry_thread: std::rc::Rc<std::thread::ThreadId>,
 	finish_shutdown_task: Option<oneshot::Sender<()>>,
+	wait_for_cancellation: Option<std::thread::JoinHandle<()>>,
+	#[cfg(unix)]
+	signal_worker_started: Option<std::sync::mpsc::Receiver<()>>,
 }
 
 impl Drop for ProbeMainState {
 	fn drop(&mut self) {
 		assert_eq!(*self.entry_thread, std::thread::current().id());
+		if let Some(waiter) = self.wait_for_cancellation.take() {
+			use std::io::Read as _;
+
+			waiter.join().expect("the helper observed server cancellation");
+			println!("cotter-app-probe main state observed cancellation");
+			std::io::stdin().read_exact(&mut [0]).expect("release main state destruction");
+		}
 		println!("cotter-app-probe main state dropped");
 	}
 }
@@ -263,11 +285,36 @@ impl ApplicationServer for ProbeApp {
 				});
 			});
 		}
+		#[cfg(unix)]
+		let signal_worker_started = std::env::var_os("COTTER_PROBE_SIGNAL_AT_READY").map(|_| {
+			let (started, wait_for_start) = std::sync::mpsc::channel();
+			ctx.spawn(move || async move {
+				use std::io::Read as _;
+
+				started.send(()).expect("report the occupied worker");
+				std::io::stdin().read_exact(&mut [0]).expect("release the only worker");
+			});
+			wait_for_start
+		});
 		let (finish_shutdown_task, shutdown_task_finished) =
 			std::env::var_os("COTTER_PROBE_SHUTDOWN_WAIT_ENTRY_TASK")
 				.is_some()
 				.then(oneshot::channel)
 				.unzip();
+		let wait_for_cancellation = std::env::var_os("COTTER_PROBE_RETURN_MAIN").map(|_| {
+			let cancellation = context.cancellation_token().clone();
+			std::thread::spawn(move || {
+				tokio::runtime::Builder::new_current_thread()
+					.enable_time()
+					.build()
+					.expect("cancellation waiter runtime")
+					.block_on(async {
+						tokio::time::timeout(Duration::from_secs(10), cancellation.cancelled())
+							.await
+							.expect("returning from main requests shutdown");
+					});
+			})
+		});
 		Ok((
 			Self {
 				value: AtomicU64::new(0),
@@ -277,20 +324,55 @@ impl ApplicationServer for ProbeApp {
 			ProbeMainState {
 				entry_thread: std::rc::Rc::new(entry_thread),
 				finish_shutdown_task,
+				wait_for_cancellation,
+				#[cfg(unix)]
+				signal_worker_started,
 			},
 		))
 	}
 
 	fn main(
 		ctx: &ServerContext,
-		mut state: Self::MainState,
+		state: &mut Self::MainState,
 	) -> impl Future<Output = Result<(), Self::Error>> {
 		panic_if_requested("main-construction");
 		async move {
 			assert_eq!(*state.entry_thread, std::thread::current().id());
+			if state.wait_for_cancellation.is_some() {
+				use std::io::Read as _;
+
+				std::io::stdin().read_exact(&mut [0]).expect("let the main loop return");
+				return match std::env::var("COTTER_PROBE_RETURN_MAIN").as_deref() {
+					Ok("error") => Err(AppError::Refused("main returned an error".to_owned())),
+					Ok("panic") => panic!("main panicked before state destruction"),
+					_ => Ok(()),
+				};
+			}
+			#[cfg(unix)]
+			if let Some(started) = state.signal_worker_started.take() {
+				started.recv_timeout(Duration::from_secs(5)).expect("the only worker is occupied");
+				println!("cotter-app-probe ready for signal");
+				// SAFETY: SIGTERM is valid. Sending it to the calling thread makes delivery
+				// synchronous while the parent still holds the worker's stdin gate.
+				assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+				println!("cotter-app-probe handled signal at readiness");
+			}
 			if panic_requested("main-poll") {
 				tokio::task::yield_now().await;
 				panic_if_requested("main-poll");
+			}
+			if std::env::var_os("COTTER_PROBE_MAIN_TIMER").is_some() {
+				let entry_thread = *state.entry_thread;
+				ctx
+					.spawn(move || {
+						assert_ne!(std::thread::current().id(), entry_thread);
+						let timer = tokio::time::sleep(Duration::from_millis(200));
+						async move {
+							timer.await;
+							println!("cotter-app-probe main timer completed");
+						}
+					})
+					.expect("register the main timer before shutdown");
 			}
 			if std::env::var_os("COTTER_PROBE_BLOCK_MAIN").is_some() {
 				#[cfg(unix)]
@@ -302,11 +384,19 @@ impl ApplicationServer for ProbeApp {
 					std::io::stderr().lock()
 				});
 				println!("cotter-app-probe blocking main");
+				if std::env::var_os("COTTER_PROBE_BLOCK_SHUTDOWN_WORKER").is_some() {
+					ctx.shutdown();
+				}
 				loop {
 					std::thread::park();
 				}
 			}
 			ctx.cancellation_token().cancelled().await;
+			if std::env::var_os("COTTER_PROBE_CHECK_CLOSED_REGISTRATION").is_some() {
+				let late = ctx.spawn(|| async { panic!("a late task must not run") });
+				assert!(late.is_err(), "shutdown must reject new tasks");
+				println!("cotter-app-probe rejected late task");
+			}
 			if let Ok(delay) = std::env::var("COTTER_PROBE_MAIN_CLEANUP_MS") {
 				let millis = delay.parse().expect("COTTER_PROBE_MAIN_CLEANUP_MS is a number");
 				tokio::time::sleep(Duration::from_millis(millis)).await;
@@ -316,7 +406,6 @@ impl ApplicationServer for ProbeApp {
 					finish.send(()).expect("shutdown hook is waiting for the entry task");
 				});
 			}
-			drop(state);
 			Ok(())
 		}
 	}
@@ -333,16 +422,40 @@ impl ApplicationServer for ProbeApp {
 				tokio::time::sleep(Duration::from_millis(millis)).await;
 			}
 		}
+		if std::env::var_os("COTTER_PROBE_BLOCK_SHUTDOWN_WORKER").is_some() {
+			let (started, wait_for_start) = oneshot::channel();
+			tokio::spawn(async move {
+				println!("cotter-app-probe blocking the only Tokio worker");
+				started.send(()).expect("report the occupied worker");
+				loop {
+					std::thread::park();
+				}
+			});
+			wait_for_start.await.expect("the worker started parking");
+		}
 		println!("cotter-app-probe shutdown complete");
 	}
 
 	async fn connected(&self, ctx: &ConnectionContext) {
 		println!("cotter-app-probe connected {}", ctx.id());
+		block_connection_hook(&self.context, "connected");
 		panic_if_requested("connected");
 	}
 
 	async fn disconnected(&self, ctx: &ConnectionContext) {
 		println!("cotter-app-probe disconnected {}", ctx.id());
+		block_connection_hook(&self.context, "disconnected");
 		panic_if_requested("disconnected");
+	}
+}
+
+fn block_connection_hook(ctx: &ServerContext, hook: &str) {
+	if std::env::var("COTTER_PROBE_BLOCK_CONNECTION_HOOK").as_deref() == Ok(hook) {
+		println!("cotter-app-probe blocking {hook} hook");
+		// Start retirement even if the blocked callback starves the worker socket driver.
+		ctx.shutdown();
+		loop {
+			std::thread::park();
+		}
 	}
 }

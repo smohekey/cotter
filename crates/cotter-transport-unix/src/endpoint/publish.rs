@@ -56,11 +56,12 @@ fn publish_directory(staged: TempDir, directory: &Path) -> io::Result<()> {
 mod tests {
 	use std::{
 		env,
+		ffi::OsStr,
 		process::{Command, Stdio},
 	};
 
 	use super::*;
-	use crate::endpoint::home_address;
+	use crate::endpoint::{EndpointMode, home_address};
 
 	const ENDPOINT: &str = ".example-runtime";
 
@@ -69,7 +70,13 @@ mod tests {
 		const TEST_HOME: &str = "COTTER_TEST_ENDPOINT_UMASK_HOME";
 		if let Some(home) = env::var_os(TEST_HOME) {
 			let home = Path::new(&home);
-			home_address(home, Uid::effective(), ENDPOINT)?;
+			home_address(
+				home,
+				Uid::effective(),
+				ENDPOINT,
+				OsStr::new("fixture-host"),
+				EndpointMode::Create,
+			)?;
 			assert_eq!(fs::metadata(home.join(ENDPOINT))?.mode() & 0o777, 0o700);
 			return Ok(());
 		}
@@ -105,7 +112,13 @@ mod tests {
 		let abandoned = staged.keep();
 		assert!(!directory.exists());
 
-		home_address(home.path(), Uid::effective(), ENDPOINT)?;
+		home_address(
+			home.path(),
+			Uid::effective(),
+			ENDPOINT,
+			OsStr::new("fixture-host"),
+			EndpointMode::Create,
+		)?;
 		assert_eq!(fs::metadata(directory)?.mode() & 0o777, 0o700);
 		assert_eq!(fs::metadata(abandoned)?.mode() & 0o777, 0o600);
 		Ok(())

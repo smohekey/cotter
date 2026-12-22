@@ -119,18 +119,25 @@ mod endpoint;
 /// Resolves a private per-application Unix socket.
 ///
 /// Uses a trusted private runtime directory, or a private directory in the effective account's
-/// home. The default home directory name is `.cotter-<app>`.
+/// home. The default home directory name is `.cotter-<app>`, with socket, lock, and log names
+/// derived from the system hostname.
 pub fn default_address(app: &str) -> io::Result<Address> {
 	application_address(app, None)
 }
 
 /// Resolves a private Unix socket with an optional account-home directory override.
 ///
-/// The override is one directory name relative to the account home. It is ignored when a
-/// trusted runtime directory is available.
+/// The override is one directory name relative to the account home. A trusted runtime directory
+/// takes precedence. Hosts sharing an account home need distinct system hostnames.
 pub fn application_address(app: &str, home_directory: Option<&str>) -> io::Result<Address> {
 	endpoint::address(app, home_directory)
 }
+
+#[doc(hidden)]
+pub use endpoint::{
+	EndpointMode, RuntimeEndpoint, home_application_address, read_only_runtime_home_address,
+	runtime_allows_home_fallback, runtime_application_address,
+};
 
 impl SocketListener {
 	fn new(address: &UnixSocketPath, lock: InstanceLock) -> io::Result<Self> {

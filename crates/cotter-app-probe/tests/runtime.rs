@@ -27,6 +27,8 @@ use local_endpoint::TestEndpoint;
 mod process_cases;
 use process_cases::case;
 
+const DAEMON_LAUNCH_ENV: &str = "COTTER_DAEMON_LAUNCH";
+
 fn address(name: &str) -> TestEndpoint {
 	TestEndpoint::new("cotter-probe", name)
 }
@@ -48,6 +50,13 @@ fn read_log(address: &Address) -> String {
 }
 
 fn daemon_command(address: &Address) -> std::process::Command {
+	daemon_command_for(address, env!("CARGO_BIN_EXE_app"))
+}
+
+fn daemon_command_for(
+	address: &Address,
+	executable: impl AsRef<std::ffi::OsStr>,
+) -> std::process::Command {
 	use std::process::{Command, Stdio};
 
 	let log_path = daemon_log_path(address);
@@ -56,7 +65,7 @@ fn daemon_command(address: &Address) -> std::process::Command {
 	}
 	let log_file =
 		std::fs::OpenOptions::new().create(true).append(true).open(&log_path).expect("log file");
-	let mut command = Command::new(env!("CARGO_BIN_EXE_app"));
+	let mut command = Command::new(executable);
 	command
 		.env(cotter::DAEMON_ENV_VAR, address.to_string())
 		.stdin(Stdio::null())
@@ -180,14 +189,19 @@ fn the_test_endpoint_directory_is_removed_on_drop() {
 	assert!(!log.parent().unwrap().exists());
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
 fn a_relative_daemon_socket_uses_the_launch_directory() {
-	check_relative_daemon_socket("launch");
+	check_relative_daemon_socket("launch", "daemon.sock");
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
 fn a_relative_daemon_socket_still_works_in_a_deep_launch_directory() {
-	check_relative_daemon_socket(&"launch".repeat(20));
+	check_relative_daemon_socket(&"launch".repeat(20), "daemon.sock");
+}
+
+#[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
+fn a_relative_daemon_socket_can_begin_with_the_old_launch_marker() {
+	check_relative_daemon_socket("launch", "cotter-launch-v1\nnested/daemon.sock");
 }
 
 #[cfg(unix)]
@@ -211,15 +225,35 @@ impl Drop for WorkingDirectory {
 
 #[cfg(unix)]
 fn unix_autostart_restores_daemon_stdin() {
-	let scratch = tempfile::tempdir().expect("test directory");
-	let _directory = WorkingDirectory::enter(scratch.path());
-	let address = Address::unix_socket("daemon.sock").expect("socket address");
+	let address = address("null-stdin");
 	let app = open_app(&address);
 	assert_eq!(block_on(app.bump()).expect("autostart with stdin restored"), 1);
 	block_on(app.shutdown_daemon()).expect("shutdown daemon");
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
+fn a_client_launches_and_logs_in_each_relative_socket_directory() {
+	let scratch = tempfile::tempdir().expect("test directory");
+	let first = scratch.path().join("first");
+	let second = scratch.path().join("second".repeat(20));
+	std::fs::create_dir(&first).expect("first launch directory");
+	std::fs::create_dir(&second).expect("deep second launch directory");
+	let _directory = WorkingDirectory::enter(&first);
+	let address = Address::unix_socket("daemon.sock").expect("relative socket");
+	let app = open_app(&address);
+	assert_eq!(block_on(app.bump()).expect("start the first daemon"), 1);
+	block_on(app.shutdown_daemon()).expect("shutdown the first daemon");
+
+	std::env::set_current_dir(&second).expect("enter the second launch directory");
+	assert_eq!(block_on(app.bump()).expect("start the second daemon"), 1);
+	block_on(app.shutdown_daemon()).expect("shutdown the second daemon");
+	for directory in [first, second] {
+		let log = std::fs::read_to_string(directory.join("daemon.log")).expect("daemon log");
+		assert!(log.contains("cotter-app-probe shutdown complete"), "{log:?}");
+	}
+}
+
+#[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
 fn a_relative_socket_works_below_an_unsearchable_ancestor() {
 	use std::{fs, os::unix::fs::PermissionsExt as _, path::PathBuf};
 
@@ -255,7 +289,34 @@ fn a_relative_socket_works_below_an_unsearchable_ancestor() {
 }
 
 #[cfg(unix)]
-fn check_relative_daemon_socket(launch_name: &str) {
+fn a_relative_dial_works_in_a_search_only_directory() {
+	use std::{fs, os::unix::fs::PermissionsExt as _};
+
+	// SAFETY: geteuid only reads the current effective user ID.
+	if unsafe { libc::geteuid() } == 0 {
+		return;
+	}
+	let scratch = tempfile::tempdir_in("/tmp").expect("test directory");
+	let absolute = Address::unix_socket(scratch.path().join("daemon.sock")).expect("absolute socket");
+	let mut child = spawn_direct_daemon(&absolute, &[]);
+	wait_for_log(&absolute, "cotter-app-probe started", Duration::from_secs(5));
+
+	let _directory = WorkingDirectory::enter(scratch.path());
+	let relative = Address::unix_socket("daemon.sock").expect("relative socket");
+	let app = open_app(&relative);
+	fs::set_permissions(".", fs::Permissions::from_mode(0o100)).expect("permit search only");
+	let listing = fs::read_dir(".");
+	let result = block_on(app.bump());
+	fs::set_permissions(".", fs::Permissions::from_mode(0o700)).expect("restore directory access");
+
+	assert_eq!(listing.unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
+	assert_eq!(result.expect("dial the running daemon"), 1);
+	block_on(app.shutdown_daemon()).expect("shutdown daemon");
+	assert!(wait_for_child_exit(&mut child).success());
+}
+
+#[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
+fn check_relative_daemon_socket(launch_name: &str, socket: &str) {
 	let scratch = tempfile::tempdir_in("/tmp").expect("test directory");
 	let launch = scratch.path().join(launch_name);
 	let after_config = scratch.path().join("after-config");
@@ -263,7 +324,6 @@ fn check_relative_daemon_socket(launch_name: &str) {
 	std::fs::create_dir(&launch).expect("launch directory");
 	std::fs::create_dir(&after_config).expect("directory used by config");
 	std::fs::create_dir(&after_init).expect("directory used by init");
-	let socket = "daemon.sock";
 	let (address, init_address) =
 		match Address::unix_socket(launch.canonicalize().unwrap().join(socket)) {
 			Ok(address) => (address.clone(), address.to_string()),
@@ -279,6 +339,7 @@ fn check_relative_daemon_socket(launch_name: &str) {
 	let mut child = daemon_command(&address)
 		.current_dir(&launch)
 		.env(cotter::DAEMON_ENV_VAR, socket)
+		.env(DAEMON_LAUNCH_ENV, "cotter-launch-v1\nstdin\nunused.sock")
 		.env("COTTER_PROBE_CONFIG_CHDIR", &after_config)
 		.env("COTTER_PROBE_INIT_CHDIR", &after_init)
 		.spawn()
@@ -429,6 +490,101 @@ fn block_on_reuses_one_link_across_calls() {
 	assert!(log.contains("cotter-app-probe shutdown"), "{log:?}");
 }
 
+fn autostart_works_with_the_foreground_blocking_pool_occupied() {
+	let address = address("autostart-with-busy-pool");
+	let app = probe_client(config(&address).start_timeout(Duration::from_secs(5)));
+	tokio::runtime::Builder::new_current_thread()
+		.enable_all()
+		.max_blocking_threads(1)
+		.build()
+		.expect("test runtime")
+		.block_on(async {
+			let (occupied, wait_for_worker) = tokio::sync::oneshot::channel();
+			let (release, wait_for_release) = std::sync::mpsc::channel();
+			let blocker = tokio::task::spawn_blocking(move || {
+				occupied.send(()).expect("report the occupied blocking pool");
+				wait_for_release.recv_timeout(Duration::from_secs(10)).expect("release the worker");
+			});
+			wait_for_worker.await.expect("the blocking worker has started");
+
+			let bump = app.bump().await;
+			release.send(()).expect("release the blocking worker");
+			blocker.await.expect("join the blocking worker");
+			assert_eq!(bump.expect("launch and call the daemon with the blocking pool occupied"), 1);
+			app.shutdown_daemon().await.expect("shut down the launched daemon");
+		});
+}
+
+fn returning_from_main_cancels_before_main_state_destruction() {
+	use std::{io::Write as _, process::Stdio};
+
+	let address = address("main-returns");
+	let mut child = daemon_command(&address)
+		.env("COTTER_PROBE_RETURN_MAIN", "1")
+		.stdin(Stdio::piped())
+		.spawn()
+		.expect("spawn daemon with a gated main loop");
+	let mut instructions = child.stdin.take().expect("main and state release pipe");
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+	let app = probe_client(config(&address).spawn_policy(SpawnPolicy::Never));
+	assert_eq!(block_on(app.bump()).expect("RPC connection ready"), 1);
+
+	instructions.write_all(b"r").expect("let the main loop return");
+	wait_for_log(
+		&address,
+		"cotter-app-probe main state observed cancellation",
+		Duration::from_secs(5),
+	);
+	wait_for_log(&address, "cotter-app-probe shutdown complete", Duration::from_secs(5));
+	let error = cotter_transport_local::claim_application(&address)
+		.err()
+		.expect("the endpoint stays claimed during main state destruction");
+	assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+
+	instructions.write_all(b"d").expect("let main state destruction finish");
+	let exit = wait_for_child_exit(&mut child);
+	let log = read_log(&address);
+	assert!(exit.success(), "{exit:?}, {log:?}");
+	assert!(log.contains("cotter-app-probe main state dropped"), "{log:?}");
+	let _replacement =
+		cotter_transport_local::claim_application(&address).expect("endpoint released");
+	drop(app);
+}
+
+fn forced_shutdown_reports_a_failed_main_loop() {
+	use std::{io::Write as _, process::Stdio};
+
+	for outcome in ["error", "panic"] {
+		let address = address("failed-main-blocked-drop");
+		let mut child = daemon_command(&address)
+			.env("COTTER_PROBE_RETURN_MAIN", outcome)
+			.stdin(Stdio::piped())
+			.spawn()
+			.expect("spawn daemon with a gated main loop");
+		let mut instructions = child.stdin.take().expect("main and state release pipe");
+		wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+		let app = probe_client(config(&address).spawn_policy(SpawnPolicy::Never));
+		assert_eq!(block_on(app.bump()).expect("RPC connection ready"), 1);
+
+		instructions.write_all(b"r").expect("let the main loop fail");
+		wait_for_log(
+			&address,
+			"cotter-app-probe main state observed cancellation",
+			Duration::from_secs(5),
+		);
+		// Keep the state destructor blocked until the watchdog exits the process.
+		let exit = wait_for_child_exit(&mut child);
+		let log = read_log(&address);
+		assert_eq!(exit.code(), Some(1), "{outcome}: {exit:?}, {log:?}");
+		assert!(log.contains("cotter-app-probe shutdown complete"), "{log:?}");
+		assert!(!log.contains("cotter-app-probe main state dropped"), "{log:?}");
+		drop(instructions);
+		let _replacement =
+			cotter_transport_local::claim_application(&address).expect("endpoint released");
+		drop(app);
+	}
+}
+
 fn shutdown_waits_for_main_thread_state_to_drop() {
 	let address = address("main-cleanup");
 	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_MAIN_CLEANUP_MS", "250")]);
@@ -443,6 +599,42 @@ fn shutdown_waits_for_main_thread_state_to_drop() {
 	shutdown.expect("shutdown deadline").expect("shutdown RPC");
 	assert!(log_at_shutdown.contains("cotter-app-probe main state dropped"), "{log_at_shutdown:?}");
 	assert!(exit.success(), "{exit:?}");
+}
+
+fn cancelling_daemon_entry_shuts_down_the_worker_with_a_live_client() {
+	use std::{io::Write as _, process::Stdio};
+
+	let address = address("cancel-daemon-entry");
+	let mut command = daemon_command(&address);
+	#[cfg(unix)]
+	command.env("COTTER_PROBE_CUSTOM_TERMINATE", "1");
+	let mut child = command
+		.env("COTTER_PROBE_CANCEL_DAEMON_ENTRY", "1")
+		.stdin(Stdio::piped())
+		.spawn()
+		.expect("spawn daemon with a cancellable entry");
+	let mut instructions = child.stdin.take().expect("test instruction pipe");
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+
+	let app = probe_client(config(&address).spawn_policy(SpawnPolicy::Never));
+	assert_eq!(block_on(app.bump()).expect("RPC connection ready"), 1);
+	instructions.write_all(b"c").expect("cancel the daemon entry");
+
+	wait_for_log(&address, "cotter-app-probe main state dropped", Duration::from_secs(5));
+	wait_for_log(&address, "cotter-app-probe shutdown complete", Duration::from_secs(5));
+	let deadline = Instant::now() + Duration::from_secs(5);
+	let _replacement = loop {
+		match cotter_transport_local::claim_application(&address) {
+			Ok(listener) => break listener,
+			Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}"),
+		}
+		assert!(Instant::now() < deadline, "the worker did not release the endpoint");
+		std::thread::sleep(Duration::from_millis(20));
+	};
+	assert!(child.try_wait().expect("poll daemon process").is_none());
+	drop(app);
+	instructions.write_all(b"q").expect("let the probe process exit");
+	assert!(wait_for_child_exit(&mut child).success());
 }
 
 fn the_shutdown_hook_can_wait_for_a_task_spawned_by_main() {
@@ -468,11 +660,13 @@ fn daemon_retires_when_the_application_main_thread_is_blocked() {
 		&[
 			("COTTER_PROBE_BLOCK_MAIN", "1"),
 			("COTTER_PROBE_STARTUP_TIMER", "1"),
+			("COTTER_PROBE_MAIN_TIMER", "1"),
 			("COTTER_PROBE_BLOCK_WORKER_TASK", "1"),
 		],
 	);
 	wait_for_log(&address, "cotter-app-probe blocking main", Duration::from_secs(5));
 	wait_for_log(&address, "cotter-app-probe startup timer completed", Duration::from_secs(5));
+	wait_for_log(&address, "cotter-app-probe main timer completed", Duration::from_secs(5));
 	wait_for_log(&address, "cotter-app-probe blocking worker task", Duration::from_secs(5));
 
 	let app = open_app(&address);
@@ -482,6 +676,26 @@ fn daemon_retires_when_the_application_main_thread_is_blocked() {
 	let exit = wait_for_child_exit(&mut child);
 	shutdown.expect("shutdown deadline").expect("shutdown RPC");
 	assert!(exit.success(), "{exit:?}");
+}
+
+fn forced_shutdown_exits_with_the_only_tokio_worker_blocked() {
+	let address = address("blocked-shutdown-worker");
+	let mut child = spawn_direct_daemon(
+		&address,
+		&[
+			("TOKIO_WORKER_THREADS", "1"),
+			("COTTER_PROBE_BLOCK_MAIN", "1"),
+			("COTTER_PROBE_BLOCK_SHUTDOWN_WORKER", "1"),
+		],
+	);
+	let exit = wait_for_child_exit(&mut child);
+	let log = read_log(&address);
+	assert!(log.contains("cotter-app-probe blocking main"), "{log:?}");
+	assert!(log.contains("cotter-app-probe blocking the only Tokio worker"), "{log:?}");
+	assert!(log.contains("cotter-app-probe shutdown complete"), "{log:?}");
+	assert_eq!(exit.code(), Some(0), "{exit:?}");
+	let _replacement = cotter_transport_local::claim_application(&address)
+		.expect("a replacement can claim the endpoint after forced exit");
 }
 
 #[cfg(unix)]
@@ -596,6 +810,7 @@ fn daemon_exits_when_an_entry_runtime_blocking_task_is_still_running() {
 		"blocked-entry-task",
 		&[("COTTER_PROBE_BLOCK_ENTRY_TASK", "1")],
 		"cotter-app-probe blocking entry task",
+		0,
 	);
 }
 
@@ -604,6 +819,7 @@ fn daemon_exits_when_the_entry_runtime_blocking_pool_is_full() {
 		"full-entry-pool",
 		&[("COTTER_PROBE_SINGLE_BLOCKING_THREAD", "1"), ("COTTER_PROBE_BLOCK_ENTRY_TASK", "1")],
 		"cotter-app-probe blocking entry task",
+		0,
 	);
 }
 
@@ -612,10 +828,76 @@ fn daemon_exits_when_a_worker_runtime_blocking_task_is_still_running() {
 		"blocked-worker-task",
 		&[("COTTER_PROBE_BLOCK_WORKER_TASK", "1")],
 		"cotter-app-probe blocking worker task",
+		0,
 	);
 }
 
-fn check_exit_with_blocking_task(name: &str, env: &[(&str, &str)], log_marker: &str) {
+fn a_panicking_service_destructor_keeps_worker_shutdown_bounded() {
+	let log = check_exit_with_blocking_task(
+		"panic-service-drop",
+		&[("COTTER_PROBE_BLOCK_WORKER_TASK", "1"), ("COTTER_PROBE_PANIC", "service-drop")],
+		"cotter-app-probe blocking worker task",
+		1,
+	);
+	assert!(log.contains("cotter-probe: service-drop panicked"), "{log:?}");
+	assert!(log.contains("cotter: the daemon worker panicked"), "{log:?}");
+}
+
+fn a_blocked_connected_callback_does_not_hold_the_daemon_open() {
+	check_exit_with_blocked_connection_hook("connected");
+}
+
+fn a_blocked_disconnected_callback_does_not_hold_the_daemon_open() {
+	check_exit_with_blocked_connection_hook("disconnected");
+}
+
+fn check_exit_with_blocked_connection_hook(hook: &str) {
+	let address = address(hook);
+	let mut child = spawn_direct_daemon(
+		&address,
+		&[
+			("TOKIO_WORKER_THREADS", "2"),
+			("COTTER_PROBE_BLOCK_CONNECTION_HOOK", hook),
+			("COTTER_PROBE_SHUTDOWN_DRAIN_MS", "20"),
+			("COTTER_PROBE_SHUTDOWN_ABORT_GRACE_MS", "20"),
+		],
+	);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+	block_on(async {
+		let stream =
+			cotter_transport_local::connect_application(&address).await.expect("connect to the daemon");
+		cotter::rpc::ClientConnection::connect_with(
+			stream.compat(),
+			ProbeApp::fingerprint(),
+			Limits::default(),
+		)
+		.await
+		.expect("complete the application handshake")
+	});
+	wait_for_log(&address, &format!("cotter-app-probe blocking {hook} hook"), Duration::from_secs(5));
+
+	let app = probe_client(config(&address).spawn_policy(SpawnPolicy::Never));
+	let shutdown =
+		block_on(async { tokio::time::timeout(Duration::from_secs(5), app.shutdown_daemon()).await });
+	let log = read_log(&address);
+	if !matches!(&shutdown, Ok(Ok(()))) {
+		let _ = child.kill();
+		let _ = child.wait();
+		panic!("shutdown RPC failed: {shutdown:?}\n{log}");
+	}
+	assert!(log.contains("cotter-app-probe shutdown complete"), "{log:?}");
+	let exit = wait_for_child_exit(&mut child);
+	assert!(exit.success(), "{exit:?}");
+	let _replacement =
+		cotter_transport_local::claim_application(&address).expect("endpoint released");
+}
+
+fn check_exit_with_blocking_task(
+	name: &str,
+	env: &[(&str, &str)],
+	log_marker: &str,
+	expected_exit: i32,
+) -> String {
 	let address = address(name);
 	let mut child = spawn_direct_daemon(&address, env);
 	wait_for_log(&address, log_marker, Duration::from_secs(5));
@@ -627,10 +909,11 @@ fn check_exit_with_blocking_task(name: &str, env: &[(&str, &str)], log_marker: &
 		block_on(async { tokio::time::timeout(Duration::from_secs(8), app.shutdown_daemon()).await });
 	let exit = wait_for_child_exit(&mut child);
 	shutdown.expect("shutdown deadline").expect("shutdown RPC");
-	assert!(exit.success(), "{exit:?}");
 	let log = read_log(&address);
+	assert_eq!(exit.code(), Some(expected_exit), "{exit:?}, {log:?}");
 	assert!(log.contains("cotter-app-probe shutdown complete"), "{log:?}");
 	assert!(log.contains("cotter-app-probe main state dropped"), "{log:?}");
+	log
 }
 
 fn a_one_shot_leaves_nothing_behind() {
@@ -814,6 +1097,73 @@ fn a_daemon_stalled_in_init_releases_its_endpoint() {
 	check_stalled_startup("init");
 }
 
+fn worker_setup_failure_holds_the_endpoint_during_main_state_destruction() {
+	use std::{
+		io::Write as _,
+		process::{Command, Stdio},
+	};
+
+	for (panic_at, stall) in [("fingerprint", false), ("root", false), ("root", true)] {
+		let address = address("failed-worker");
+		let log = std::fs::File::create(daemon_log_path(&address)).expect("worker failure log");
+		let mut child = Command::new(std::env::current_exe().expect("test executable"))
+			.env(cotter::DAEMON_ENV_VAR, address.to_string())
+			.env(process_cases::DAEMON_MODE, "failed-worker-setup")
+			.env("COTTER_PROBE_WORKER_PANIC_AT", panic_at)
+			.env(
+				"COTTER_PROBE_STALL_FAILED_WORKER_DROP",
+				if stall {
+					"1"
+				} else {
+					"0"
+				},
+			)
+			.stdin(Stdio::piped())
+			.stdout(log.try_clone().expect("clone log"))
+			.stderr(log)
+			.spawn()
+			.expect("spawn daemon with a worker setup failure");
+		let mut release = child.stdin.take().expect("main state release pipe");
+		wait_for_log(
+			&address,
+			"dropping failed-worker main state on the entry thread",
+			Duration::from_secs(5),
+		);
+		let check_until = Instant::now() + Duration::from_millis(250);
+		while Instant::now() < check_until {
+			let error = cotter_transport_local::claim_application(&address)
+				.err()
+				.expect("a replacement must wait for failed startup cleanup");
+			assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}");
+			std::thread::sleep(Duration::from_millis(20));
+		}
+		if !stall {
+			release.write_all(b"r").expect("let main state destruction finish");
+		}
+		let exit = wait_for_child_exit_with_timeout(&mut child, Duration::from_secs(8));
+		let log = read_log(&address);
+		assert!(log.contains("dropping failed-worker main state on the entry thread"), "{log:?}");
+		assert!(log.contains(&format!("worker setup panic at {panic_at}")), "{log:?}");
+		assert!(!log.contains("failed-worker task factory started"), "{log:?}");
+		assert_eq!(
+			exit.code(),
+			Some(if stall {
+				124
+			} else {
+				1
+			}),
+			"{exit:?}, {log:?}"
+		);
+		if !stall {
+			assert!(log.contains("cotter: the daemon worker panicked"), "{log:?}");
+			assert!(log.contains("cancelled before dropping failed-worker service"), "{log:?}");
+			assert!(log.contains("cancelled before dropping failed-worker task factory"), "{log:?}");
+		}
+		let _replacement = cotter_transport_local::claim_application(&address)
+			.expect("a replacement can claim the endpoint after the daemon exits");
+	}
+}
+
 fn check_stalled_startup(hook: &str) {
 	let address = address(hook);
 	let mut stalled = spawn_direct_daemon(&address, &[("COTTER_PROBE_STALL_STARTUP", hook)]);
@@ -910,6 +1260,48 @@ fn the_first_dial_observes_the_startup_deadline() {
 		panic!("expected a startup fault");
 	};
 	assert!(fault.message.contains("timed out waiting"), "{fault:?}");
+}
+
+#[cfg(unix)]
+fn startup_recovers_after_replacing_a_fifo_log() {
+	use std::{ffi::CString, os::unix::ffi::OsStrExt as _};
+
+	let address = address("fifo-log");
+	let log = daemon_log_path(&address);
+	let path = CString::new(log.as_os_str().as_bytes()).expect("log path");
+	// SAFETY: The path is NUL-terminated and belongs to the test directory.
+	assert_eq!(
+		unsafe { libc::mkfifo(path.as_ptr(), 0o600) },
+		0,
+		"{}",
+		std::io::Error::last_os_error()
+	);
+	let app = open_app(&address);
+	let result = block_on(async { tokio::time::timeout(Duration::from_secs(3), app.bump()).await })
+		.expect("startup must reject a FIFO before reaching the startup timeout");
+	let AppError::Protocol(fault) = result.expect_err("the daemon requires a regular log file")
+	else {
+		panic!("expected a protocol fault");
+	};
+	assert!(fault.message.contains("daemon log must be a regular file"), "{fault:?}");
+	std::fs::remove_file(&log).expect("remove FIFO");
+	std::fs::write(&log, []).expect("replace FIFO with a regular file");
+	assert_eq!(block_on(app.bump()).expect("same client starts daemon after log replacement"), 1);
+	block_on(app.shutdown_daemon()).expect("shutdown the daemon");
+	assert!(read_log(&address).contains("cotter-app-probe shutdown complete"));
+}
+
+fn an_oversized_start_timeout_returns_a_configuration_fault() {
+	let address = address("oversized-timeout");
+	let app = probe_client(config(&address).start_timeout(Duration::MAX));
+	let AppError::Protocol(startup) = block_on(app.bump()).expect_err("unrepresentable deadline")
+	else {
+		panic!("expected a protocol fault");
+	};
+	let shutdown = block_on(app.shutdown_daemon()).expect_err("unrepresentable shutdown deadline");
+	assert_eq!(startup, shutdown);
+	assert_eq!(startup.kind, FaultKind::Internal);
+	assert_eq!(startup.message, "the configured start_timeout is too large to represent a deadline");
 }
 
 fn a_daemon_that_exits_early_is_reported_with_its_output() {
@@ -1482,7 +1874,10 @@ fn control_connections_bypass_the_application_lifecycle() {
 
 fn an_unbounded_shutdown_drain_waits_for_tracked_work() {
 	let address = address("nobound");
-	let mut child = spawn_direct_daemon(&address, &[("COTTER_PROBE_SHUTDOWN_DRAIN_MS", "none")]);
+	let mut child = spawn_direct_daemon(
+		&address,
+		&[("COTTER_PROBE_SHUTDOWN_DRAIN_MS", "none"), ("COTTER_PROBE_CHECK_CLOSED_REGISTRATION", "1")],
+	);
 	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
 	let app = probe_client(config(&address).spawn_policy(SpawnPolicy::Never));
 	block_on(app.keep_alive(300)).expect("keep alive");
@@ -1494,6 +1889,7 @@ fn an_unbounded_shutdown_drain_waits_for_tracked_work() {
 		started.elapsed()
 	);
 	let log = read_log(&address);
+	assert!(log.contains("cotter-app-probe rejected late task"), "{log:?}");
 	let finished = log
 		.find("cotter-app-probe keep-alive finished")
 		.unwrap_or_else(|| panic!("tracked task did not finish: {log:?}"));
@@ -1779,6 +2175,107 @@ fn a_signal_shuts_the_daemon_down_gracefully() {
 }
 
 #[cfg(unix)]
+fn selected_signals_are_delivered_to_the_daemon_subscription() {
+	let address = address("managed-signals");
+	let mut child = daemon_command_for(&address, std::env::current_exe().expect("test executable"))
+		.env(process_cases::DAEMON_MODE, "managed-signals")
+		.spawn()
+		.expect("spawn daemon with a managed signal subscription");
+	wait_for_log(&address, "managed signal probe received SIGUSR1", Duration::from_secs(5));
+	let app = probe_client(config(&address).spawn_policy(SpawnPolicy::Never));
+	assert_eq!(block_on(app.bump()).expect("SIGUSR1 kept the daemon serving"), 1);
+
+	let pid = child.id().try_into().expect("process id");
+	let send_terminate = || {
+		// SAFETY: the test owns the live process and SIGTERM is a valid signal.
+		assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+	};
+	send_terminate();
+	wait_for_log(&address, "managed signal probe received its first SIGTERM", Duration::from_secs(5));
+	assert_eq!(block_on(app.bump()).expect("the first SIGTERM kept the daemon serving"), 2);
+	send_terminate();
+	let exit = wait_for_child_exit(&mut child);
+	let log = read_log(&address);
+	assert!(exit.success(), "{exit:?}, {log:?}");
+	assert!(log.contains("managed signal probe closed its subscription"), "{log:?}");
+	assert!(log.contains("managed signal probe dispositions restored"), "{log:?}");
+}
+
+#[cfg(unix)]
+fn invalid_and_conflicting_signal_registrations_fail_startup() {
+	for (mode, message) in [
+		("invalid-signals", "cannot be selected for daemon delivery"),
+		("conflicting-signals", "already has a non-default disposition"),
+	] {
+		let address = address(mode);
+		let mut child = daemon_command_for(&address, std::env::current_exe().expect("test executable"))
+			.env(process_cases::DAEMON_MODE, mode)
+			.spawn()
+			.expect("spawn daemon with invalid signal setup");
+		let exit = wait_for_child_exit(&mut child);
+		let log = read_log(&address);
+		assert_eq!(exit.code(), Some(1), "{exit:?}, {log:?}");
+		assert!(log.contains(message), "{log:?}");
+		assert!(log.contains("managed signal probe dispositions restored"), "{log:?}");
+		let _replacement =
+			cotter_transport_local::claim_application(&address).expect("endpoint released");
+	}
+}
+
+#[cfg(unix)]
+fn unix_default_signal_behavior_resumes_after_daemon_entry_returns() {
+	use std::{os::unix::process::ExitStatusExt as _, process::Stdio};
+
+	let address = address("signal-after-daemon");
+	let mut child = daemon_command(&address)
+		.env("COTTER_PROBE_KEEP_RUNNING_AFTER_DAEMON", "1")
+		.stdin(Stdio::piped())
+		.spawn()
+		.expect("spawn daemon with a surviving entry");
+	let app = probe_client(config(&address).spawn_policy(SpawnPolicy::Never));
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+	assert_eq!(block_on(app.bump()).expect("RPC connection ready"), 1);
+	block_on(app.shutdown_daemon()).expect("shut down daemon");
+	wait_for_log(&address, "cotter-app-probe daemon entry returned", Duration::from_secs(5));
+	assert!(child.try_wait().expect("poll surviving process").is_none());
+
+	// SAFETY: the child is still alive and owns this process ID.
+	assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) }, 0);
+	assert_eq!(wait_for_child_exit(&mut child).signal(), Some(libc::SIGINT));
+}
+
+#[cfg(unix)]
+fn a_signal_at_readiness_is_handled_before_the_watcher_can_run() {
+	use std::{io::Write as _, process::Stdio};
+
+	let address = address("signal-at-ready");
+	let mut command = daemon_command(&address);
+	command
+		.env("TOKIO_WORKER_THREADS", "1")
+		.env("COTTER_PROBE_SIGNAL_AT_READY", "1")
+		.stdin(Stdio::piped());
+	// The first-connection grace is five seconds. Only a signal can retire this daemon sooner.
+	let deadline = Instant::now() + Duration::from_secs(4);
+	let mut child = command.spawn().expect("spawn daemon with a gated worker");
+	let mut gate = child.stdin.take().expect("worker release pipe");
+	wait_for_log(
+		&address,
+		"cotter-app-probe handled signal at readiness",
+		deadline.saturating_duration_since(Instant::now()),
+	);
+	gate.write_all(b"r").expect("release the worker after delivery");
+
+	let exit = wait_for_child_exit_with_timeout(
+		&mut child,
+		deadline.saturating_duration_since(Instant::now()),
+	);
+	let log = read_log(&address);
+	assert!(exit.success(), "{exit:?}, {log:?}");
+	assert!(log.contains("cotter-app-probe main state dropped"), "{log:?}");
+	assert!(log.contains("cotter-app-probe shutdown complete"), "{log:?}");
+}
+
+#[cfg(unix)]
 fn shutdown_is_bounded_when_a_handler_wedges() {
 	use std::process::{Command, Stdio};
 
@@ -1915,6 +2412,207 @@ mod daemon_entry {
 	}
 }
 
+#[cfg(unix)]
+mod managed_signals {
+	use std::process::ExitCode;
+
+	use super::*;
+
+	struct ManagedSignals<const FIRST: i32, const SECOND: i32>(Arc<ProbeApp>);
+
+	impl<const FIRST: i32, const SECOND: i32> Application for ManagedSignals<FIRST, SECOND> {
+		type Error = AppError;
+	}
+
+	impl<const FIRST: i32, const SECOND: i32> ApplicationRpc for ManagedSignals<FIRST, SECOND> {
+		type Client = ();
+
+		fn fingerprint() -> u64 {
+			ProbeApp::fingerprint()
+		}
+
+		fn new_client(_: cotter::rpc::Proxy) {}
+
+		fn root_object(app: Arc<Self>) -> Arc<Object> {
+			ProbeApp::root_object(app.0.clone())
+		}
+
+		fn name() -> &'static str {
+			"managed-signals"
+		}
+	}
+
+	impl<const FIRST: i32, const SECOND: i32> cotter::ApplicationClient
+		for ManagedSignals<FIRST, SECOND>
+	{
+		async fn main(_: cotter::Client<Self>) -> ExitCode {
+			unreachable!("the fixture runs only as a daemon");
+		}
+	}
+
+	impl<const FIRST: i32, const SECOND: i32> ApplicationServer for ManagedSignals<FIRST, SECOND> {
+		const UNIX_SIGNALS: &'static [i32] = &[FIRST, SECOND];
+		type MainState = (cotter_app_probe::ProbeMainState, tokio::sync::broadcast::Receiver<i32>);
+
+		fn init(ctx: &mut cotter::ServerInitContext) -> Result<(Self, Self::MainState), AppError> {
+			let events = ctx.server().subscribe_signals().expect("subscribe before readiness");
+			let (app, state) = ProbeApp::init(ctx)?;
+			Ok((Self(Arc::new(app)), (state, events)))
+		}
+
+		async fn main(
+			ctx: &cotter::ServerContext,
+			(_, events): &mut Self::MainState,
+		) -> Result<(), AppError> {
+			// SAFETY: the selected SIGUSR1 handler is installed before readiness.
+			assert_eq!(unsafe { libc::raise(libc::SIGUSR1) }, 0);
+			assert_eq!(events.recv().await, Ok(libc::SIGUSR1));
+			println!("managed signal probe received SIGUSR1");
+			assert_eq!(events.recv().await, Ok(libc::SIGTERM));
+			println!("managed signal probe received its first SIGTERM");
+			assert_eq!(events.recv().await, Ok(libc::SIGTERM));
+			ctx.shutdown();
+			assert_eq!(events.recv().await, Err(tokio::sync::broadcast::error::RecvError::Closed));
+			println!("managed signal probe closed its subscription");
+			Ok(())
+		}
+	}
+
+	#[cotter::main]
+	pub async fn main() -> ExitCode {
+		let mode = std::env::var(process_cases::DAEMON_MODE).expect("managed signal probe mode");
+		let conflict = mode == "conflicting-signals";
+		let usr2 = if conflict {
+			libc::SIG_IGN
+		} else {
+			libc::SIG_DFL
+		};
+		let dispositions = [
+			(libc::SIGINT, libc::SIG_DFL),
+			(libc::SIGTERM, libc::SIG_DFL),
+			(libc::SIGUSR1, libc::SIG_DFL),
+			(libc::SIGUSR2, usr2),
+		];
+		// SAFETY: this subprocess sets known dispositions before Cotter installs any handlers.
+		for (signal, action) in dispositions {
+			assert_ne!(unsafe { libc::signal(signal, action) }, libc::SIG_ERR);
+		}
+		let result = match mode.as_str() {
+			"invalid-signals" => ManagedSignals::<{ libc::SIGKILL }, { libc::SIGUSR1 }>::run().await,
+			"conflicting-signals" => ManagedSignals::<{ libc::SIGUSR1 }, { libc::SIGUSR2 }>::run().await,
+			_ => ManagedSignals::<{ libc::SIGUSR1 }, { libc::SIGTERM }>::run().await,
+		};
+		// SAFETY: daemon mode has returned. Check that the restored action matches each original.
+		for (signal, action) in dispositions {
+			assert_eq!(unsafe { libc::signal(signal, action) }, action, "signal {signal}");
+		}
+		println!("managed signal probe dispositions restored");
+		result
+	}
+}
+
+mod failed_worker_setup {
+	use std::process::ExitCode;
+
+	use tokio_util::sync::CancellationToken;
+
+	use super::*;
+
+	struct FailedWorker {
+		_service: WaitForCancellation,
+	}
+	struct MainState(std::thread::ThreadId);
+
+	struct WaitForCancellation(&'static str, CancellationToken);
+
+	impl Drop for WaitForCancellation {
+		fn drop(&mut self) {
+			// A separate runtime lets the destructor wait even when it is called on the worker.
+			std::thread::scope(|scope| {
+				scope
+					.spawn(|| {
+						tokio::runtime::Builder::new_current_thread()
+							.build()
+							.expect("cancellation waiter runtime")
+							.block_on(self.1.cancelled());
+					})
+					.join()
+					.expect("wait for server cancellation");
+			});
+			println!("cancelled before dropping {}", self.0);
+		}
+	}
+
+	impl Drop for MainState {
+		fn drop(&mut self) {
+			use std::io::Read as _;
+
+			assert_eq!(self.0, std::thread::current().id());
+			println!("dropping failed-worker main state on the entry thread");
+			if std::env::var("COTTER_PROBE_STALL_FAILED_WORKER_DROP").as_deref() == Ok("1") {
+				loop {
+					std::thread::park();
+				}
+			}
+			std::io::stdin().read_exact(&mut [0]).expect("wait for permission to drop main state");
+		}
+	}
+
+	impl Application for FailedWorker {
+		type Error = AppError;
+	}
+
+	impl ApplicationRpc for FailedWorker {
+		type Client = ();
+
+		fn fingerprint() -> u64 {
+			if std::env::var("COTTER_PROBE_WORKER_PANIC_AT").as_deref() == Ok("fingerprint") {
+				panic!("worker setup panic at fingerprint");
+			}
+			ProbeApp::fingerprint()
+		}
+
+		fn new_client(_: cotter::rpc::Proxy) -> Self::Client {}
+
+		fn root_object(_: Arc<Self>) -> Arc<Object> {
+			panic!("worker setup panic at root");
+		}
+
+		fn name() -> &'static str {
+			"failed-worker-setup"
+		}
+	}
+
+	impl cotter::ApplicationClient for FailedWorker {
+		async fn main(_: cotter::Client<Self>) -> ExitCode {
+			unreachable!("the fixture runs only as a daemon");
+		}
+	}
+
+	impl ApplicationServer for FailedWorker {
+		const STARTUP_TIMEOUT: Duration = Duration::from_secs(3);
+		type MainState = MainState;
+
+		fn init(ctx: &mut cotter::ServerInitContext) -> Result<(Self, Self::MainState), AppError> {
+			let token = ctx.server().cancellation_token().clone();
+			let factory = WaitForCancellation("failed-worker task factory", token.clone());
+			ctx.spawn(move || {
+				println!("failed-worker task factory started");
+				async move { drop(factory) }
+			});
+			let app = Self {
+				_service: WaitForCancellation("failed-worker service", token),
+			};
+			Ok((app, MainState(std::thread::current().id())))
+		}
+	}
+
+	#[cotter::main]
+	pub async fn main() -> ExitCode {
+		FailedWorker::run().await
+	}
+}
+
 mod staggered_daemon {
 	use std::process::ExitCode;
 
@@ -1926,7 +2624,8 @@ mod staggered_daemon {
 
 	#[cotter::main]
 	pub async fn main() -> ExitCode {
-		let raw = std::env::var(DAEMON_ENV_VAR).expect("daemon marker");
+		assert_eq!(std::env::var(DAEMON_ENV_VAR).expect("daemon role marker"), "");
+		let raw = std::env::var(DAEMON_LAUNCH_ENV).expect("private launch data");
 		let (handoff, address) = raw
 			.strip_prefix("cotter-launch-v1\n")
 			.and_then(|marker| marker.split_once('\n'))
@@ -1939,7 +2638,7 @@ mod staggered_daemon {
 			// Acknowledge the private launch handoff before simulating the RPC daemon.
 			#[cfg(unix)]
 			let mut stream = {
-				use std::{os::fd::AsFd as _, os::unix::net::UnixStream};
+				use std::os::{fd::AsFd as _, unix::net::UnixStream};
 
 				assert_eq!(handoff, "stdin");
 				let inherited = std::io::stdin().as_fd().try_clone_to_owned().expect("handoff fd");
@@ -1994,29 +2693,43 @@ fn main() -> std::process::ExitCode {
 				std::process::ExitCode::FAILURE
 			}
 			Ok("staggered") => staggered_daemon::main(),
+			Ok("failed-worker-setup") => failed_worker_setup::main(),
+			#[cfg(unix)]
+			Ok("managed-signals" | "invalid-signals" | "conflicting-signals") => managed_signals::main(),
 			_ => daemon_entry::main(),
 		};
 	}
 	process_cases::run(&[
 		#[cfg(unix)]
 		case!(the_test_endpoint_directory_is_removed_on_drop),
-		#[cfg(unix)]
+		#[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
 		case!(a_relative_daemon_socket_uses_the_launch_directory),
-		#[cfg(unix)]
+		#[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
 		case!(a_relative_daemon_socket_still_works_in_a_deep_launch_directory),
-		#[cfg(unix)]
+		#[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
+		case!(a_relative_daemon_socket_can_begin_with_the_old_launch_marker),
+		#[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
 		case!(a_relative_socket_works_below_an_unsearchable_ancestor),
 		#[cfg(unix)]
+		case!(a_relative_dial_works_in_a_search_only_directory),
+		#[cfg(unix)]
 		case!(unix_autostart_restores_daemon_stdin, "check-stdin"),
+		#[cfg(all(unix, not(any(target_os = "redox", target_os = "espidf"))))]
+		case!(a_client_launches_and_logs_in_each_relative_socket_directory),
 		#[cfg(windows)]
 		case!(restricted_inferred_address_supports_autostart_and_shutdown),
 		case!(the_foreground_client_exits_with_a_pending_stdin_read),
 		case!(a_panicking_foreground_client_exits_with_a_pending_stdin_read),
 		case!(the_foreground_client_exits_if_a_pending_task_blocks_on_drop),
 		case!(block_on_reuses_one_link_across_calls),
+		case!(autostart_works_with_the_foreground_blocking_pool_occupied),
+		case!(returning_from_main_cancels_before_main_state_destruction),
+		case!(forced_shutdown_reports_a_failed_main_loop),
 		case!(shutdown_waits_for_main_thread_state_to_drop),
+		case!(cancelling_daemon_entry_shuts_down_the_worker_with_a_live_client),
 		case!(the_shutdown_hook_can_wait_for_a_task_spawned_by_main),
 		case!(daemon_retires_when_the_application_main_thread_is_blocked),
+		case!(forced_shutdown_exits_with_the_only_tokio_worker_blocked),
 		#[cfg(unix)]
 		case!(forced_shutdown_keeps_the_endpoint_claimed_until_exit),
 		case!(a_panicking_shutdown_hook_exits_with_stderr_locked),
@@ -2027,6 +2740,9 @@ fn main() -> std::process::ExitCode {
 		case!(daemon_exits_when_an_entry_runtime_blocking_task_is_still_running),
 		case!(daemon_exits_when_the_entry_runtime_blocking_pool_is_full),
 		case!(daemon_exits_when_a_worker_runtime_blocking_task_is_still_running),
+		case!(a_panicking_service_destructor_keeps_worker_shutdown_bounded),
+		case!(a_blocked_connected_callback_does_not_hold_the_daemon_open),
+		case!(a_blocked_disconnected_callback_does_not_hold_the_daemon_open),
 		case!(a_one_shot_leaves_nothing_behind),
 		case!(a_tracked_task_keeps_the_daemon_alive),
 		case!(a_held_handle_keeps_the_daemon_alive),
@@ -2037,10 +2753,14 @@ fn main() -> std::process::ExitCode {
 		case!(concurrent_clients_wait_for_the_daemon_that_claimed_the_endpoint, "broken"),
 		case!(a_daemon_stalled_in_config_releases_its_endpoint),
 		case!(a_daemon_stalled_in_init_releases_its_endpoint),
+		case!(worker_setup_failure_holds_the_endpoint_during_main_state_destruction),
 		case!(the_launching_clients_timeout_keeps_the_shared_daemon_alive, "staggered"),
 		case!(repeated_startup_timeouts_reap_launches_that_never_claim_the_endpoint, "unbound"),
 		case!(cancelling_startup_reaps_a_launch_that_never_claims_the_endpoint, "unbound"),
 		case!(the_first_dial_observes_the_startup_deadline),
+		#[cfg(unix)]
+		case!(startup_recovers_after_replacing_a_fifo_log),
+		case!(an_oversized_start_timeout_returns_a_configuration_fault),
 		case!(a_daemon_that_exits_early_is_reported_with_its_output, "broken"),
 		case!(an_idle_policy_closes_the_link_and_the_next_call_reconnects),
 		case!(an_explicit_shutdown_reconnects_to_a_fresh_daemon),
@@ -2083,6 +2803,14 @@ fn main() -> std::process::ExitCode {
 		case!(link_death_fails_in_flight_calls_and_the_next_call_reconnects),
 		#[cfg(unix)]
 		case!(a_signal_shuts_the_daemon_down_gracefully),
+		#[cfg(unix)]
+		case!(selected_signals_are_delivered_to_the_daemon_subscription),
+		#[cfg(unix)]
+		case!(invalid_and_conflicting_signal_registrations_fail_startup),
+		#[cfg(unix)]
+		case!(unix_default_signal_behavior_resumes_after_daemon_entry_returns),
+		#[cfg(unix)]
+		case!(a_signal_at_readiness_is_handled_before_the_watcher_can_run),
 		#[cfg(unix)]
 		case!(shutdown_is_bounded_when_a_handler_wedges),
 	])

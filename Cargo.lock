@@ -178,10 +178,13 @@ dependencies = [
  "cotter-rpc",
  "cotter-transport",
  "cotter-transport-local",
+ "errno",
  "futures-util",
  "getrandom 0.4.4",
  "libc",
+ "mio",
  "rustix",
+ "tempfile",
  "tokio",
  "tokio-util",
  "windows-sys 0.61.2",
@@ -246,6 +249,7 @@ name = "cotter-example-events"
 version = "0.3.0-alpha.1"
 dependencies = [
  "cotter",
+ "tempfile",
 ]
 
 [[package]]
@@ -253,6 +257,7 @@ name = "cotter-example-greet"
 version = "0.3.0-alpha.1"
 dependencies = [
  "cotter",
+ "tempfile",
 ]
 
 [[package]]
@@ -311,6 +316,7 @@ dependencies = [
  "cotter-transport-unix",
  "futures-io",
  "futures-util",
+ "tempfile",
  "tokio",
 ]
 

@@ -13,6 +13,12 @@ use cotter_transport::Address;
 #[cfg(windows)]
 pub use cotter_transport_named_pipe::{PipeListener as Listener, bind, connect};
 #[cfg(unix)]
+#[doc(hidden)]
+pub use cotter_transport_unix::{
+	EndpointMode, RuntimeEndpoint, home_application_address, read_only_runtime_home_address,
+	runtime_allows_home_fallback, runtime_application_address,
+};
+#[cfg(unix)]
 pub use cotter_transport_unix::{SocketListener as Listener, bind, connect};
 
 /// Binds an application endpoint with the current account's access policy.
