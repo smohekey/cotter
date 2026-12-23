@@ -1,5 +1,6 @@
 use std::{
 	ffi::CStr,
+	fmt::Write as _,
 	io,
 	os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
 	ptr, slice,
@@ -87,8 +88,12 @@ impl PipeIdentity {
 				..
 			}) => {
 				// Shorten only the app portion. The full SID and session still distinguish scopes.
-				let digest = format!("{:x}", Sha256::digest(app.as_bytes()));
-				PipeName::new(format!("cotter-rh-{}-{scope}", &digest[..32]))
+				let digest = Sha256::digest(app.as_bytes());
+				let mut hex = String::with_capacity(32);
+				for byte in &digest[..16] {
+					write!(hex, "{byte:02x}").expect("writing to a String succeeds");
+				}
+				PipeName::new(format!("cotter-rh-{hex}-{scope}"))
 			}
 			result => result,
 		};

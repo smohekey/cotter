@@ -17,8 +17,8 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{
-	Attribute, Error, FnArg, GenericArgument, Ident, ItemTrait, LitInt, Pat, Path, Result,
-	ReturnType, Token, TraitItem, TraitItemFn, Type, TypeParamBound, ext::IdentExt,
+	Attribute, Error, FnArg, GenericArgument, Ident, ItemTrait, LitInt, Pat, Path, ReceiverKind,
+	Result, ReturnType, Safety, Token, TraitItem, TraitItemFn, Type, TypeParamBound, ext::IdentExt,
 	parse_macro_input, parse_quote,
 };
 
@@ -84,7 +84,7 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 			"RPC traits cannot be generic: the interface fingerprint is fixed",
 		));
 	}
-	if item.auto_token.is_some() || item.unsafety.is_some() {
+	if item.modifiers.auto_token.is_some() || item.unsafety.is_some() {
 		return Err(Error::new_spanned(&item.ident, "RPC traits cannot be auto or unsafe traits"));
 	}
 	reject_cfg(&item.attrs)?;
@@ -632,7 +632,7 @@ fn parse_method(function: &TraitItemFn) -> Result<RpcMethod> {
 		return Err(Error::new_spanned(&function.sig.generics, "RPC methods cannot be generic"));
 	}
 	if function.sig.constness.is_some()
-		|| function.sig.unsafety.is_some()
+		|| !matches!(function.sig.safety, Safety::Default)
 		|| function.sig.abi.is_some()
 		|| function.sig.variadic.is_some()
 	{
@@ -649,8 +649,7 @@ fn parse_method(function: &TraitItemFn) -> Result<RpcMethod> {
 			"RPC methods take `&self` as their first parameter",
 		));
 	};
-	if receiver.reference.is_none() || receiver.mutability.is_some() || receiver.colon_token.is_some()
-	{
+	if !matches!(receiver.kind, ReceiverKind::Reference(_, _, None)) {
 		return Err(Error::new_spanned(
 			receiver,
 			"RPC methods take `&self`, not an owned or mutable receiver",
@@ -882,7 +881,7 @@ fn supertrait_registers(
 
 enum ErrorShape {
 	Unit,
-	Single(Type),
+	Single(Box<Type>),
 	Named(Vec<(Ident, Type)>),
 }
 
@@ -1118,7 +1117,7 @@ fn error_shape(fields: &syn::Fields) -> Result<ErrorShape> {
 		syn::Fields::Unnamed(fields) if fields.unnamed.is_empty() => Ok(ErrorShape::Unit),
 		syn::Fields::Unnamed(fields) if fields.unnamed.len() == 1 => {
 			reject_field_attrs(&fields.unnamed[0])?;
-			Ok(ErrorShape::Single(fields.unnamed[0].ty.clone()))
+			Ok(ErrorShape::Single(Box::new(fields.unnamed[0].ty.clone())))
 		}
 		syn::Fields::Unnamed(_) => Err(Error::new_spanned(
 			fields,
@@ -1173,6 +1172,33 @@ mod tests {
 	fn cfg_on_a_method_is_rejected() {
 		let message = error("trait T { #[cfg(any())] async fn f(&self) -> Result<(), E>; }");
 		assert!(message.contains("cfg"), "{message}");
+	}
+
+	#[test]
+	fn auto_and_unsafe_traits_are_rejected() {
+		for source in ["auto trait T {}", "unsafe trait T {}"] {
+			assert_eq!(error(source), "RPC traits cannot be auto or unsafe traits");
+		}
+	}
+
+	#[test]
+	fn unsafe_methods_are_rejected() {
+		let message = error("trait T { async unsafe fn f(&self) -> Result<(), E>; }");
+		assert_eq!(message, "RPC methods must be plain `async fn(&self, ...)`");
+	}
+
+	#[test]
+	fn methods_require_a_shared_shorthand_receiver() {
+		for receiver in ["self", "&mut self", "self: &Self"] {
+			let message = error(&format!("trait T {{ async fn f({receiver}) -> Result<(), E>; }}"));
+			assert_eq!(message, "RPC methods take `&self`, not an owned or mutable receiver");
+		}
+
+		for receiver in ["&self", "&'static self"] {
+			let method =
+				parse_str(&format!("async fn f({receiver}) -> Result<(), E>;")).expect("parse method");
+			super::parse_method(&method).expect("accept shared shorthand receiver");
+		}
 	}
 
 	#[test]
