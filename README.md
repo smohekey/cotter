@@ -342,10 +342,12 @@ needed to build the workspace.
   writer failures tear down pending calls consistently; clean closes drain handlers up to a
   deadline.
 - **Structural traits and fingerprints.** `#[rpc]` traits generate wire structs, async clients,
-  object-safe dispatch parts, and runtime fingerprints covering method ordinals, parameter/result
-  shapes, list element sizes, union discriminants, capability interface identity, and the
-  application error payload. Capability fields fingerprint interface identity plus method count to
-  avoid recursive self-fingerprinting deadlocks. Names and crate versions are excluded.
+  object-safe dispatch parts, and runtime fingerprints covering the interface's wire identity,
+  method ordinals, parameter/result shapes, list element sizes, union discriminants, capability
+  interface identity, and the application error payload. The wire identity defaults to the Rust
+  trait path. Pin the original path with `#[rpc(wire_id = "example_app::service::Service")]`
+  to preserve it across a move or rename. Capability fields fingerprint interface identity plus
+  method count to avoid recursive self-fingerprinting deadlocks.
 - **Errors cross the boundary explicitly.** `Error::encode` consumes the application error and
   `Error::decode` reconstructs it; framework failures carry a `FaultKind`. An unreadable
   application payload becomes `Undecodable` rather than disappearing. Handshake fingerprint
