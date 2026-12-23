@@ -1,5 +1,7 @@
 //! The `Error` derive: application payloads round-trip and protocol faults stay separate.
 
+use std::{error::Error as StdError, fmt};
+
 use cotter_codec::Codec;
 use cotter_rpc::{Error, Fault, FaultKind, decode_error, encode_error};
 
@@ -21,6 +23,99 @@ enum OtherError {
 	},
 	#[cotter(protocol)]
 	Protocol(Fault),
+}
+
+#[test]
+fn display_works_with_a_formatter_static_in_scope() {
+	#[allow(non_upper_case_globals)]
+	static formatter: &str = "Refused";
+
+	#[derive(Debug, Error)]
+	enum LocalError {
+		Refused,
+		#[cotter(protocol)]
+		Protocol(Fault),
+	}
+
+	assert_eq!(LocalError::Refused.to_string(), formatter);
+}
+
+#[test]
+fn application_variants_display_their_name_and_payload() {
+	for (error, expected) in [
+		(AppError::Empty, "Empty"),
+		(AppError::Missing("item".into()), r#"Missing("item")"#),
+		(
+			AppError::Refused {
+				code: 7,
+			},
+			"Refused { code: 7 }",
+		),
+	] {
+		assert_eq!(error.to_string(), expected);
+		assert!(StdError::source(&error).is_none());
+	}
+}
+
+#[derive(Debug, Error)]
+enum NamedProtocol {
+	Refused,
+	#[cotter(protocol)]
+	Protocol {
+		cause: Fault,
+	},
+}
+
+#[test]
+fn tuple_and_named_protocol_variants_display_and_chain_their_fault() {
+	let fault = Fault::disconnected("gone");
+	let tuple = AppError::Protocol(fault.clone());
+	let named = NamedProtocol::Protocol {
+		cause: fault.clone(),
+	};
+	for error in [&tuple as &dyn StdError, &named] {
+		assert_eq!(error.to_string(), fault.to_string());
+		let source = error.source().expect("protocol error has a source");
+		assert_eq!(source.downcast_ref::<Fault>(), Some(&fault));
+	}
+}
+
+#[derive(Debug, PartialEq, Eq, Error)]
+#[cotter(no_std_error)]
+enum CustomError {
+	Refused,
+	#[cotter(protocol)]
+	Protocol(Fault),
+}
+
+impl fmt::Display for CustomError {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.write_str("custom error")
+	}
+}
+
+impl StdError for CustomError {}
+
+#[test]
+fn opting_out_preserves_manual_implementations_and_rpc_encoding() {
+	let error = decode_error::<CustomError>(encode_error(CustomError::Refused));
+	assert_eq!(error, CustomError::Refused);
+	assert_eq!(error.to_string(), "custom error");
+	assert!(StdError::source(&error).is_none());
+}
+
+#[test]
+fn opting_out_allows_an_error_without_debug() {
+	#[derive(Error)]
+	#[cotter(no_std_error)]
+	enum WireError {
+		Refused,
+		#[cotter(protocol)]
+		Protocol(Fault),
+	}
+
+	let error = decode_error::<WireError>(encode_error(WireError::Refused));
+	assert!(matches!(error, WireError::Refused));
 }
 
 #[test]

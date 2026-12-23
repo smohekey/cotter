@@ -27,6 +27,11 @@ use syn::{
 /// Exactly one variant is marked `#[cotter(protocol)]` and carries a `Fault`; every other variant
 /// is an application error whose payload is encoded with the codec. Variant ordinals are
 /// declaration order.
+///
+/// The enum also implements [`std::fmt::Display`] and [`std::error::Error`]. Application
+/// variants use the enum's `Debug` formatting. The protocol variant displays its `Fault`
+/// and exposes it as the error source. Derive or implement `Debug` on the enum, or add
+/// `#[cotter(no_std_error)]` to omit both standard trait implementations.
 #[proc_macro_derive(Error, attributes(cotter))]
 pub fn derive_error(input: TokenStream) -> TokenStream {
 	let input = parse_macro_input!(input as syn::DeriveInput);
@@ -898,6 +903,21 @@ fn expand_error(input: syn::DeriveInput) -> Result<TokenStream2> {
 		return Err(Error::new_spanned(&input, "`#[derive(Error)]` applies to enums"));
 	};
 
+	let mut no_std_error = false;
+	for attribute in input.attrs.iter().filter(|attr| attr.path().is_ident("cotter")) {
+		let options = attribute
+			.parse_args_with(syn::punctuated::Punctuated::<syn::Meta, Token![,]>::parse_terminated)?;
+		for option in options.into_iter().filter(|option| option.path().is_ident("no_std_error")) {
+			if !matches!(option, syn::Meta::Path(_)) {
+				return Err(Error::new_spanned(option, "`no_std_error` takes no arguments"));
+			}
+			if no_std_error {
+				return Err(Error::new_spanned(option, "duplicate `no_std_error` attribute"));
+			}
+			no_std_error = true;
+		}
+	}
+
 	let mut app: Vec<(Ident, ErrorShape)> = Vec::new();
 	let mut protocol: Option<(Ident, ErrorShape)> = None;
 	for variant in &data.variants {
@@ -1043,17 +1063,7 @@ fn expand_error(input: syn::DeriveInput) -> Result<TokenStream2> {
 		quote! { #wire::__COTTER_RESERVED => ::std::result::Result::Err(#rpc::Fault::undecodable(reader.app.to_vec())) }
 	});
 
-	let protocol_encode = match &protocol_shape {
-		ErrorShape::Single(_) => quote! {
-			Self::#protocol_ident(fault) => out.protocol(&fault)
-		},
-		ErrorShape::Named(fields) if fields.len() == 1 => {
-			let field = &fields[0].0;
-			quote! { Self::#protocol_ident { #field: fault } => out.protocol(&fault) }
-		}
-		_ => unreachable!("the protocol shape was validated"),
-	};
-	let protocol_from = match &protocol_shape {
+	let protocol_variant = match &protocol_shape {
 		ErrorShape::Single(_) => quote! { Self::#protocol_ident(fault) },
 		ErrorShape::Named(fields) if fields.len() == 1 => {
 			let field = &fields[0].0;
@@ -1061,6 +1071,27 @@ fn expand_error(input: syn::DeriveInput) -> Result<TokenStream2> {
 		}
 		_ => unreachable!("the protocol shape was validated"),
 	};
+	let standard_error = (!no_std_error).then(|| {
+		quote! {
+			impl ::std::fmt::Display for #name {
+				fn fmt(&self, __cotter_formatter: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+					match self {
+						#protocol_variant => ::std::fmt::Display::fmt(fault, __cotter_formatter),
+						_ => ::std::fmt::Debug::fmt(self, __cotter_formatter),
+					}
+				}
+			}
+
+			impl ::std::error::Error for #name {
+				fn source(&self) -> ::std::option::Option<&(dyn ::std::error::Error + 'static)> {
+					match self {
+						#protocol_variant => ::std::option::Option::Some(fault),
+						_ => ::std::option::Option::None,
+					}
+				}
+			}
+		}
+	});
 
 	Ok(quote! {
 		#[doc(hidden)]
@@ -1083,7 +1114,7 @@ fn expand_error(input: syn::DeriveInput) -> Result<TokenStream2> {
 
 			fn encode(self, out: &mut #rpc::ErrorEncoder) {
 				match self {
-					#protocol_encode,
+					#protocol_variant => out.protocol(&fault),
 					#(#encode_arms),*
 				}
 			}
@@ -1105,9 +1136,11 @@ fn expand_error(input: syn::DeriveInput) -> Result<TokenStream2> {
 			}
 
 			fn from_protocol(fault: #rpc::Fault) -> Self {
-				#protocol_from
+				#protocol_variant
 			}
 		}
+
+		#standard_error
 	})
 }
 

@@ -19,6 +19,9 @@
   (by default `.cotter-<application name>`). Ensure that home supports Unix sockets and the
   path fits the system limit. Explicit addresses are still available through
   `ApplicationConfig::address`.
+- Enums that derive `cotter::rpc::Error` now implement `Display` and `std::error::Error`.
+  Derive or implement `Debug` for the enum. Add `#[cotter(no_std_error)]` to keep manual
+  standard trait implementations or to use the RPC derive on an enum without `Debug`.
 
 ## From 0.1 to Cotter 0.2
 
