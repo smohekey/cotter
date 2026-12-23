@@ -1355,7 +1355,7 @@ impl DialFailure {
 				"the daemon endpoint at {address} is busy: {error}"
 			)));
 		}
-		if error.kind() == io::ErrorKind::ConnectionAborted {
+		if matches!(error.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset) {
 			return Self::Handshake(Fault::disconnected(format!(
 				"the daemon connection at {address} closed before RPC: {error}"
 			)));
@@ -1688,6 +1688,33 @@ mod tests {
 		.expect("shutdown finishes after finding the fallback daemon")
 		.unwrap();
 		assert_eq!(state.phase(), ShutdownPhase::Done);
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn shutdown_retries_a_reset_before_the_control_handshake() {
+		use std::sync::{
+			Arc,
+			atomic::{AtomicUsize, Ordering},
+		};
+
+		use crate::{ApplicationConfig, daemon::tests::TestApp};
+
+		let address = Address::unix_socket("/runtime/daemon.sock").unwrap();
+		let mut link = super::LazyLink::<TestApp>::new(ApplicationConfig::new().address(address));
+		let attempts = Arc::new(AtomicUsize::new(0));
+		let dial_attempts = attempts.clone();
+		link.unix_socket_work.test_connect = Some(Arc::new(move |_| {
+			let kind = match dial_attempts.fetch_add(1, Ordering::Relaxed) {
+				0 => io::ErrorKind::ConnectionReset,
+				1 => io::ErrorKind::ConnectionRefused,
+				_ => panic!("shutdown should stop dialing after the listener is gone"),
+			};
+			Err(kind.into())
+		}));
+
+		link.shutdown_daemon().await.expect("the daemon finished shutting down");
+		assert_eq!(attempts.load(Ordering::Relaxed), 2);
 	}
 
 	#[cfg(unix)]
