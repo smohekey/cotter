@@ -1,0 +1,3 @@
+[default.extend-identifiers]
+nto = "nto" # Rust target_os for QNX on older compilers
+WRONLY = "WRONLY" # rustix open flag

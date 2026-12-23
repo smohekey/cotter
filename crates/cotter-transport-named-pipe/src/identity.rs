@@ -11,7 +11,7 @@ use tokio::net::windows::named_pipe::{NamedPipeClient, NamedPipeServer, ServerOp
 use windows_sys::{
 	Wdk::System::SystemServices::RtlUpcaseUnicodeChar,
 	Win32::{
-		Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LocalFree},
+		Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, INVALID_HANDLE_VALUE, LocalFree},
 		Security::{
 			ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
 			Authorization::{
@@ -22,8 +22,14 @@ use windows_sys::{
 			INHERIT_ONLY_ACE, IsValidAcl, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES,
 			TOKEN_QUERY, TOKEN_USER, TokenSessionId, TokenUser,
 		},
+		Storage::FileSystem::{
+			FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX,
+		},
 		System::{
-			Pipes::GetNamedPipeServerSessionId,
+			Pipes::{
+				CreateNamedPipeW, GetNamedPipeServerSessionId, PIPE_READMODE_BYTE,
+				PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+			},
 			SystemServices::ACCESS_ALLOWED_ACE_TYPE,
 			Threading::{GetCurrentProcess, OpenProcessToken},
 		},
@@ -63,7 +69,7 @@ impl PipeIdentity {
 		})
 	}
 
-	/// String form of the account SID.
+	/// The Windows account SID from the process token.
 	pub fn sid(&self) -> &str {
 		&self.sid
 	}
@@ -94,8 +100,37 @@ impl PipeIdentity {
 		options: &ServerOptions,
 		name: &str,
 	) -> io::Result<NamedPipeServer> {
+		create_pipe_with_sddl(options, name, &self.pipe_sddl())
+	}
+
+	pub(super) fn claim_pipe(&self, name: &str) -> io::Result<OwnedHandle> {
+		let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+		with_pipe_security(&self.pipe_sddl(), |attributes| {
+			// Use the same mode and buffer sizes as the worker's ServerOptions.
+			// SAFETY: The name is nul-terminated and the attributes live through the call.
+			let handle = unsafe {
+				CreateNamedPipeW(
+					name.as_ptr(),
+					PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+					PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
+					PIPE_UNLIMITED_INSTANCES,
+					65536,
+					65536,
+					0,
+					attributes,
+				)
+			};
+			if handle == INVALID_HANDLE_VALUE {
+				return Err(io::Error::last_os_error());
+			}
+			// SAFETY: CreateNamedPipeW returned a new handle owned by this process.
+			Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+		})
+	}
+
+	fn pipe_sddl(&self) -> String {
 		// Explicitly set the owner even when the token's default owner is an administrator group.
-		create_pipe_with_sddl(options, name, &format!("O:{}D:P(A;;GA;;;{})", self.sid, self.sid))
+		format!("O:{}D:P(A;;GA;;;{})", self.sid, self.sid)
 	}
 
 	pub(super) fn verify(&self, client: &NamedPipeClient) -> io::Result<()> {
@@ -200,19 +235,23 @@ fn create_pipe_with_sddl(
 	name: &str,
 	sddl: &str,
 ) -> io::Result<NamedPipeServer> {
+	with_pipe_security(sddl, |attributes| {
+		// SAFETY: The descriptor and attributes live through the synchronous create call.
+		unsafe { options.create_with_security_attributes_raw(name, attributes.cast()) }
+	})
+}
+
+fn with_pipe_security<T>(
+	sddl: &str,
+	create: impl FnOnce(*mut SECURITY_ATTRIBUTES) -> io::Result<T>,
+) -> io::Result<T> {
 	let descriptor = LocalAllocation::from_sddl(sddl)?;
 	let mut attributes = SECURITY_ATTRIBUTES {
 		nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
 		lpSecurityDescriptor: descriptor.0,
 		bInheritHandle: 0,
 	};
-	// SAFETY: The descriptor and attributes live through the synchronous create call.
-	unsafe {
-		options.create_with_security_attributes_raw(
-			name,
-			(&mut attributes as *mut SECURITY_ATTRIBUTES).cast(),
-		)
-	}
+	create(&mut attributes)
 }
 
 fn canonical_app_name(name: &PipeName) -> io::Result<String> {
@@ -328,6 +367,17 @@ mod tests {
 	use windows_sys::Win32::Security::{GetSecurityDescriptorDacl, GetSecurityDescriptorOwner};
 
 	#[test]
+	fn application_endpoint_includes_the_current_account_and_session() -> io::Result<()> {
+		let identity = PipeIdentity::current()?;
+		assert!(identity.sid().starts_with("S-1-"));
+		assert_eq!(
+			crate::application_address("example")?.to_string(),
+			format!(r"\\.\pipe\example-cotter-restricted-{}-{}", identity.sid(), identity.session())
+		);
+		Ok(())
+	}
+
+	#[test]
 	fn inferred_names_distinguish_accounts_and_sessions() {
 		let app = PipeName::new("example").unwrap();
 		let mut identity = PipeIdentity {
@@ -367,9 +417,9 @@ mod tests {
 	#[tokio::test]
 	async fn long_unicode_case_variants_dial_the_same_restricted_pipe() -> io::Result<()> {
 		let prefix = format!("cotter-case-{}-{}", std::process::id(), "a".repeat(220));
-		let upper = crate::scope_default_address(Address::named_pipe(format!("{prefix}É")).unwrap())?;
-		let lower = crate::scope_default_address(Address::named_pipe(format!("{prefix}é")).unwrap())?;
-		let other = crate::scope_default_address(Address::named_pipe(format!("{prefix}e")).unwrap())?;
+		let upper = crate::application_address(&format!("{prefix}É"))?;
+		let lower = crate::application_address(&format!("{prefix}é"))?;
+		let other = crate::application_address(&format!("{prefix}e"))?;
 		assert!(matches!(&upper, Address::NamedPipe(name) if name.as_str().starts_with("cotter-rh-")));
 		assert_eq!(upper, lower);
 		assert_ne!(upper, other);
@@ -441,7 +491,7 @@ mod tests {
 		let address = Address::named_pipe(format!("cotter-dacl-test-{}", std::process::id())).unwrap();
 		let name = address.to_string();
 		let identity = PipeIdentity::current()?;
-		let sddl = format!("O:{}D:P(A;;GA;;;{})(A;;GR;;;WD)", identity.sid(), identity.sid());
+		let sddl = format!("O:{0}D:P(A;;GA;;;{0})(A;;GR;;;WD)", identity.sid);
 		let mut options = ServerOptions::new();
 		options.first_pipe_instance(true);
 		let _server = create_pipe_with_sddl(&options, &name, &sddl)?;

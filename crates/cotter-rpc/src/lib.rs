@@ -69,7 +69,6 @@ pub mod __private {
 	pub use crate::daemon_control::{
 		decode_control_empty, decode_control_status, encode_control_empty, encode_control_status,
 	};
-	pub use crate::wire::{decode_envelope, decode_fault};
 	pub use cotter_codec;
 	pub use cotter_codec::__private::capnp;
 }

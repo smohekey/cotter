@@ -110,6 +110,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "cfg_aliases"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
+
+[[package]]
 name = "clap"
 version = "4.6.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -166,29 +172,40 @@ dependencies = [
 
 [[package]]
 name = "cotter"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter-derive",
  "cotter-rpc",
  "cotter-transport",
  "cotter-transport-local",
+ "errno",
+ "futures-util",
+ "getrandom 0.4.4",
+ "libc",
+ "mio",
  "rustix",
+ "tempfile",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "cotter-app-probe"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter",
+ "cotter-transport-local",
+ "libc",
+ "tempfile",
  "tokio",
  "tokio-util",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "cotter-codec"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "capnp",
  "cotter-codec-derive",
@@ -198,7 +215,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-codec-derive"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "convert_case",
  "proc-macro-crate",
@@ -209,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-derive"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "convert_case",
  "proc-macro-crate",
@@ -220,29 +237,32 @@ dependencies = [
 
 [[package]]
 name = "cotter-example-counter"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "clap",
  "cotter",
+ "tempfile",
 ]
 
 [[package]]
 name = "cotter-example-events"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter",
+ "tempfile",
 ]
 
 [[package]]
 name = "cotter-example-greet"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter",
+ "tempfile",
 ]
 
 [[package]]
 name = "cotter-facade-probe"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter",
  "cotter-codec",
@@ -250,7 +270,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-rpc"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter-codec",
  "cotter-rpc-derive",
@@ -263,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-rpc-derive"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "convert_case",
  "proc-macro-crate",
@@ -274,14 +294,14 @@ dependencies = [
 
 [[package]]
 name = "cotter-rpc-probe"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter-rpc",
 ]
 
 [[package]]
 name = "cotter-transport"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "futures-io",
  "thiserror",
@@ -289,19 +309,20 @@ dependencies = [
 
 [[package]]
 name = "cotter-transport-local"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter-transport",
  "cotter-transport-named-pipe",
  "cotter-transport-unix",
  "futures-io",
  "futures-util",
+ "tempfile",
  "tokio",
 ]
 
 [[package]]
 name = "cotter-transport-named-pipe"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter-transport",
  "futures-io",
@@ -313,11 +334,14 @@ dependencies = [
 
 [[package]]
 name = "cotter-transport-unix"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter-transport",
  "fs4",
  "futures-io",
+ "nix",
+ "rustix",
+ "tempfile",
  "tokio",
  "tokio-util",
 ]
@@ -545,6 +569,18 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nix"
+version = "0.31.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
 ]
 
 [[package]]

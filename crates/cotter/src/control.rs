@@ -20,6 +20,8 @@ use cotter_rpc::{
 	fingerprint::Fingerprinter,
 };
 use tokio_util::sync::CancellationToken;
+#[cfg(unix)]
+use {std::sync::Mutex, tokio::sync::broadcast};
 
 /// How often `shutdown_daemon` checks the shutdown status while cleanup is running.
 pub(crate) const STATUS_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -90,6 +92,8 @@ pub(crate) struct ShutdownState {
 	phase: AtomicU8,
 	cancellation: CancellationToken,
 	instance: u64,
+	#[cfg(unix)]
+	signals: Mutex<Option<broadcast::Sender<i32>>>,
 }
 
 impl ShutdownState {
@@ -98,6 +102,26 @@ impl ShutdownState {
 			phase: AtomicU8::new(ShutdownPhase::Running as u8),
 			cancellation: CancellationToken::new(),
 			instance: instance_fingerprint(),
+			#[cfg(unix)]
+			signals: Mutex::new(None),
+		}
+	}
+
+	#[cfg(unix)]
+	pub(crate) fn enable_signal_events(&self) {
+		*self.signals.lock().unwrap() = Some(broadcast::channel(32).0);
+	}
+
+	#[cfg(unix)]
+	pub(crate) fn subscribe_signals(&self) -> Option<broadcast::Receiver<i32>> {
+		self.signals.lock().unwrap().as_ref().map(broadcast::Sender::subscribe)
+	}
+
+	#[cfg(unix)]
+	pub(crate) fn publish_signal(&self, signal: i32) {
+		let sender = self.signals.lock().unwrap().clone();
+		if let Some(sender) = sender {
+			let _ = sender.send(signal);
 		}
 	}
 
@@ -117,11 +141,21 @@ impl ShutdownState {
 		ShutdownPhase::from_raw(self.phase.load(Ordering::SeqCst)).unwrap_or(ShutdownPhase::Done)
 	}
 
+	/// Closes admission without waking cancellation waiters.
+	pub(crate) fn close_admission(&self) -> bool {
+		self.phase.fetch_max(ShutdownPhase::ShuttingDown as u8, Ordering::SeqCst)
+			< ShutdownPhase::Done as u8
+	}
+
 	/// Enters graceful shutdown. Idempotent and never regresses from `Done`.
 	pub(crate) fn request_shutdown(&self) {
-		let previous = self.phase.fetch_max(ShutdownPhase::ShuttingDown as u8, Ordering::SeqCst);
-		if previous < ShutdownPhase::Done as u8 {
+		if self.close_admission() {
 			self.cancellation.cancel();
+			#[cfg(unix)]
+			{
+				let signals = self.signals.lock().unwrap().take();
+				drop(signals);
+			}
 		}
 	}
 

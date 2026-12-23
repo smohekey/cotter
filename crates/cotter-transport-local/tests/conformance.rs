@@ -2,19 +2,29 @@
 
 use std::time::Duration;
 
-use cotter_transport::Address;
-use cotter_transport::Listener;
+use cotter_transport::{Address, Listener};
 use cotter_transport_local::{bind, connect, default_address, parse_address};
 use futures_util::io::{AsyncReadExt, AsyncWriteExt};
 
-fn address(name: &str) -> Address {
-	let app = format!("cotter-tc-{}-{name}", std::process::id());
-	default_address(&app).expect("valid test address")
+#[cfg(unix)]
+fn address(name: &str) -> (Address, tempfile::TempDir) {
+	let directory = tempfile::Builder::new()
+		.prefix(&format!("cotter-tc-{name}-"))
+		.tempdir_in("/tmp")
+		.expect("test socket directory");
+	let address = Address::unix_socket(directory.path().join("daemon.sock")).expect("socket path");
+	(address, directory)
+}
+
+#[cfg(windows)]
+fn address(name: &str) -> (Address, ()) {
+	let pipe = format!("cotter-tc-{}-{name}", std::process::id());
+	(Address::named_pipe(pipe).expect("test pipe name"), ())
 }
 
 #[tokio::test]
-async fn default_and_parse_address_round_trip() {
-	let address = address("parse");
+async fn parse_address_round_trip() {
+	let (address, _directory) = address("parse");
 	assert_eq!(parse_address(&address.to_string()).expect("parse"), address);
 
 	assert!(default_address("").is_err());
@@ -23,7 +33,7 @@ async fn default_and_parse_address_round_trip() {
 
 #[tokio::test]
 async fn bind_prepare_accept_and_connect_round_trip() {
-	let address = address("roundtrip");
+	let (address, _directory) = address("roundtrip");
 	let mut listener = bind(&address).expect("bind");
 	listener.prepare().expect("prepare");
 
@@ -47,7 +57,7 @@ async fn bind_prepare_accept_and_connect_round_trip() {
 
 #[tokio::test]
 async fn multiple_connections_are_accepted_in_order() {
-	let address = address("multiple");
+	let (address, _directory) = address("multiple");
 	let mut listener = bind(&address).expect("bind");
 	listener.prepare().expect("prepare");
 
@@ -78,7 +88,7 @@ async fn multiple_connections_are_accepted_in_order() {
 
 #[tokio::test]
 async fn a_second_listener_cannot_claim_the_same_address() {
-	let address = address("single");
+	let (address, _directory) = address("single");
 	let mut first = bind(&address).expect("first bind");
 	first.prepare().expect("first prepare");
 
@@ -91,7 +101,7 @@ async fn a_second_listener_cannot_claim_the_same_address() {
 
 #[tokio::test]
 async fn an_address_can_be_rebound_after_the_listener_drops() {
-	let address = address("rebind");
+	let (address, _directory) = address("rebind");
 	{
 		let mut listener = bind(&address).expect("first bind");
 		listener.prepare().expect("first prepare");

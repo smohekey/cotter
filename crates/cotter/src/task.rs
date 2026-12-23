@@ -3,10 +3,7 @@
 use std::{
 	collections::HashMap,
 	future::Future,
-	sync::{
-		Arc, Mutex,
-		atomic::{AtomicU64, Ordering},
-	},
+	sync::{Arc, Mutex},
 	time::Duration,
 };
 
@@ -16,9 +13,14 @@ use tokio::{
 	task::{AbortHandle, JoinHandle},
 };
 
+use crate::{
+	app::{InitialTask, SpawnError},
+	control::{ShutdownPhase, ShutdownState},
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct LifecycleState {
-	/// Open connections plus tasks spawned through `StartContext::spawn`.
+	/// Open connections plus tasks spawned through `ServerContext::spawn`.
 	pub work: usize,
 	/// Whether at least one connection has completed the handshake.
 	pub served: bool,
@@ -27,39 +29,53 @@ pub(crate) struct LifecycleState {
 /// Tracks open connections and application-spawned work, and owns the abort handles for forced
 /// shutdown after the graceful deadline.
 pub(crate) struct Tracker {
-	state: Mutex<LifecycleState>,
+	shutdown: Arc<ShutdownState>,
+	state: Mutex<TrackedWork>,
 	watch: watch::Sender<LifecycleState>,
-	aborts: Mutex<HashMap<u64, AbortHandle>>,
-	next_task: AtomicU64,
 	handle: Handle,
 }
 
+struct TrackedWork {
+	lifecycle: LifecycleState,
+	aborts: HashMap<u64, AbortHandle>,
+	next_task: u64,
+}
+
+impl TrackedWork {
+	fn next_id(&mut self) -> u64 {
+		let id = self.next_task;
+		self.next_task = id.wrapping_add(1);
+		id
+	}
+}
+
 impl Tracker {
-	pub(crate) fn new() -> Arc<Self> {
-		let (watch, _) = watch::channel(LifecycleState {
+	pub(crate) fn new(shutdown: Arc<ShutdownState>) -> Arc<Self> {
+		let lifecycle = LifecycleState {
 			work: 0,
 			served: false,
-		});
+		};
+		let (watch, _) = watch::channel(lifecycle);
 		Arc::new(Self {
-			state: Mutex::new(LifecycleState {
-				work: 0,
-				served: false,
+			shutdown,
+			state: Mutex::new(TrackedWork {
+				lifecycle,
+				aborts: HashMap::new(),
+				next_task: 0,
 			}),
 			watch,
-			aborts: Mutex::new(HashMap::new()),
-			next_task: AtomicU64::new(0),
 			handle: Handle::current(),
 		})
 	}
 
 	pub(crate) fn has_served(&self) -> bool {
-		self.state.lock().unwrap().served
+		self.state.lock().unwrap().lifecycle.served
 	}
 
 	fn update(&self, change: impl FnOnce(&mut LifecycleState)) {
 		let mut state = self.state.lock().unwrap();
-		change(&mut state);
-		self.watch.send_replace(*state);
+		change(&mut state.lifecycle);
+		self.watch.send_replace(state.lifecycle);
 	}
 
 	pub(crate) fn mark_served(&self) {
@@ -68,9 +84,8 @@ impl Tracker {
 
 	/// Counts pending work until the returned guard is dropped.
 	///
-	/// Used for an accepted connection while its handshake is being classified. The task can drop
-	/// the guard to stop counting once it has either spawned tracked application work or decided
-	/// the connection is a control connection and therefore untracked.
+	/// Keeps the daemon alive while a socket is being classified. An application connection
+	/// promotes this guard before replying to its handshake.
 	pub(crate) fn begin_work(self: &Arc<Self>) -> WorkGuard {
 		self.update(|state| state.work += 1);
 		WorkGuard {
@@ -79,47 +94,77 @@ impl Tracker {
 		}
 	}
 
-	/// Spawns a task that counts as work until it finishes, crashes, or is aborted.
-	pub(crate) fn spawn<F>(self: &Arc<Self>, future: F) -> JoinHandle<F::Output>
+	/// Schedules work already registered during application initialization.
+	pub(crate) fn spawn_initial(self: &Arc<Self>, future: InitialTask) {
+		self.spawn_locked(&mut self.state.lock().unwrap(), future);
+	}
+
+	/// Admits tracked work only while the daemon is running.
+	pub(crate) fn spawn<F>(self: &Arc<Self>, future: F) -> Result<JoinHandle<F::Output>, SpawnError>
 	where
 		F: Future + Send + 'static,
 		F::Output: Send + 'static,
 	{
-		let id = self.next_task.fetch_add(1, Ordering::Relaxed);
+		let mut state = self.state.lock().unwrap();
+		if !self.is_admitting() {
+			return Err(SpawnError);
+		}
+		Ok(self.spawn_locked(&mut state, future))
+	}
+
+	fn is_admitting(&self) -> bool {
+		self.shutdown.phase() == ShutdownPhase::Running && !self.shutdown.is_cancelled()
+	}
+
+	fn spawn_locked<F>(self: &Arc<Self>, state: &mut TrackedWork, future: F) -> JoinHandle<F::Output>
+	where
+		F: Future + Send + 'static,
+		F::Output: Send + 'static,
+	{
+		let id = state.next_id();
+		state.lifecycle.work += 1;
 		let guard = TaskGuard {
 			tracker: self.clone(),
 			id,
 		};
-		self.update(|state| state.work += 1);
 
-		// Hold the abort table while spawning and inserting, so a task that finishes immediately
-		// cannot remove its entry before it is inserted.
-		let mut aborts = self.aborts.lock().unwrap();
+		// The drain and abort pass take this same lock before reading the work state.
 		let handle = self.handle.spawn(async move {
 			let _guard = guard;
 			future.await
 		});
-		aborts.insert(id, handle.abort_handle());
+		state.aborts.insert(id, handle.abort_handle());
+		self.watch.send_replace(state.lifecycle);
 		handle
 	}
 
 	/// Aborts every tracked task, used only after the graceful shutdown deadline expires.
 	pub(crate) fn abort_all(&self) {
 		let handles: Vec<_> = {
-			let mut aborts = self.aborts.lock().unwrap();
-			aborts.drain().map(|(_, handle)| handle).collect()
+			let mut state = self.state.lock().unwrap();
+			state.aborts.drain().map(|(_, handle)| handle).collect()
 		};
 		for handle in handles {
 			handle.abort();
 		}
 	}
 
-	/// Waits until at least one connection has been served and no work remains.
-	pub(crate) async fn wait_done(&self) {
+	fn close_admission_if(&self, idle: impl FnOnce(LifecycleState) -> bool) -> bool {
+		let state = self.state.lock().unwrap();
+		if !idle(state.lifecycle) {
+			return false;
+		}
+		// Commit to retirement under the task admission lock. The accept loop publishes
+		// cancellation once it has left this lock.
+		self.shutdown.close_admission();
+		true
+	}
+
+	/// Closes admission once a connection has been served and no work remains.
+	pub(crate) async fn retire_when_idle(&self) {
 		let mut watch = self.watch.subscribe();
 		loop {
-			let state = *watch.borrow_and_update();
-			if state.served && state.work == 0 {
+			if self.close_admission_if(|state| state.served && state.work == 0) {
 				return;
 			}
 			if watch.changed().await.is_err() {
@@ -132,7 +177,9 @@ impl Tracker {
 	pub(crate) async fn wait_empty(&self) {
 		let mut watch = self.watch.subscribe();
 		loop {
-			if watch.borrow_and_update().work == 0 {
+			// A task may have passed the shutdown check before cancellation and still
+			// be registering. Read the count under the admission lock.
+			if self.state.lock().unwrap().lifecycle.work == 0 {
 				return;
 			}
 			if watch.changed().await.is_err() {
@@ -141,11 +188,11 @@ impl Tracker {
 		}
 	}
 
-	/// Resolves after `grace` only if no connection has completed its handshake.
+	/// Closes admission after `grace` if no connection has completed its handshake.
 	///
 	/// Once a connection has been served this future stays pending forever, so it can be used as
 	/// an unguarded `select!` branch without the branch becoming ready later.
-	pub(crate) async fn wait_never_served(&self, grace: Duration) {
+	pub(crate) async fn retire_if_unserved(&self, grace: Duration) {
 		let mut watch = self.watch.subscribe();
 		if watch.borrow_and_update().served || self.has_served() {
 			std::future::pending::<()>().await;
@@ -156,10 +203,10 @@ impl Tracker {
 			tokio::select! {
 				biased;
 				_ = &mut sleep => {
-					if self.has_served() {
-						std::future::pending::<()>().await;
+					if self.close_admission_if(|state| !state.served) {
+						return;
 					}
-					return;
+					std::future::pending::<()>().await;
 				}
 				changed = watch.changed() => {
 					if changed.is_err() {
@@ -179,6 +226,23 @@ pub(crate) struct WorkGuard {
 	active: bool,
 }
 
+impl WorkGuard {
+	/// Admits this connection under the same lock that protects the shutdown drain.
+	pub(crate) fn admit(mut self, abort: AbortHandle) -> Option<TaskGuard> {
+		let mut state = self.tracker.state.lock().unwrap();
+		if !self.tracker.is_admitting() {
+			return None;
+		}
+		let id = state.next_id();
+		state.aborts.insert(id, abort);
+		self.active = false;
+		Some(TaskGuard {
+			tracker: self.tracker.clone(),
+			id,
+		})
+	}
+}
+
 impl Drop for WorkGuard {
 	fn drop(&mut self) {
 		if self.active {
@@ -188,27 +252,30 @@ impl Drop for WorkGuard {
 	}
 }
 
-struct TaskGuard {
+pub(crate) struct TaskGuard {
 	tracker: Arc<Tracker>,
 	id: u64,
 }
 
 impl Drop for TaskGuard {
 	fn drop(&mut self) {
-		self.tracker.aborts.lock().unwrap().remove(&self.id);
-		self.tracker.update(|state| state.work = state.work.saturating_sub(1));
+		let mut state = self.tracker.state.lock().unwrap();
+		state.aborts.remove(&self.id);
+		state.lifecycle.work = state.lifecycle.work.saturating_sub(1);
+		self.tracker.watch.send_replace(state.lifecycle);
 	}
 }
 
 #[cfg(test)]
 mod tests {
-	use std::time::Duration;
+	use std::{sync::Arc, time::Duration};
 
 	use super::Tracker;
+	use crate::control::ShutdownState;
 
 	#[tokio::test]
 	async fn spawning_from_a_plain_thread_uses_the_stored_handle() {
-		let tracker = Tracker::new();
+		let tracker = Tracker::new(Arc::new(ShutdownState::new()));
 		let thread_tracker = tracker.clone();
 		let handle = std::thread::spawn(move || {
 			thread_tracker.spawn(async {
@@ -217,22 +284,44 @@ mod tests {
 			})
 		})
 		.join()
-		.expect("thread");
+		.expect("thread")
+		.expect("accepted task");
 		assert_eq!(handle.await.expect("tracked task"), 7);
 		assert!(!tracker.has_served());
 	}
 
+	#[tokio::test]
+	async fn shutdown_closes_registration_and_waits_for_accepted_work() {
+		let shutdown = Arc::new(ShutdownState::new());
+		let tracker = Tracker::new(shutdown.clone());
+		let (finish, finished) = tokio::sync::oneshot::channel();
+		let task = tracker.spawn(finished).expect("accept work before shutdown");
+		shutdown.request_shutdown();
+		assert!(tracker.spawn(std::future::ready(())).is_err());
+
+		let drained = tracker.wait_empty();
+		tokio::pin!(drained);
+		assert!(futures_util::poll!(drained.as_mut()).is_pending());
+		finish.send(()).expect("finish accepted work");
+		task.await.expect("join accepted work").expect("work finished");
+		drained.await;
+		assert!(tracker.spawn(std::future::ready(())).is_err());
+	}
+
 	#[tokio::test(start_paused = true)]
 	async fn the_grace_resolves_after_the_deadline_when_never_served() {
-		let tracker = Tracker::new();
+		let shutdown = Arc::new(ShutdownState::new());
+		let tracker = Tracker::new(shutdown.clone());
 		let started = tokio::time::Instant::now();
-		tracker.wait_never_served(Duration::from_secs(5)).await;
+		tracker.retire_if_unserved(Duration::from_secs(5)).await;
 		assert_eq!(started.elapsed(), Duration::from_secs(5));
+		assert!(tracker.spawn(std::future::ready(())).is_err());
+		assert!(!shutdown.is_cancelled());
 	}
 
 	#[tokio::test(start_paused = true)]
 	async fn the_grace_stays_pending_after_a_connection_is_served() {
-		let tracker = Tracker::new();
+		let tracker = Tracker::new(Arc::new(ShutdownState::new()));
 		let served = tracker.clone();
 		tokio::spawn(async move {
 			tokio::time::sleep(Duration::from_secs(2)).await;
@@ -240,9 +329,30 @@ mod tests {
 		});
 		let result = tokio::time::timeout(
 			Duration::from_secs(10),
-			tracker.wait_never_served(Duration::from_secs(5)),
+			tracker.retire_if_unserved(Duration::from_secs(5)),
 		)
 		.await;
 		assert!(result.is_err(), "the grace must not resolve after a connection is served");
+	}
+
+	#[tokio::test]
+	async fn idle_retirement_observes_work_and_closes_admission_atomically() {
+		let shutdown = Arc::new(ShutdownState::new());
+		let tracker = Tracker::new(shutdown.clone());
+		tracker.mark_served();
+		let (finish, finished) = tokio::sync::oneshot::channel();
+		let task = tracker.spawn(finished).expect("admit work before idle retirement");
+
+		let retire = tracker.retire_when_idle();
+		tokio::pin!(retire);
+		assert!(futures_util::poll!(retire.as_mut()).is_pending());
+		finish.send(()).expect("finish accepted work");
+		task.await.expect("join accepted work").expect("work finished");
+		retire.await;
+
+		assert!(tracker.spawn(std::future::ready(())).is_err());
+		assert!(!shutdown.is_cancelled(), "publish cancellation after releasing the tracker lock");
+		shutdown.request_shutdown();
+		assert!(shutdown.is_cancelled());
 	}
 }

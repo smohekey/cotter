@@ -4,7 +4,7 @@
 //! daemon, completes one call, and leaves nothing running behind.
 
 use cotter::rpc::{Fault, rpc};
-use cotter::{ApplicationLifecycle, StartContext};
+use cotter::{Application, ApplicationServer, ServerInitContext};
 
 #[derive(Debug, PartialEq, Eq, cotter::rpc::Error)]
 pub enum GreetError {
@@ -30,10 +30,15 @@ impl Greet for GreetApp {
 }
 
 #[cotter::application(rpc = crate::Greet)]
-impl ApplicationLifecycle for GreetApp {
+impl Application for GreetApp {
 	type Error = GreetError;
+}
+mod client;
 
-	async fn start(_ctx: &StartContext) -> Result<Self, Self::Error> {
-		Ok(GreetApp)
+impl ApplicationServer for GreetApp {
+	type MainState = ();
+
+	fn init(_: &mut ServerInitContext) -> Result<(Self, ()), Self::Error> {
+		Ok((Self, ()))
 	}
 }

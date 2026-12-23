@@ -1,77 +1,85 @@
-use std::time::Duration;
+use std::process::ExitCode;
 
-use cotter::{Application, ApplicationConfig, ApplicationRpc};
-#[cfg(windows)]
-use cotter_app_probe::inferred_pipe::{APP_NAME_ENV, InferredProbeApp};
-use cotter_app_probe::{AppError, AppRootClient, ProbeApp};
+use cotter::Application;
+use cotter_app_probe::ProbeApp;
 
-fn drain_from_env(config: ApplicationConfig) -> ApplicationConfig {
-	match std::env::var("COTTER_PROBE_SHUTDOWN_DRAIN_MS") {
-		Ok(raw) if raw == "none" => config.shutdown_drain(None),
-		Ok(raw) => {
-			let millis = raw.parse::<u64>().expect("COTTER_PROBE_SHUTDOWN_DRAIN_MS is a number");
-			config.shutdown_drain(Some(Duration::from_millis(millis)))
-		}
-		Err(_) => config,
+fn main() -> ExitCode {
+	if std::env::var_os("COTTER_PROBE_SINGLE_BLOCKING_THREAD").is_some() {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.max_blocking_threads(1)
+			.build()
+			.expect("probe runtime");
+		let result = runtime.block_on(ProbeApp::run());
+		runtime.shutdown_background();
+		return result;
 	}
+	entry::main()
 }
 
-fn abort_grace_from_env(config: ApplicationConfig) -> ApplicationConfig {
-	match std::env::var("COTTER_PROBE_SHUTDOWN_ABORT_GRACE_MS") {
-		Ok(raw) if raw == "none" => config.shutdown_abort_grace(None),
-		Ok(raw) => {
-			let millis = raw.parse::<u64>().expect("COTTER_PROBE_SHUTDOWN_ABORT_GRACE_MS is a number");
-			config.shutdown_abort_grace(Some(Duration::from_millis(millis)))
-		}
-		Err(_) => config,
+mod entry {
+	use super::*;
+
+	#[cfg(unix)]
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	#[cfg(unix)]
+	static TERMINATION_SEEN: AtomicBool = AtomicBool::new(false);
+
+	#[cfg(unix)]
+	extern "C" fn record_termination(_: libc::c_int) {
+		TERMINATION_SEEN.store(true, Ordering::Relaxed);
 	}
-}
 
-fn main() {
-	let config = abort_grace_from_env(drain_from_env(ApplicationConfig::new()));
-	#[cfg(windows)]
-	if let Some(name) = std::env::var_os(APP_NAME_ENV) {
-		InferredProbeApp::set_base_name(name.into_string().expect("probe name must be Unicode"));
-		// Exercise propagation from the launcher to a daemon using the default pipe policy.
-		let config = if std::env::var_os(cotter::DAEMON_ENV_VAR).is_none() {
-			config.restrict_named_pipe()
-		} else {
-			config
-		};
-		return run::<InferredProbeApp>(config);
+	#[cotter::main]
+	pub async fn main() -> ExitCode {
+		#[cfg(unix)]
+		let custom_terminate = std::env::var_os("COTTER_PROBE_CUSTOM_TERMINATE").is_some();
+		#[cfg(unix)]
+		if custom_terminate {
+			// SAFETY: the handler only sets a lock-free flag and has the C ABI.
+			let previous = unsafe {
+				libc::signal(libc::SIGTERM, record_termination as *const () as libc::sighandler_t)
+			};
+			assert_ne!(previous, libc::SIG_ERR);
+		}
+		if std::env::var_os("COTTER_PROBE_CANCEL_DAEMON_ENTRY").is_some() {
+			let mut daemon = Box::pin(ProbeApp::run());
+			tokio::select! {
+				result = &mut daemon => panic!("the daemon entry returned before cancellation: {result:?}"),
+				() = await_instruction() => {}
+			}
+			drop(daemon);
+			// Keep the process alive while the test checks whether the worker shut down on its own.
+			await_instruction().await;
+			#[cfg(unix)]
+			if custom_terminate {
+				assert!(!TERMINATION_SEEN.load(Ordering::Relaxed));
+				// SAFETY: raise delivers this valid signal to the current thread.
+				assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+				assert!(TERMINATION_SEEN.load(Ordering::Relaxed), "SIGTERM handler was restored");
+			}
+			return ExitCode::SUCCESS;
+		}
+		#[cfg(unix)]
+		if std::env::var_os("COTTER_PROBE_KEEP_RUNNING_AFTER_DAEMON").is_some() {
+			// SAFETY: give SIGINT a known initial disposition for the test.
+			assert_ne!(unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) }, libc::SIG_ERR);
+			let result = ProbeApp::run().await;
+			assert_eq!(result, ExitCode::SUCCESS);
+			println!("cotter-app-probe daemon entry returned");
+			await_instruction().await;
+			return result;
+		}
+		ProbeApp::run().await
 	}
-	run::<ProbeApp>(config);
-}
 
-fn run<A: ApplicationRpc<Client = AppRootClient>>(config: ApplicationConfig) {
-	// The daemon child serves here and never reaches argument parsing.
-	let app = Application::<A>::with_config(config);
-	let args: Vec<String> = std::env::args().skip(1).collect();
+	async fn await_instruction() {
+		use std::io::Read as _;
 
-	let result = match args.first().map(String::as_str) {
-		Some("bump") => cotter::block_on(async { app.bump().await.map(|value| value.to_string()) }),
-		Some("value") => cotter::block_on(async { app.value().await.map(|value| value.to_string()) }),
-		Some("keep-alive") => {
-			let millis = args.get(1).and_then(|raw| raw.parse::<u64>().ok()).unwrap_or(100);
-			cotter::block_on(async { app.keep_alive(millis).await.map(|()| "ok".to_owned()) })
-		}
-		Some("shutdown") => cotter::block_on(async { app.shutdown().await.map(|()| "ok".to_owned()) }),
-		Some("wedge") => cotter::block_on(async { app.wedge().await.map(|()| "ok".to_owned()) }),
-		_ => {
-			eprintln!("usage: app bump | value | keep-alive <ms> | shutdown");
-			std::process::exit(2);
-		}
-	};
-
-	match result {
-		Ok(output) => println!("{output}"),
-		Err(AppError::Refused(message)) => {
-			eprintln!("refused: {message}");
-			std::process::exit(1);
-		}
-		Err(AppError::Protocol(fault)) => {
-			eprintln!("protocol: {fault}");
-			std::process::exit(1);
-		}
+		tokio::task::spawn_blocking(|| std::io::stdin().read_exact(&mut [0]))
+			.await
+			.expect("the test instruction reader did not panic")
+			.expect("test instruction");
 	}
 }

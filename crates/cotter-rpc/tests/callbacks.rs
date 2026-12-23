@@ -118,6 +118,7 @@ impl Drop for DropNotify {
 struct RootService {
 	started: Arc<AtomicUsize>,
 	release: Arc<Semaphore>,
+	persist_dropped: Arc<Notify>,
 }
 
 impl RootService {
@@ -125,6 +126,7 @@ impl RootService {
 		Self {
 			started: Arc::new(AtomicUsize::new(0)),
 			release: Arc::new(Semaphore::new(0)),
+			persist_dropped: Arc::new(Notify::new()),
 		}
 	}
 }
@@ -161,6 +163,7 @@ impl Root for RootService {
 	}
 
 	async fn call_persist(&self, callback: Cap<CallbackClient>) -> Result<(), Fault> {
+		let _dropped = DropNotify(self.persist_dropped.clone());
 		callback.persist().await
 	}
 
@@ -265,7 +268,9 @@ async fn dropping_the_call_cancels_the_callback_handler() {
 
 #[tokio::test]
 async fn a_detached_callback_survives_cancellation() {
-	let (client, server) = root_connection().await;
+	let root = RootService::new();
+	let persist_dropped = root.persist_dropped.clone();
+	let (client, server) = root_connection_with(root).await;
 	let service = CallbackService::new();
 	let started = service.started.clone();
 	let release = service.release.clone();
@@ -273,14 +278,21 @@ async fn a_detached_callback_survives_cancellation() {
 	let capability = callback(service);
 	let call = tokio::spawn({
 		let proxy = client.proxy().clone();
+		let capability = capability.clone();
 		async move { proxy.call_persist(capability).await }
 	});
 	timeout(Duration::from_secs(1), started.notified()).await.expect("the callback did not start");
 	call.abort();
 	let _ = call.await;
-	// Once polled, a detached generated call does not send Cancel when its future is dropped.
-	tokio::time::sleep(Duration::from_millis(20)).await;
-	assert_eq!(client.inbound_cancellations(), 0, "detached calls must not send Cancel");
+	// Wait for the server to drop its outgoing call while the detached callback is still running.
+	timeout(Duration::from_secs(1), persist_dropped.notified())
+		.await
+		.expect("the server did not drop its outgoing call");
+	let value = timeout(Duration::from_secs(1), client.use_callback(capability, 1))
+		.await
+		.expect("callback barrier timed out")
+		.expect("callback barrier failed");
+	assert_eq!(value, 2);
 	release.notify_one();
 	timeout(Duration::from_secs(1), finished.notified())
 		.await

@@ -22,7 +22,10 @@
 //! Remote clients are refused: `PIPE_REJECT_REMOTE_CLIENTS` is on, which is also tokio's default.
 #![cfg(windows)]
 
-use std::io;
+use std::{
+	io,
+	os::windows::io::{IntoRawHandle as _, OwnedHandle},
+};
 
 mod identity;
 pub use identity::PipeIdentity;
@@ -33,9 +36,10 @@ use cotter_transport::{Address, Connector, Listener, PipeName};
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_PIPE_BUSY: i32 = 231;
 
-/// `ERROR_NO_DATA`: a client created the handle and disconnected before the server reached
-/// `connect()`. The documented connect race, and the only failure this loop retries.
+/// Pipe closure errors that can occur during a server identity query.
+const ERROR_BROKEN_PIPE: i32 = 109;
 const ERROR_NO_DATA: i32 = 232;
+const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
 
 /// `ERROR_FILE_NOT_FOUND`: no instance exists yet.
 const ERROR_FILE_NOT_FOUND: i32 = 2;
@@ -62,6 +66,7 @@ pub struct PipeListener {
 	options: ServerOptions,
 	/// Unrestricted listeners can hand off a connection even if successor creation fails.
 	unrestricted_claimed: bool,
+	claimed: Option<OwnedHandle>,
 	pending: Option<NamedPipeServer>,
 }
 
@@ -73,7 +78,17 @@ impl Listener for PipeListener {
 		// a client can dial as soon as this returns and a second server is refused here rather
 		// than on its first accept.
 		if self.pending.is_none() {
-			self.pending = Some(self.create_instance()?);
+			let server = match &self.claimed {
+				Some(handle) => {
+					// Keep the original claim if registration fails and Tokio closes its handle.
+					let registered = handle.try_clone()?;
+					// SAFETY: The duplicate owns a handle to the same overlapped server pipe.
+					unsafe { NamedPipeServer::from_raw_handle(registered.into_raw_handle())? }
+				}
+				None => self.create_instance()?,
+			};
+			self.pending = Some(server);
+			self.claimed = None;
 		}
 		Ok(())
 	}
@@ -126,29 +141,23 @@ impl PipeListener {
 		};
 		self.options.first_pipe_instance(first);
 
-		let result = match &self.owner {
+		let server = match &self.owner {
 			Some(owner) => owner.create_pipe(&self.options, &self.name),
 			None => self.options.create(&self.name),
-		};
-		match result {
-			Ok(server) => {
-				if self.owner.is_none() {
-					self.unrestricted_claimed = true;
-				}
-				Ok(server)
-			}
-			// A name already claimed by another server: report it the way the Unix lock does. Any
-			// other failure keeps its own error rather than being blamed on a second server.
-			Err(error)
-				if first && matches!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY)) =>
-			{
-				Err(io::Error::new(
-					io::ErrorKind::WouldBlock,
-					format!("another cotter server holds {}", self.name),
-				))
-			}
-			Err(error) => Err(error),
 		}
+		.map_err(|error| instance_error(&self.name, first, error))?;
+		if self.owner.is_none() {
+			self.unrestricted_claimed = true;
+		}
+		Ok(server)
+	}
+}
+
+fn instance_error(name: &str, first: bool, error: io::Error) -> io::Error {
+	if first && matches!(error.raw_os_error(), Some(ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY)) {
+		io::Error::new(io::ErrorKind::WouldBlock, format!("another cotter server holds {name}"))
+	} else {
+		error
 	}
 }
 
@@ -159,13 +168,14 @@ impl Connector for NamedPipes {
 	type Connection = Compat<NamedPipeClient>;
 
 	async fn connect(address: &Address) -> io::Result<Self::Connection> {
-		connect_pipe(address, None).await
+		connect_pipe(address, true, |_| Ok(())).await
 	}
 }
 
 async fn connect_pipe(
 	address: &Address,
-	expected: Option<&PipeIdentity>,
+	retry_missing: bool,
+	verify: impl FnOnce(&NamedPipeClient) -> io::Result<()>,
 ) -> io::Result<Compat<NamedPipeClient>> {
 	let name = match address {
 		Address::NamedPipe(name) => name.to_string(),
@@ -176,14 +186,20 @@ async fn connect_pipe(
 	loop {
 		match ClientOptions::new().open(&name) {
 			Ok(client) => {
-				if let Some(expected) = expected {
-					expected
-						.verify(&client)
-						.map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
-				}
+				verify(&client).map_err(|error| {
+					let kind = match error.raw_os_error() {
+						Some(ERROR_BROKEN_PIPE | ERROR_NO_DATA | ERROR_PIPE_NOT_CONNECTED) => {
+							io::ErrorKind::ConnectionAborted
+						}
+						_ => io::ErrorKind::PermissionDenied,
+					};
+					io::Error::new(kind, error)
+				})?;
 				return Ok(client.compat());
 			}
-			Err(error) if is_waitable(&error) && tokio::time::Instant::now() < deadline => {
+			Err(error)
+				if is_waitable(&error, retry_missing) && tokio::time::Instant::now() < deadline =>
+			{
 				tokio::time::sleep(CONNECT_RETRY_DELAY).await;
 			}
 			Err(error) => return Err(error),
@@ -202,15 +218,39 @@ pub async fn connect(
 }
 
 /// Dials a pipe, optionally verifying its owner, session, and account-only DACL before returning its stream.
+/// A pipe closed during verification returns [`io::ErrorKind::ConnectionAborted`].
 pub async fn connect_with_policy(
 	address: &Address,
 	restricted: bool,
 ) -> io::Result<impl futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + use<>> {
-	let expected = restricted
-		.then(PipeIdentity::current)
-		.transpose()
+	if restricted {
+		connect_restricted(address, true).await
+	} else {
+		NamedPipes::connect(address).await
+	}
+}
+
+/// Dials a restricted application pipe. An absent pipe returns [`io::ErrorKind::NotFound`]
+/// immediately. A pipe with no free instance returns [`io::ErrorKind::WouldBlock`] after retries.
+pub async fn connect_application(
+	address: &Address,
+) -> io::Result<impl futures_io::AsyncRead + futures_io::AsyncWrite + Unpin + use<>> {
+	connect_restricted(address, false).await.map_err(|error| {
+		if error.raw_os_error() == Some(ERROR_PIPE_BUSY) {
+			io::Error::new(io::ErrorKind::WouldBlock, error)
+		} else {
+			error
+		}
+	})
+}
+
+async fn connect_restricted(
+	address: &Address,
+	retry_missing: bool,
+) -> io::Result<Compat<NamedPipeClient>> {
+	let expected = PipeIdentity::current()
 		.map_err(|error| io::Error::new(io::ErrorKind::PermissionDenied, error))?;
-	connect_pipe(address, expected.as_ref()).await
+	connect_pipe(address, retry_missing, |client| expected.verify(client)).await
 }
 
 /// Binds a pipe name. The name is claimed on the first `accept`, not here, because creating a pipe
@@ -226,6 +266,7 @@ pub fn bind(address: &Address) -> io::Result<PipeListener> {
 		owner: None,
 		options: ServerOptions::new(),
 		unrestricted_claimed: false,
+		claimed: None,
 		pending: None,
 	})
 }
@@ -237,6 +278,19 @@ pub fn bind_restricted(address: &Address) -> io::Result<PipeListener> {
 	Ok(listener)
 }
 
+/// Claims a restricted pipe before it can be registered with the server runtime.
+#[doc(hidden)]
+pub fn claim_restricted(address: &Address) -> io::Result<PipeListener> {
+	let mut listener = bind(address)?;
+	let owner = PipeIdentity::current()?;
+	let instance = owner
+		.claim_pipe(&listener.name)
+		.map_err(|error| instance_error(&listener.name, true, error))?;
+	listener.owner = Some(owner);
+	listener.claimed = Some(instance);
+	Ok(listener)
+}
+
 /// The address an application should use when the caller has no opinion.
 pub fn default_address(app: &str) -> io::Result<Address> {
 	PipeName::new(app)
@@ -244,7 +298,12 @@ pub fn default_address(app: &str) -> io::Result<Address> {
 		.map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
-/// Scopes an inferred pipe address to the current account and Windows session.
+/// Derives an endpoint for the current account and desktop session.
+pub fn application_address(app: &str) -> io::Result<Address> {
+	scope_default_address(default_address(app)?)
+}
+
+/// Scopes a bare pipe name to the current account and desktop session.
 pub fn scope_default_address(address: Address) -> io::Result<Address> {
 	let Address::NamedPipe(name) = address else {
 		return Err(wrong_address());
@@ -252,10 +311,13 @@ pub fn scope_default_address(address: Address) -> io::Result<Address> {
 	PipeIdentity::current()?.scope_name(&name).map(Address::from)
 }
 
-/// Whether a failed dial is worth retrying: the server is between instances, or has not made one
-/// yet. Anything else — access denied, an invalid name — is reported at once.
-fn is_waitable(error: &io::Error) -> bool {
-	matches!(error.raw_os_error(), Some(ERROR_PIPE_BUSY | ERROR_FILE_NOT_FOUND))
+/// Retry busy instances and allow standalone callers to wait for the first instance.
+fn is_waitable(error: &io::Error, retry_missing: bool) -> bool {
+	match error.raw_os_error() {
+		Some(ERROR_PIPE_BUSY) => true,
+		Some(ERROR_FILE_NOT_FOUND) => retry_missing,
+		_ => false,
+	}
 }
 
 fn wrong_address() -> io::Error {
@@ -276,7 +338,47 @@ mod tests {
 	};
 	use tokio_util::compat::FuturesAsyncReadCompatExt as _;
 
-	use super::{ERROR_NO_DATA, bind, bind_restricted, connect, connect_with_policy};
+	use super::{
+		ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED, bind, bind_restricted, connect,
+		connect_application, connect_pipe, connect_with_policy,
+	};
+
+	#[test]
+	fn a_restricted_claim_survives_failed_registration() -> io::Result<()> {
+		let address = address("failed-registration");
+		let mut listener = super::claim_restricted(&address)?;
+		let runtime_without_io = tokio::runtime::Builder::new_current_thread().build()?;
+		let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+			runtime_without_io.block_on(async { listener.prepare() })
+		}));
+		assert!(!matches!(failed, Ok(Ok(()))), "registration requires an I/O driver");
+		let error = super::claim_restricted(&address).err().expect("the pipe stays claimed");
+		assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+		Ok(())
+	}
+
+	#[test]
+	fn a_restricted_claim_accepts_a_client_connected_before_registration() -> io::Result<()> {
+		let address = address("before-registration");
+		let mut listener = super::claim_restricted(&address)?;
+		let error = super::claim_restricted(&address).err().expect("the pipe is claimed");
+		assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+
+		let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+		runtime.block_on(async {
+			let mut client = super::connect_application(&address).await?.compat();
+			let error = super::connect_application(&address).await.err().expect("no free instance");
+			assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+			listener.prepare()?;
+			let stream = timeout(ACCEPT_TIMEOUT, listener.accept()).await.expect("accept returns")?;
+			let mut stream = stream.into_inner();
+			client.write_all(b"x").await?;
+			let mut byte = [0];
+			timeout(ACCEPT_TIMEOUT, stream.read_exact(&mut byte)).await.expect("read returns")?;
+			assert_eq!(&byte, b"x");
+			Ok(())
+		})
+	}
 
 	const ACCEPT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -295,6 +397,40 @@ mod tests {
 		let accepted = listener.accept().await.expect("accept");
 		drop(client);
 		drop(accepted);
+	}
+
+	#[tokio::test]
+	async fn an_absent_application_pipe_is_reported_without_waiting_for_a_server() {
+		let address = address("missing-application");
+		let error = timeout(Duration::from_millis(250), connect_application(&address))
+			.await
+			.expect("the application probe returns promptly")
+			.err()
+			.expect("the pipe has no listener");
+		assert_eq!(error.kind(), io::ErrorKind::NotFound, "{error}");
+	}
+
+	#[tokio::test]
+	async fn server_loss_after_open_is_reported_as_a_retryable_verification_error() -> io::Result<()>
+	{
+		for code in [ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED] {
+			let address = address(&format!("verify-disconnect-{code}"));
+			let mut listener = bind_restricted(&address)?;
+			listener.prepare()?;
+			let server = listener.pending.take().expect("prepared instance");
+			let error = connect_pipe(&address, false, |_| {
+				// The client handle is open. Close its peer and supply the query error so the
+				// test does not depend on the timing or the Windows version's specific status.
+				drop(server);
+				Err(io::Error::from_raw_os_error(code))
+			})
+			.await
+			.expect_err("the disconnected pipe must not reach RPC");
+			assert_eq!(error.kind(), io::ErrorKind::ConnectionAborted, "{error}");
+			let source = error.get_ref().and_then(|source| source.downcast_ref::<io::Error>());
+			assert_eq!(source.and_then(io::Error::raw_os_error), Some(code));
+		}
+		Ok(())
 	}
 
 	#[tokio::test]

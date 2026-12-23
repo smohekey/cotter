@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-codec"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "capnp",
  "cotter-codec-derive",
@@ -60,7 +60,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-codec-derive"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "convert_case",
  "proc-macro-crate",
@@ -73,13 +73,15 @@ dependencies = [
 name = "cotter-fuzz"
 version = "0.0.0"
 dependencies = [
+ "cotter-codec",
  "cotter-rpc",
  "libfuzzer-sys",
+ "tokio",
 ]
 
 [[package]]
 name = "cotter-rpc"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "cotter-codec",
  "cotter-rpc-derive",
@@ -91,7 +93,7 @@ dependencies = [
 
 [[package]]
 name = "cotter-rpc-derive"
-version = "0.2.0"
+version = "0.3.0-alpha.1"
 dependencies = [
  "convert_case",
  "proc-macro-crate",

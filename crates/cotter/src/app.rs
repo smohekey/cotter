@@ -1,6 +1,14 @@
-//! The application face: lifecycle traits, contexts, configuration, and the lazy `Application`.
+//! Application roles, their contexts, and the lazy client handle.
 
-use std::{fmt, future::Future, io, ops::Deref, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+	fmt,
+	future::Future,
+	ops::Deref,
+	pin::Pin,
+	process::ExitCode,
+	sync::{Arc, OnceLock},
+	time::Duration,
+};
 
 use cotter_rpc::{Fault, Limits, Object, Proxy};
 use cotter_transport::Address;
@@ -13,46 +21,131 @@ use crate::{
 	task::Tracker,
 };
 
-/// The environment variable that marks a daemon child and carries its address and any required
-/// Windows pipe restriction.
+/// The environment variable that marks a daemon invocation.
 ///
-/// It is an environment variable rather than an argument so application argument parsers never
-/// see it. The marker is inherited by subprocesses the daemon spawns; an application that starts
-/// another cotter process from a handler should remove it from that child's environment with
-/// `Command::env_remove(cotter::DAEMON_ENV_VAR)`.
+/// For a direct launch, set this variable to the socket or pipe address. Autostart sets
+/// an empty role marker and passes the endpoint and handoff through private launch data.
+/// Subprocesses of the daemon inherit this marker. To start another Cotter client from the
+/// daemon, remove the marker with `Command::env_remove(cotter::DAEMON_ENV_VAR)`.
 pub const DAEMON_ENV_VAR: &str = "COTTER_DAEMON";
 
-/// The lifecycle callbacks of an application.
+/// Shared configuration for the client and daemon roles of a Cotter application.
 ///
-/// `start` builds the application state in the daemon process. `connected` and `disconnected` run
-/// per accepted application connection; internal shutdown-control connections do not invoke them.
-/// `shutdown` runs once after shutdown drains (or aborts) application work. It is awaited without
-/// a framework timeout and the daemon's address stays claimed until it returns, so cleanup can
-/// outlive the drain timeout. Use [`Application::shutdown_daemon`] to request shutdown and await
-/// this hook's completion from a client.
-///
-/// Implementations may write `async fn` methods; the explicit `Send` futures keep the runtime free
-/// to drive connection callbacks on its multi-threaded executor.
-pub trait ApplicationLifecycle: Send + Sync + Sized + 'static {
-	/// The application's error type, shared by its root RPC trait.
+/// Implement this trait with [`#[cotter::application]`](crate::application) to bind the root
+/// RPC interface. Implement [`ApplicationClient`] and [`ApplicationServer`] on the same type
+/// to use the shared executable entry point.
+pub trait Application: Send + Sync + Sized + 'static {
+	/// Application error type shared with the root RPC interface.
 	type Error: cotter_rpc::Error;
 
-	/// Builds the application when the daemon starts.
-	fn start(ctx: &StartContext) -> impl Future<Output = Result<Self, Self::Error>> + Send;
+	/// Optional single directory name for the Unix socket under the account home.
+	///
+	/// The default is `.cotter-<application name>`. The socket, lock, and log filenames in this
+	/// directory are scoped by the system hostname. A verified runtime directory takes precedence,
+	/// and Windows derives its endpoint from the application name.
+	const HOME_RUNTIME_DIRECTORY: Option<&'static str> = None;
 
-	/// Runs once when the daemon stops serving.
+	/// Configuration used by both invocation roles.
+	/// A daemon calls this after claiming its endpoint.
+	fn config() -> ApplicationConfig {
+		ApplicationConfig::default()
+	}
+
+	/// Selects and runs the client or daemon role on the process main thread.
+	///
+	/// Call from [`#[cotter::main]`](crate::main) before launching application threads.
+	/// Cotter reads the daemon marker before invoking any client code.
+	/// On Unix, Cotter installs and restores daemon signal handlers. Use
+	/// `ApplicationServer::UNIX_SIGNALS` to opt in to signal delivery.
+	/// Make native handler changes for Cotter-managed signals before calling this method
+	/// or after daemon mode has returned.
+	fn run() -> impl Future<Output = ExitCode>
+	where
+		Self: ApplicationClient + ApplicationServer,
+	{
+		async {
+			match std::env::var_os(DAEMON_ENV_VAR) {
+				None => <Self as ApplicationClient>::main(Client::with_config(Self::config())).await,
+				Some(address) => match crate::daemon::run::<Self>(address).await {
+					Ok(()) => ExitCode::SUCCESS,
+					Err(error) => {
+						eprintln!("cotter: {error}");
+						ExitCode::FAILURE
+					}
+				},
+			}
+		}
+	}
+}
+
+/// The foreground role of an application.
+pub trait ApplicationClient: ApplicationRpc {
+	/// Runs a single foreground invocation with a lazy client built from [`Application::config`].
+	/// It can parse arguments before any daemon access.
+	fn main(client: Client<Self>) -> impl Future<Output = ExitCode>;
+}
+
+/// The daemon role of an application.
+///
+/// Cotter calls [`init`](Self::init) and [`main`](Self::main) on the process main thread.
+/// Between them, Cotter starts the worker runtime and prepares the RPC service.
+/// Connection and cleanup callbacks run on the worker runtime.
+pub trait ApplicationServer: ApplicationRpc {
+	/// Time allowed for daemon configuration, initialization, and worker setup after claiming the
+	/// endpoint. The daemon exits with status 124 if it cannot become ready within this period.
+	const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+
+	/// Unix signals delivered to [`ServerContext::subscribe_signals`].
+	///
+	/// Subscribers decide what to do with these signals. SIGINT and SIGTERM request daemon
+	/// shutdown by default when their dispositions are default and they are absent from this list.
+	/// Select supported signal numbers from 1 through 255 with default dispositions.
+	/// Cotter rejects uncatchable signals and synchronous fault signals at startup.
+	#[cfg(unix)]
+	const UNIX_SIGNALS: &'static [i32] = &[];
+
+	/// State kept on the main thread by Cotter and borrowed by the main loop.
+	/// It may hold thread-affine objects.
+	type MainState: 'static;
+
+	/// Prepares the RPC service and main-thread state after the endpoint is claimed and before
+	/// Cotter starts its worker threads.
+	///
+	/// Use [`ServerInitContext::spawn`] for tracked startup work on the worker runtime.
+	fn init(ctx: &mut ServerInitContext) -> Result<(Self, Self::MainState), Self::Error>;
+
+	/// Runs the application's main-thread loop after the RPC service is ready.
+	///
+	/// Returning requests daemon shutdown. The default waits for a shutdown request.
+	/// Cotter requests shutdown before dropping the state on the main thread.
+	/// On shutdown, the worker allows up to one second after its cleanup for this loop to finish
+	/// and for Cotter to drop the state. It can then exit the process if the main thread is still
+	/// blocked.
+	fn main(
+		ctx: &ServerContext,
+		_state: &mut Self::MainState,
+	) -> impl Future<Output = Result<(), Self::Error>> {
+		async move {
+			ctx.cancellation_token().cancelled().await;
+			Ok(())
+		}
+	}
+
+	/// Runs once after the daemon drains or aborts application work.
+	///
+	/// The endpoint stays claimed until this hook completes.
 	fn shutdown(&self) -> impl Future<Output = ()> + Send {
 		async {}
 	}
 
-	/// Runs after a connection's handshake completes.
+	/// Runs after an application connection's handshake completes.
 	fn connected(&self, ctx: &ConnectionContext) -> impl Future<Output = ()> + Send {
 		async move {
 			let _ = ctx;
 		}
 	}
 
-	/// Runs after a connection has closed and its cancellation token has been cancelled.
+	/// Runs after an application connection closes and its cancellation token is cancelled.
 	fn disconnected(&self, ctx: &ConnectionContext) -> impl Future<Output = ()> + Send {
 		async move {
 			let _ = ctx;
@@ -63,7 +156,8 @@ pub trait ApplicationLifecycle: Send + Sync + Sized + 'static {
 /// The bridge from an application type to its root `#[rpc]` interface.
 ///
 /// Generated by `#[cotter::application(rpc = crate::Root)]`; applications do not implement it by hand.
-pub trait ApplicationRpc: ApplicationLifecycle {
+#[doc(hidden)]
+pub trait ApplicationRpc: Application {
 	/// The generated client newtype for the root interface.
 	type Client: Send + Sync + 'static;
 
@@ -79,9 +173,9 @@ pub trait ApplicationRpc: ApplicationLifecycle {
 	#[doc(hidden)]
 	fn root_object(app: Arc<Self>) -> Arc<Object>;
 
-	/// The default local address for this application.
+	/// The name used to derive the default addresses.
 	#[doc(hidden)]
-	fn default_address() -> io::Result<Address>;
+	fn name() -> &'static str;
 }
 
 /// A stable identifier for one client connection, unique within a daemon process.
@@ -146,24 +240,77 @@ impl fmt::Debug for ConnectionContext {
 	}
 }
 
-/// Daemon-wide context passed to `ApplicationLifecycle::start`.
-#[derive(Clone)]
-pub struct StartContext {
-	address: Address,
-	shutdown: Arc<ShutdownState>,
-	tracker: Arc<Tracker>,
+pub(crate) type InitialTask = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// Main-thread setup context for [`ApplicationServer::init`].
+pub struct ServerInitContext {
+	server: ServerContext,
+	tasks: Vec<InitialTask>,
 }
 
-impl StartContext {
-	pub(crate) fn new(address: Address, shutdown: Arc<ShutdownState>, tracker: Arc<Tracker>) -> Self {
+impl ServerInitContext {
+	pub(crate) fn new(server: ServerContext) -> Self {
 		Self {
-			address,
-			shutdown,
-			tracker,
+			server,
+			tasks: Vec::new(),
 		}
 	}
 
+	/// The daemon context, which can be cloned into the application state.
+	pub fn server(&self) -> &ServerContext {
+		&self.server
+	}
+
+	/// Registers tracked work to start on the worker runtime after the RPC service is prepared.
+	/// The worker calls `make_future`, so Tokio timers and I/O created by it use that runtime.
+	pub fn spawn<F>(&mut self, make_future: impl FnOnce() -> F + Send + 'static)
+	where
+		F: Future<Output = ()> + Send + 'static,
+	{
+		self.tasks.push(Box::pin(async move { make_future().await }));
+	}
+
+	pub(crate) fn into_tasks(self) -> Vec<InitialTask> {
+		self.tasks
+	}
+}
+
+/// The daemon address, cancellation signal, and worker task spawner.
+#[derive(Clone)]
+pub struct ServerContext {
+	address: Address,
+	shutdown: Arc<ShutdownState>,
+	tracker: Arc<OnceLock<Arc<Tracker>>>,
+}
+
+/// The daemon has started shutting down and can no longer accept tracked work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpawnError;
+
+impl fmt::Display for SpawnError {
+	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+		formatter.write_str("the daemon is shutting down")
+	}
+}
+
+impl std::error::Error for SpawnError {}
+
+impl ServerContext {
+	pub(crate) fn new(address: Address, shutdown: Arc<ShutdownState>) -> Self {
+		Self {
+			address,
+			shutdown,
+			tracker: Arc::new(OnceLock::new()),
+		}
+	}
+
+	pub(crate) fn set_tracker(&self, tracker: Arc<Tracker>) {
+		assert!(self.tracker.set(tracker).is_ok(), "the daemon runtime was already installed");
+	}
+
 	/// The address this daemon is serving.
+	/// Relative Unix paths resolve against the daemon's launch directory. This reports the
+	/// original relative spelling if the absolute path is inaccessible or too long.
 	pub fn address(&self) -> &Address {
 		&self.address
 	}
@@ -183,23 +330,58 @@ impl StartContext {
 		self.shutdown.request_shutdown();
 	}
 
+	/// Subscribes to the Unix signals selected by [`ApplicationServer::UNIX_SIGNALS`].
+	///
+	/// Subscribe in [`ApplicationServer::init`] to receive signals delivered at readiness.
+	/// The bounded receiver reports lag through Tokio's broadcast API. Repeated deliveries
+	/// can coalesce, and shutdown closes the channel. Returns `None` when the application
+	/// selects no signals or the channel has closed.
+	#[cfg(unix)]
+	pub fn subscribe_signals(&self) -> Option<tokio::sync::broadcast::Receiver<i32>> {
+		self.shutdown.subscribe_signals()
+	}
+
 	/// Spawns work that keeps the daemon alive until it finishes.
 	///
-	/// Work spawned with a bare `tokio::spawn` inside a handler is untracked and is cancelled when
-	/// the daemon exits; use this for work that must hold the daemon open.
-	pub fn spawn<F>(&self, future: F) -> JoinHandle<F::Output>
+	/// The daemon worker calls `make_future` and polls the returned future, so timers and I/O
+	/// created by the factory use the worker runtime.
+	///
+	/// ```
+	/// # fn start_timer(ctx: &cotter::ServerContext, delay: std::time::Duration) -> Result<(), cotter::SpawnError> {
+	/// ctx.spawn(move || tokio::time::sleep(delay))?;
+	/// # Ok(())
+	/// # }
+	/// ```
+	///
+	/// # Errors
+	///
+	/// Returns [`SpawnError`] once shutdown starts. Await final cleanup directly in
+	/// [`ApplicationServer::shutdown`].
+	///
+	/// # Panics
+	///
+	/// Panics if the worker has yet to start. Use [`ServerInitContext::spawn`] from
+	/// [`ApplicationServer::init`] to register startup work.
+	pub fn spawn<F>(
+		&self,
+		make_future: impl FnOnce() -> F + Send + 'static,
+	) -> Result<JoinHandle<F::Output>, SpawnError>
 	where
 		F: Future + Send + 'static,
 		F::Output: Send + 'static,
 	{
-		self.tracker.spawn(future)
+		self
+			.tracker
+			.get()
+			.expect("the daemon runtime has not started")
+			.spawn(async move { make_future().await })
 	}
 }
 
-impl fmt::Debug for StartContext {
+impl fmt::Debug for ServerContext {
 	fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
 		formatter
-			.debug_struct("StartContext")
+			.debug_struct("ServerContext")
 			.field("address", &self.address)
 			.field("cancelled", &self.shutdown.is_cancelled())
 			.finish()
@@ -216,30 +398,26 @@ pub enum SpawnPolicy {
 	Never,
 }
 
-/// Configuration for [`Application`], mostly for tests and advanced launchers.
+/// Configuration for [`Application`].
 #[derive(Clone, Debug)]
 pub struct ApplicationConfig {
 	pub(crate) address: Option<Address>,
-	pub(crate) executable: Option<PathBuf>,
 	pub(crate) spawn: SpawnPolicy,
 	pub(crate) start_timeout: Duration,
 	pub(crate) limits: Limits,
 	pub(crate) shutdown_drain: Option<Duration>,
 	pub(crate) shutdown_abort_grace: Option<Duration>,
-	pub(crate) restricted_named_pipe: bool,
 }
 
 impl Default for ApplicationConfig {
 	fn default() -> Self {
 		Self {
 			address: None,
-			executable: None,
 			spawn: SpawnPolicy::Auto,
 			start_timeout: Duration::from_secs(10),
 			limits: Limits::default(),
 			shutdown_drain: Some(Duration::from_secs(2)),
 			shutdown_abort_grace: Some(Duration::from_secs(1)),
-			restricted_named_pipe: false,
 		}
 	}
 }
@@ -251,27 +429,22 @@ impl ApplicationConfig {
 	}
 
 	/// Uses `address` instead of the application's default address.
+	///
+	/// Autostart with a relative Unix socket requires a directory handle so the daemon log
+	/// can be opened beside the socket. Cotter samples the working directory on a worker
+	/// when connecting. Use an absolute address if the application can change directories
+	/// concurrently.
+	///
+	/// On Windows, the daemon must use a pipe restricted to the current account,
+	/// even when an explicit address is configured.
 	pub fn address(mut self, address: Address) -> Self {
 		self.address = Some(address);
 		self
 	}
 
-	/// Restricts a Windows pipe to the daemon's account. Before sending RPC traffic, the client
-	/// verifies the pipe owner and server session and requires a DACL with a single allow entry for
-	/// the current account. An inferred pipe address is scoped to the current account and session.
-	/// Autostart passes the restriction to the daemon executable, which must support restricted
-	/// autostart. Set this option in independently launched daemons. If an unrestricted daemon
-	/// already serves an explicit address, restart it with the restriction enabled before using
-	/// that address with a restricted client.
+	/// Uses the account-only Windows pipe policy, which is now the default for all applications.
 	#[cfg(windows)]
-	pub fn restrict_named_pipe(mut self) -> Self {
-		self.restricted_named_pipe = true;
-		self
-	}
-
-	/// Starts a different executable as the daemon instead of re-executing the current one.
-	pub fn executable(mut self, executable: impl Into<PathBuf>) -> Self {
-		self.executable = Some(executable.into());
+	pub fn restrict_named_pipe(self) -> Self {
 		self
 	}
 
@@ -281,8 +454,15 @@ impl ApplicationConfig {
 		self
 	}
 
-	/// How long to wait for a daemon to answer, including waiting for a retiring daemon to
-	/// release the address and retrying handshakes cut off during listener release or startup.
+	/// How long to wait for a daemon to answer, including waiting for a shared connection attempt,
+	/// default address discovery, working-directory checks, autostart, waiting for a retiring daemon
+	/// to release the address, and retrying interrupted handshakes.
+	/// Also bounds how long [`Client::shutdown_daemon`] waits to establish a control connection.
+	/// A timeout too large to represent as a deadline produces a configuration fault.
+	///
+	/// The daemon has its own readiness deadline in [`ApplicationServer::STARTUP_TIMEOUT`].
+	/// A client stops an unfinished launch if it times out before handing off the claimed endpoint.
+	/// Once the handoff completes, the daemon can continue initializing after the client times out.
 	pub fn start_timeout(mut self, timeout: Duration) -> Self {
 		self.start_timeout = timeout;
 		self
@@ -304,15 +484,14 @@ impl ApplicationConfig {
 	/// aborting them.
 	///
 	/// The default is two seconds. `None` waits indefinitely. This is a daemon-side setting: set it
-	/// in the application's first-line [`Application::with_config`] call so the daemon process
-	/// uses it. `ApplicationLifecycle::shutdown` runs after this drain and is not bounded by it.
+	/// in [`Application::config`]. [`ApplicationServer::shutdown`] runs after this drain.
 	pub fn shutdown_drain(mut self, drain: Option<Duration>) -> Self {
 		self.shutdown_drain = drain;
 		self
 	}
 
 	/// How long a graceful daemon shutdown waits after aborting tracked work before proceeding to
-	/// [`ApplicationLifecycle::shutdown`].
+	/// [`ApplicationServer::shutdown`].
 	///
 	/// The default is one second. `Some(Duration::ZERO)` proceeds immediately; `None` waits
 	/// indefinitely for aborted tasks to finish. Unused when [`shutdown_drain`](Self::shutdown_drain)
@@ -325,45 +504,25 @@ impl ApplicationConfig {
 
 /// The application handle: a lazy link to the daemon that dereferences to the root client.
 ///
-/// Creating it does no I/O. The first root method call dials the daemon, starts it if nothing is
+/// [`Application::run`] supplies this handle to [`ApplicationClient::main`].
+/// The first root method call dials the daemon, starts it if nothing is
 /// listening (subject to [`SpawnPolicy`]), and performs the handshake. Clones share the same link.
-pub struct Application<A: ApplicationRpc> {
-	state: Arc<ApplicationState<A>>,
+pub struct Client<A: ApplicationRpc> {
+	state: Arc<ClientState<A>>,
 }
 
-struct ApplicationState<A: ApplicationRpc> {
+struct ClientState<A: ApplicationRpc> {
 	_link: Arc<LazyLink<A>>,
 	client: A::Client,
 }
 
-impl<A: ApplicationRpc> Application<A> {
-	/// Creates the application handle with inferred defaults.
-	///
-	/// In a client process this returns immediately without doing I/O. When this process was
-	/// started as a daemon (the `COTTER_DAEMON` environment variable is set by another
-	/// `Application`), this runs the server on its own OS thread and exits the process once the
-	/// server is done. Call it before parsing arguments; the daemon bridge never returns there.
-	///
-	/// The daemon marker is inherited by subprocesses the application spawns. If one of those
-	/// subprocesses is itself a cotter client, remove `COTTER_DAEMON` from its environment with
-	/// `Command::env_remove(cotter::DAEMON_ENV_VAR)`.
-	pub fn new() -> Self {
-		Self::with_config(ApplicationConfig::default())
-	}
-
-	/// Creates the application handle with explicit configuration.
-	///
-	/// Like [`new`](Self::new), a process carrying `COTTER_DAEMON` serves and exits instead of
-	/// returning a client handle.
-	pub fn with_config(config: ApplicationConfig) -> Self {
-		if let Some(marker) = std::env::var_os(DAEMON_ENV_VAR) {
-			crate::daemon::exit_as_daemon::<A>(marker, config);
-		}
+impl<A: ApplicationRpc> Client<A> {
+	fn with_config(config: ApplicationConfig) -> Self {
 		let link = Arc::new(LazyLink::<A>::new(config));
 		let proxy = Proxy::new(link.clone(), link::ROOT_HANDLE);
 		let client = A::new_client(proxy);
 		Self {
-			state: Arc::new(ApplicationState {
+			state: Arc::new(ClientState {
 				_link: link,
 				client,
 			}),
@@ -378,17 +537,20 @@ impl<A: ApplicationRpc> Application<A> {
 	/// Requests graceful daemon shutdown and waits until its cleanup has finished.
 	///
 	/// Returns `Ok(())` when no daemon is listening at the address. If the daemon is already
-	/// shutting down — for example after [`StartContext::shutdown`], a root `stop()` method, or a
-	/// signal — this waits for the existing shutdown rather than starting another. The address
-	/// remains claimed until [`ApplicationLifecycle::shutdown`] returns; ordinary client calls
-	/// wait for the replacement within [`ApplicationConfig::start_timeout`] while this method
-	/// waits for cleanup itself without that timeout. An incompatible daemon returns an error.
+	/// shutting down — for example after [`ServerContext::shutdown`], a root `stop()` method, or a
+	/// signal — this waits for the existing shutdown. [`ApplicationConfig::start_timeout`] bounds
+	/// the wait for the daemon to acknowledge the request or report that shutdown is in progress.
+	/// Confirmed cleanup can take as long as the daemon needs. The address
+	/// remains claimed through [`ApplicationServer::shutdown`] and the subsequent one-second
+	/// grace period for [`ApplicationServer::main`] to finish. Ordinary client calls wait for a
+	/// replacement within [`ApplicationConfig::start_timeout`]. An incompatible daemon returns
+	/// an error.
 	pub async fn shutdown_daemon(&self) -> Result<(), Fault> {
 		self.state._link.shutdown_daemon().await
 	}
 }
 
-impl<A: ApplicationRpc> Clone for Application<A> {
+impl<A: ApplicationRpc> Clone for Client<A> {
 	fn clone(&self) -> Self {
 		Self {
 			state: self.state.clone(),
@@ -396,13 +558,7 @@ impl<A: ApplicationRpc> Clone for Application<A> {
 	}
 }
 
-impl<A: ApplicationRpc> Default for Application<A> {
-	fn default() -> Self {
-		Self::new()
-	}
-}
-
-impl<A: ApplicationRpc> Deref for Application<A> {
+impl<A: ApplicationRpc> Deref for Client<A> {
 	type Target = A::Client;
 
 	fn deref(&self) -> &Self::Target {
