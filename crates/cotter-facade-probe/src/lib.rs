@@ -17,6 +17,19 @@ pub enum ProbeError {
 #[cfg(test)]
 mod tests {
 	#[test]
+	fn derived_rpc_errors_propagate_into_boxed_standard_errors() {
+		fn increment(
+			result: Result<u32, super::ProbeError>,
+		) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+			let value = result?;
+			Ok(value + 1)
+		}
+
+		let error = increment(Err(super::ProbeError::Refused)).unwrap_err();
+		assert!(matches!(error.downcast_ref::<super::ProbeError>(), Some(super::ProbeError::Refused)));
+	}
+
+	#[test]
 	fn main_preserves_return_type_coercions() {
 		#[cotter::main]
 		async fn main() -> Result<(), Box<dyn std::error::Error>> {
