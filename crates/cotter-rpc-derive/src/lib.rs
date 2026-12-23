@@ -17,9 +17,9 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{
-	Attribute, Error, FnArg, GenericArgument, Ident, ItemTrait, LitInt, Pat, Path, ReceiverKind,
-	Result, ReturnType, Safety, Token, TraitItem, TraitItemFn, Type, TypeParamBound, ext::IdentExt,
-	parse_macro_input, parse_quote,
+	Attribute, Error, FnArg, GenericArgument, Ident, ItemTrait, LitInt, LitStr, Pat, Path,
+	ReceiverKind, Result, ReturnType, Safety, Token, TraitItem, TraitItemFn, Type, TypeParamBound,
+	ext::IdentExt, parse_macro_input, parse_quote,
 };
 
 /// Derives `cotter_rpc::Error` for an application error enum.
@@ -43,27 +43,49 @@ pub fn derive_error(input: TokenStream) -> TokenStream {
 
 /// Marks a trait as an RPC interface.
 ///
+/// The wire identity defaults to the trait's crate-qualified Rust path. To keep an existing daemon
+/// compatible across a move or rename, pin the original path, for example
+/// `#[rpc(wire_id = "example_app::service::Service")]`. Use the original `module_path!()` value
+/// followed by `::` and the original trait name without an `r#` prefix. Pin the original identities
+/// of renamed or moved traits used as capability types, too. Method ordinals and payload schemas
+/// must still agree.
+///
 /// Methods must be `async fn(&self, ...) -> Result<T, E>` where `E: cotter::rpc::Error`. Method
 /// ordinals default to declaration order and may be pinned with `#[cotter(ordinal = N)]`.
 /// `#[cotter(detached)]` opts a handler out of per-call cancellation. `#[cotter(stream)]` marks a
 /// method that returns `Result<Stream<T, E>, E>`; it cannot be combined with
 /// `#[cotter(detached)]`.
-//////
+///
 /// Supertraits must be other `#[rpc]` traits, or the markers `Send`, `Sync`, and `Unpin`; other
 /// supertraits are not supported because the macro cannot distinguish them from RPC interfaces.
 /// `#[cfg]` is not supported on the trait or its methods.
 #[proc_macro_attribute]
 pub fn rpc(args: TokenStream, input: TokenStream) -> TokenStream {
-	if !args.is_empty() {
-		return Error::new(proc_macro2::Span::call_site(), "`#[rpc]` takes no arguments")
-			.to_compile_error()
-			.into();
-	}
 	let item = parse_macro_input!(input as ItemTrait);
-	match expand(item) {
+	match parse_wire_id(args.into()).and_then(|wire_id| expand(item, wire_id)) {
 		Ok(tokens) => tokens.into(),
 		Err(error) => error.to_compile_error().into(),
 	}
+}
+
+fn parse_wire_id(args: TokenStream2) -> Result<Option<LitStr>> {
+	let mut wire_id = None;
+	let parser = syn::meta::parser(|meta| {
+		if !meta.path.is_ident("wire_id") {
+			return Err(meta.error("unsupported `rpc` argument; expected `wire_id = \"...\"`"));
+		}
+		if wire_id.is_some() {
+			return Err(meta.error("duplicate `wire_id` argument"));
+		}
+		let value: LitStr = meta.value()?.parse()?;
+		if value.value().is_empty() {
+			return Err(Error::new_spanned(value, "`wire_id` must be a nonempty string"));
+		}
+		wire_id = Some(value);
+		Ok(())
+	});
+	syn::parse::Parser::parse2(parser, args)?;
+	Ok(wire_id)
 }
 
 struct RpcMethod {
@@ -80,7 +102,7 @@ struct RpcMethod {
 	pinned: bool,
 }
 
-fn expand(item: ItemTrait) -> Result<TokenStream2> {
+fn expand(item: ItemTrait, wire_id: Option<LitStr>) -> Result<TokenStream2> {
 	let rpc = paths::rpc();
 	let codec = paths::codec_path(&rpc);
 	if !item.generics.params.is_empty() || item.generics.where_clause.is_some() {
@@ -385,15 +407,24 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 		quote! { #(#attrs)* #signature; }
 	});
 	let metadata = &method_metadata;
-	let interface_name = plain_ident.to_string();
+	let wire_identity = match wire_id {
+		Some(wire_id) => quote! { #wire_id },
+		None => {
+			let interface_name = plain_ident.to_string();
+			quote! { ::core::concat!(::core::module_path!(), "::", #interface_name) }
+		}
+	};
+	let fingerprint_prefix = quote! {
+		let mut state = #rpc::fingerprint::Fingerprinter::new();
+		state.mix(#rpc::fingerprint::TAG_INTERFACE);
+		state.mix_str(#wire_identity);
+		state.mix(#method_count as u64);
+	};
 	let interface_id = quote! {
 		{
 			static ID: ::std::sync::OnceLock<u64> = ::std::sync::OnceLock::new();
 			*ID.get_or_init(|| {
-				let mut state = #rpc::fingerprint::Fingerprinter::new();
-				state.mix(#rpc::fingerprint::TAG_INTERFACE);
-				state.mix_str(::core::concat!(::core::module_path!(), "::", #interface_name));
-				state.mix(#method_count as u64);
+				#fingerprint_prefix
 				#(#interface_walks)*
 				state.finish()
 			})
@@ -584,19 +615,11 @@ fn expand(item: ItemTrait) -> Result<TokenStream2> {
 
 		impl #rpc::CapInterface for #client_alias {
 			fn cap_interface_id() -> u64 {
-				// The interface's identity, not its structural id: a capability field must not
-				// recurse into another interface's fingerprint, which would deadlock on a
-				// self-referential interface (one that returns a capability of itself).
+				// A capability field mixes the identity and method count to avoid recursing into
+				// its own fingerprint when an interface returns a capability of itself.
 				static ID: ::std::sync::OnceLock<u64> = ::std::sync::OnceLock::new();
 				*ID.get_or_init(|| {
-					let mut state = #rpc::fingerprint::Fingerprinter::new();
-					state.mix(#rpc::fingerprint::TAG_INTERFACE);
-					state.mix_str(::core::concat!(
-						::core::module_path!(),
-						"::",
-						#interface_name,
-					));
-					state.mix(#method_count as u64);
+					#fingerprint_prefix
 					state.finish()
 				})
 			}
@@ -1184,14 +1207,40 @@ fn reject_field_attrs(field: &syn::Field) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-	use super::{expand, expand_error};
+	use super::{expand, expand_error, parse_wire_id};
+	use quote::quote;
 	use syn::{DeriveInput, ItemTrait, parse_str};
 
 	fn error(source: &str) -> String {
 		let item = parse_str::<ItemTrait>(source).expect("parse trait");
-		match expand(item) {
+		match expand(item, None) {
 			Ok(_) => panic!("expected the derive to reject the input"),
 			Err(error) => error.to_string(),
+		}
+	}
+
+	#[test]
+	fn rpc_wire_id_is_optional_and_preserves_the_literal_value() {
+		assert!(parse_wire_id(quote!()).expect("parse empty arguments").is_none());
+		let identity = parse_wire_id(quote!(wire_id = "example::Service v1",))
+			.expect("parse RPC arguments")
+			.expect("wire identity");
+		assert_eq!(identity.value(), "example::Service v1");
+	}
+
+	#[test]
+	fn invalid_rpc_wire_id_arguments_are_rejected() {
+		for (args, expected) in [
+			(quote!(wire_id = ""), "nonempty string"),
+			(quote!(wire_id = 42), "expected string literal"),
+			(quote!(wire_id), "expected `=`"),
+			(quote!(wire_id = "a", wire_id = "b"), "duplicate `wire_id`"),
+			(quote!(name = "a"), "unsupported `rpc` argument"),
+		] {
+			let Err(error) = parse_wire_id(args) else {
+				panic!("expected the parser to reject the RPC argument");
+			};
+			assert!(error.to_string().contains(expected), "{error}");
 		}
 	}
 
@@ -1258,14 +1307,14 @@ mod tests {
 		let item =
 			parse_str::<ItemTrait>("trait T { async fn open(&self) -> Result<Cap<SessionClient>, E>; }")
 				.expect("parse trait");
-		expand(item).expect("capability results are supported");
+		expand(item, None).expect("capability results are supported");
 	}
 
 	#[test]
 	fn underscored_method_names_are_pascal_cased() {
 		let item = parse_str::<ItemTrait>("trait T { async fn call_slow(&self) -> Result<(), E>; }")
 			.expect("parse trait");
-		let tokens = expand(item).expect("expand").to_string();
+		let tokens = expand(item, None).expect("expand").to_string();
 		assert!(tokens.contains("CotterTCallSlowParams"), "{tokens}");
 		assert!(tokens.contains("CotterTCallSlowResults"), "{tokens}");
 	}
@@ -1276,7 +1325,7 @@ mod tests {
 			"trait r#Type { async fn r#type(&self, r#value: u32) -> Result<(), E>; }",
 		)
 		.expect("parse trait");
-		expand(item).expect("expand raw identifiers");
+		expand(item, None).expect("expand raw identifiers");
 	}
 
 	#[test]
@@ -1285,7 +1334,7 @@ mod tests {
 			"trait T { #[cotter(stream)] async fn watch(&self, limit: u32) -> Result<Stream<u32, E>, E>; }",
 		)
 		.expect("parse trait");
-		let tokens = expand(item).expect("stream methods expand").to_string();
+		let tokens = expand(item, None).expect("stream methods expand").to_string();
 		assert!(tokens.contains("Reply :: Stream"), "{tokens}");
 		assert!(tokens.contains("proxy . stream :: < u32 , E >"), "{tokens}");
 		assert!(tokens.contains("TClient"), "{tokens}");
@@ -1345,7 +1394,7 @@ mod tests {
 			"trait T { #[cotter(stream)] async fn watch(&self) -> Result<Stream<u32, E>, E>; async fn f(&self) -> Result<(), E>; }",
 		)
 		.expect("parse trait");
-		expand(item).expect("helper attributes alone do not pin ordinals");
+		expand(item, None).expect("helper attributes alone do not pin ordinals");
 	}
 
 	#[test]
@@ -1354,12 +1403,12 @@ mod tests {
 			"trait T { #[cotter(detached, ordinal = 0)] async fn f(&self) -> Result<(), E>; }",
 		)
 		.expect("parse trait");
-		expand(item).expect("combined helper attributes expand");
+		expand(item, None).expect("combined helper attributes expand");
 		let item = parse_str::<ItemTrait>(
 			"trait T { #[cotter(stream, ordinal = 0)] async fn watch(&self) -> Result<Stream<u32, E>, E>; }",
 		)
 		.expect("parse trait");
-		expand(item).expect("combined stream attributes expand");
+		expand(item, None).expect("combined stream attributes expand");
 	}
 
 	#[test]

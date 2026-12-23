@@ -2116,6 +2116,96 @@ fn an_incompatible_daemon_is_reported_with_reason_running_and_hint() {
 	server.join().expect("server thread");
 }
 
+#[allow(dead_code, reason = "the fixture mirrors the probe's full RPC schema")]
+mod renamed_rpc {
+	use cotter::rpc::{Cap, rpc};
+	use cotter_app_probe::AppError;
+
+	#[rpc(wire_id = "cotter_app_probe::Child")]
+	pub trait Session {
+		async fn double(&self, value: u64) -> Result<u64, AppError>;
+	}
+
+	macro_rules! app_service {
+		($bump_result:ty) => {
+			#[rpc(wire_id = "cotter_app_probe::AppRoot")]
+			pub trait AppService {
+				async fn bump(&self) -> Result<$bump_result, AppError>;
+				async fn value(&self) -> Result<u64, AppError>;
+				async fn keep_alive(&self, millis: u64) -> Result<(), AppError>;
+				async fn shutdown(&self) -> Result<(), AppError>;
+				async fn open(&self) -> Result<Cap<SessionClient>, AppError>;
+				async fn open_delayed(&self, millis: u64) -> Result<Cap<SessionClient>, AppError>;
+				#[cotter(detached)]
+				async fn wedge(&self) -> Result<(), AppError>;
+			}
+		};
+	}
+
+	app_service!(u64);
+
+	pub mod changed_schema {
+		use super::{AppError, Cap, SessionClient, rpc};
+
+		app_service!(u32);
+	}
+}
+
+fn pinned_wire_ids_preserve_compatibility_with_the_legacy_daemon() {
+	use cotter::rpc::{CapInterface, ClientConnection, Proxy};
+	use cotter_app_probe::ChildClient;
+
+	// The unpinned probe's fingerprints before wire_id support.
+	assert_eq!(ProbeApp::fingerprint(), 0x2aa5_a4df_80e2_752a);
+	let legacy_child_id = 0x8b94_b47b_8616_b59e;
+	assert_eq!(ChildClient::cap_interface_id(), legacy_child_id);
+	assert_eq!(renamed_rpc::SessionClient::cap_interface_id(), legacy_child_id);
+
+	let address = address("pinned-wire");
+	let mut daemon = spawn_direct_daemon(&address, &[]);
+	wait_for_log(&address, "cotter-app-probe started", Duration::from_secs(5));
+
+	let connect = |fingerprint| {
+		let address = &*address;
+		async move {
+			let stream = cotter_transport_local::connect_application(address)
+				.await
+				.map_err(|error| Fault::disconnected(error.to_string()))?;
+			ClientConnection::connect(stream.compat(), fingerprint).await
+		}
+	};
+	let outcomes = block_on(async {
+		tokio::time::timeout(Duration::from_secs(5), async {
+			let fingerprint = <Proxy as renamed_rpc::AppService>::interface_id();
+			let connection = connect(fingerprint).await?;
+			let compatible = async {
+				let app = renamed_rpc::AppServiceClient::from(connection.proxy().clone());
+				app.open().await?.double(7).await
+			}
+			.await;
+			let changed_fingerprint = <Proxy as renamed_rpc::changed_schema::AppService>::interface_id();
+			let incompatible = connect(changed_fingerprint).await.map(drop);
+			// Keep the daemon from retiring before it can reject the changed schema.
+			drop(connection);
+			Ok::<_, Fault>((compatible, incompatible))
+		})
+		.await
+	});
+
+	let original = probe_client(config(&address).spawn_policy(SpawnPolicy::Never));
+	let shutdown = block_on(original.shutdown_daemon());
+	let status = wait_for_child_exit(&mut daemon);
+	shutdown.expect("stop the probe daemon");
+	assert!(status.success(), "{status:?}");
+
+	let (compatible, incompatible) = outcomes
+		.expect("both connections must finish within the deadline")
+		.expect("complete the compatible handshake");
+	assert_eq!(compatible.expect("call the renamed capability"), 14);
+	let fault = incompatible.expect_err("the schema change must fail the handshake");
+	assert_eq!(fault.kind, FaultKind::IncompatibleDaemon, "{fault:?}");
+}
+
 #[cfg(unix)]
 fn daemon_pid(address: &Address) -> u32 {
 	let log = wait_for_log(address, "cotter-app-probe started pid=", Duration::from_secs(5));
@@ -2813,6 +2903,7 @@ fn main() -> std::process::ExitCode {
 		case!(spawn_policy_never_does_not_start_a_daemon),
 		case!(shutdown_daemon_rejects_an_incompatible_daemon),
 		case!(an_incompatible_daemon_is_reported_with_reason_running_and_hint),
+		case!(pinned_wire_ids_preserve_compatibility_with_the_legacy_daemon),
 		#[cfg(unix)]
 		case!(link_death_fails_in_flight_calls_and_the_next_call_reconnects),
 		#[cfg(unix)]

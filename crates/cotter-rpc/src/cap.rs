@@ -38,7 +38,7 @@ use crate::{
 /// interface (one whose method returns `Cap<SelfClient>`) does not recurse into its own fingerprint
 /// and deadlock. The per-call interface id still guards the capability's shape when it is called.
 pub trait CapInterface {
-	/// The structural fingerprint of the interface.
+	/// The fingerprint of the wire identity and method count.
 	#[doc(hidden)]
 	fn cap_interface_id() -> u64;
 }
