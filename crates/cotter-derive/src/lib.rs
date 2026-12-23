@@ -68,7 +68,7 @@ pub fn application(args: TokenStream, input: TokenStream) -> TokenStream {
 }
 
 fn expand(rpc: Path, name: Option<LitStr>, item: ItemImpl) -> syn::Result<TokenStream2> {
-	let Some((_, trait_path, _)) = &item.trait_ else {
+	let Some((trait_path, _)) = &item.trait_ else {
 		return Err(Error::new_spanned(
 			&item,
 			"`#[application]` belongs on an `impl Application for MyApp` block",
@@ -83,7 +83,7 @@ fn expand(rpc: Path, name: Option<LitStr>, item: ItemImpl) -> syn::Result<TokenS
 			"`#[application]` belongs on an `impl Application for MyApp` block",
 		));
 	}
-	if item.unsafety.is_some() || item.defaultness.is_some() {
+	if item.unsafety.is_some() || item.modifiers.require_empty().is_err() {
 		return Err(Error::new_spanned(&item, "`#[application]` supports plain trait impls only"));
 	}
 
@@ -218,6 +218,19 @@ mod tests {
 		let error = expand_with("Root").unwrap_err().to_string();
 		assert!(error.contains("full path"), "{error}");
 		assert!(error.contains("imported or aliased"), "{error}");
+	}
+
+	#[test]
+	fn non_plain_application_impls_are_rejected() {
+		for source in [
+			"unsafe impl cotter::Application for App {}",
+			"default impl cotter::Application for App {}",
+			"impl !cotter::Application for App {}",
+		] {
+			let item = parse_str(source).expect("parse impl");
+			let error = expand(syn::parse_quote!(crate::Root), None, item).unwrap_err();
+			assert_eq!(error.to_string(), "`#[application]` supports plain trait impls only");
+		}
 	}
 
 	#[test]
