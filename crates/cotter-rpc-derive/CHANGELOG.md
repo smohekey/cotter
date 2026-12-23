@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1](https://github.com/smohekey/cotter/compare/cotter-rpc-derive-v0.2.0...cotter-rpc-derive-v0.3.0-alpha.1) - 2026-12-23
+
+### Added
+
+- add restricted Windows named pipes ([#26](https://github.com/smohekey/cotter/pull/26))
+- [**breaking**] add lazy promise pipelining ([#23](https://github.com/smohekey/cotter/pull/23))
+
+### Other
+
+- *(deps)* bump the cargo group across 1 directory with 5 updates ([#28](https://github.com/smohekey/cotter/pull/28))
+- Split Cotter application roles and isolate local endpoints ([#21](https://github.com/smohekey/cotter/pull/21))
+
 ## [0.2.0](https://github.com/smohekey/cotter/compare/cotter-rpc-derive-v0.2.0-alpha.5...cotter-rpc-derive-v0.2.0) - 2026-12-18
 
 ### Other

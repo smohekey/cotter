@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0-alpha.1](https://github.com/smohekey/cotter/compare/cotter-transport-v0.2.0...cotter-transport-v0.3.0-alpha.1) - 2026-12-23
+
+### Other
+
+- Split Cotter application roles and isolate local endpoints ([#21](https://github.com/smohekey/cotter/pull/21))
+
 ## [0.2.0-alpha.2](https://github.com/smohekey/cotter/compare/cotter-transport-v0.2.0-alpha.1...cotter-transport-v0.2.0-alpha.2) - 2026-12-16
 
 ### Other
