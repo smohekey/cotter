@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0-alpha.2](https://github.com/smohekey/cotter/compare/cotter-rpc-derive-v0.3.0-alpha.1...cotter-rpc-derive-v0.3.0-alpha.2) - 2026-12-26
+
+### Added
+
+- *(rpc)* support stable wire identities ([#32](https://github.com/smohekey/cotter/pull/32))
+- *(rpc)* [**breaking**] derive standard error traits ([#29](https://github.com/smohekey/cotter/pull/29))
+
 ## [0.3.0-alpha.1](https://github.com/smohekey/cotter/compare/cotter-rpc-derive-v0.2.0...cotter-rpc-derive-v0.3.0-alpha.1) - 2026-12-23
 
 ### Added

@@ -4,7 +4,7 @@ members = ["crates/*", "examples/*"]
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.3.0-alpha.1"
+version = "0.3.0-alpha.2"
 edition = "2024"
 # Raised to Cap'n Proto's floor (capnp 0.28 requires 1.87). This is a library others depend on, so
 # raise it only when a dependency genuinely requires it.
@@ -19,16 +19,16 @@ repository = "https://github.com/smohekey/cotter"
 # Every entry carries both `path` (local development) and `version` (what a published crate
 # records). Publishing replaces the path with the registry version, so a release must publish in
 # dependency order at one shared version.
-cotter-codec = { path = "crates/cotter-codec", version = "0.3.0-alpha.1" }
-cotter-codec-derive = { path = "crates/cotter-codec-derive", version = "0.3.0-alpha.1" }
-cotter-rpc = { path = "crates/cotter-rpc", version = "0.3.0-alpha.1" }
-cotter-rpc-derive = { path = "crates/cotter-rpc-derive", version = "0.3.0-alpha.1" }
-cotter-derive = { path = "crates/cotter-derive", version = "0.3.0-alpha.1" }
-cotter = { path = "crates/cotter", version = "0.3.0-alpha.1" }
-cotter-transport = { path = "crates/cotter-transport", version = "0.3.0-alpha.1" }
-cotter-transport-local = { path = "crates/cotter-transport-local", version = "0.3.0-alpha.1" }
-cotter-transport-named-pipe = { path = "crates/cotter-transport-named-pipe", version = "0.3.0-alpha.1" }
-cotter-transport-unix = { path = "crates/cotter-transport-unix", version = "0.3.0-alpha.1" }
+cotter-codec = { path = "crates/cotter-codec", version = "0.3.0-alpha.2" }
+cotter-codec-derive = { path = "crates/cotter-codec-derive", version = "0.3.0-alpha.2" }
+cotter-rpc = { path = "crates/cotter-rpc", version = "0.3.0-alpha.2" }
+cotter-rpc-derive = { path = "crates/cotter-rpc-derive", version = "0.3.0-alpha.2" }
+cotter-derive = { path = "crates/cotter-derive", version = "0.3.0-alpha.2" }
+cotter = { path = "crates/cotter", version = "0.3.0-alpha.2" }
+cotter-transport = { path = "crates/cotter-transport", version = "0.3.0-alpha.2" }
+cotter-transport-local = { path = "crates/cotter-transport-local", version = "0.3.0-alpha.2" }
+cotter-transport-named-pipe = { path = "crates/cotter-transport-named-pipe", version = "0.3.0-alpha.2" }
+cotter-transport-unix = { path = "crates/cotter-transport-unix", version = "0.3.0-alpha.2" }
 
 # Serialization: Cap'n Proto layout and encoding.
 capnp = "0.28"
