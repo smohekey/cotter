@@ -32,11 +32,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-	BoxFuture, CallError, CallReply, CallStatus, Caller, Encoder, Fault, Limits, Object,
+	BoxFuture, CallError, CallReply, CallStatus, Caller, Encoder, Fault, Limits, Object, PeerEof,
 	PromisedReply, Proxy, RawStream, Reply, SentCall, StreamDecoder,
 	call::ResponseFuture,
 	cap::{CapInner, ImportCleanup, ReleaseOnDrop, RemoteCap},
 	error::restart_hint,
+	peer_eof::CURRENT_PEER_EOF,
 	stream::{RemoteQueue, StreamReply, StreamStep},
 	wire::{
 		self, Call, CallTarget, Envelope, Frame, Hello, Outcome, PromisedAnswer, PromisedOp, Reject,
@@ -385,6 +386,7 @@ pub(crate) struct Endpoint {
 	role: Role,
 	/// Set when the connection stops, waking slot waiters and pending calls.
 	state: watch::Sender<Option<Fault>>,
+	peer_eof: PeerEof,
 	/// Cancelled only for an explicit graceful shutdown, ending active stream pumps with a
 	/// terminal shutdown fault instead of waiting for the drain deadline.
 	stream_shutdown: CancellationToken,
@@ -439,6 +441,7 @@ impl Endpoint {
 		let endpoint = Arc::new(Self {
 			role,
 			state,
+			peer_eof: PeerEof::new(),
 			stream_shutdown: CancellationToken::new(),
 			fault: Mutex::new(None),
 			abort_writer: AtomicBool::new(false),
@@ -1141,7 +1144,12 @@ impl Endpoint {
 								}
 								break Ok(None);
 							}
-							result = &mut read => break result.map_err(WireError::into_fault),
+							result = &mut read => {
+								if matches!(&result, Ok(None)) {
+									self.peer_eof.observe();
+								}
+								break result.map_err(WireError::into_fault);
+							}
 						}
 					}
 				};
@@ -1804,8 +1812,11 @@ impl Endpoint {
 		retain: bool,
 	) {
 		let handles = Arc::new(MessageHandles::for_call_grants(self.clone(), call_grants.clone()));
-		let dispatch = AssertUnwindSafe(target.dispatch(interface, method, &params, handles.as_ref()))
-			.catch_unwind();
+		let dispatch = CURRENT_PEER_EOF.scope(
+			self.peer_eof.clone(),
+			AssertUnwindSafe(target.dispatch(interface, method, &params, handles.as_ref()))
+				.catch_unwind(),
+		);
 		let result = if detached {
 			dispatch.await
 		} else {
@@ -3102,6 +3113,8 @@ where
 
 #[cfg(test)]
 mod tests {
+	mod peer_eof_part;
+
 	use std::{
 		io,
 		pin::Pin,

@@ -10,7 +10,8 @@
 //! `Hello`/`Welcome` handshake negotiates the root interface fingerprint, the server exports the
 //! root object as handle 1, and a request table resolves `Call`/`Return`. A dropped call sends
 //! `Cancel`; non-detached handlers are cancelled and `#[cotter(detached)]` handlers continue,
-//! discarding their result. Promised-answer calls can target a capability inside an earlier pending
+//! discarding their result. Handlers can observe a clean peer EOF through [`PeerEof::current`].
+//! Promised-answer calls can target a capability inside an earlier pending
 //! or completed result through generated pipeline views; the connection retains the parent result
 //! until the client sends `Finish`. Capabilities cross the wire as `u64` handles in ordinary
 //! fields: a result can carry a [`Cap`], which the peer calls directly through the same connection
@@ -38,10 +39,12 @@ mod error;
 mod limits;
 mod object;
 mod part;
+mod peer_eof;
 mod proxy;
 mod stream;
 mod wire;
 
+pub use self::peer_eof::PeerEof;
 pub use call::{CallError, CallStatus, RemoteFuture, ResponseFuture};
 #[doc(hidden)]
 pub use cap::capability_is_remote;
